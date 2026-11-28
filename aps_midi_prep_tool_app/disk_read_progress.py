@@ -13,7 +13,7 @@ class DiskReadStages(QWidget):
     PHASES = ("inspect", "read", "organize")
     TITLES = ("Inspecting Disk", "Reading Disk", "Organizing Files")
 
-    def __init__(self, parent, translate):
+    def __init__(self, parent, translate, text_width):
         super().__init__(parent)
         self.active_phase = "inspect"
         self.completed = False
@@ -23,7 +23,6 @@ class DiskReadStages(QWidget):
         self._icon_size = self._unit * 2.8
         self._top_padding = round(self._unit * .75)
         self._caption_top = self._top_padding + round(self._icon_size + self._unit * .7)
-        self.setFixedHeight(self._caption_top + self._unit * 2)
         self.captions = []
         for title in self.TITLES:
             label = QLabel(translate(title), self)
@@ -31,6 +30,11 @@ class DiskReadStages(QWidget):
             label.setAlignment(Qt.AlignHCenter | Qt.AlignTop)
             label.setWordWrap(True)
             self.captions.append(label)
+        # Translated captions can use fallback fonts taller than the UI font.
+        # Reserve their wrapped height before the progress dialog is frozen.
+        caption_width = max(1, text_width // len(self.TITLES) - 8)
+        caption_height = max(self._unit * 2, *(label.heightForWidth(caption_width) for label in self.captions))
+        self.setFixedHeight(self._caption_top + caption_height)
         self.animation = QVariantAnimation(self)
         self.animation.setStartValue(0.0)
         self.animation.setEndValue(1.0)
@@ -199,7 +203,7 @@ class DiskReadProgressLabel(FixedProgressLabel):
 
     def __init__(self, dialog, text_width, translate):
         super().__init__(dialog, text_width)
-        self.stages = DiskReadStages(self, translate)
+        self.stages = DiskReadStages(self, translate, text_width)
         strip_height = self.stages.height() + round(self.fontMetrics().lineSpacing() * .25)
         self.setContentsMargins(0, strip_height, 0, 0)
         self.setAlignment(Qt.AlignLeft | Qt.AlignTop)

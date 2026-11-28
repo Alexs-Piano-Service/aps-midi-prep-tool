@@ -23,7 +23,7 @@ def make_window(tmp_path, monkeypatch):
     windows = []
     monkeypatch.setattr(main_window.MidiTitleWindow, "_log_event", lambda *_a, **_k: None)
 
-    def create(point_size=12, *, density="regular", pixel_size=None):
+    def create(point_size=12, *, density="regular", pixel_size=None, language="en"):
         font = QFont(original_font)
         if pixel_size is None:
             font.setPointSizeF(point_size)
@@ -33,7 +33,7 @@ def make_window(tmp_path, monkeypatch):
         settings = QSettings(str(tmp_path / f"appearance-{len(windows)}.ini"), QSettings.IniFormat)
         settings.setValue("preparation_profile", "custom")
         settings.setValue("font_scale", density)
-        settings.setValue("language", "en")
+        settings.setValue("language", language)
         instance = main_window.MidiTitleWindow(settings=settings)
         windows.append(instance)
         instance.show()

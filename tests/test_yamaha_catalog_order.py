@@ -62,7 +62,8 @@ def _load(window, tmp_path, image_source, count=3):
 
 @pytest.mark.parametrize("image_source", [False, True], ids=["folder", "image"])
 @pytest.mark.parametrize("user_reordered", [False, True], ids=["catalog-order", "user-order"])
-def test_midi_conversion_uses_catalog_order_unless_user_reordered(window, tmp_path, monkeypatch, image_source, user_reordered):
+@pytest.mark.parametrize("profile", ["mark_iii", "e3_850"])
+def test_midi_conversion_uses_catalog_order_unless_user_reordered(window, tmp_path, monkeypatch, image_source, user_reordered, profile):
     monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path / "state"))
     errors = []
     monkeypatch.setattr(window, "_show_error_list", lambda *args, **_kwargs: errors.append(args))
@@ -75,7 +76,7 @@ def test_midi_conversion_uses_catalog_order_unless_user_reordered(window, tmp_pa
         window.table.setCurrentCell(rows[1], 4)
         window.move_selected_eseq_row(-1)
         assert window._eseq_order_changed()
-    _apply(window)
+    _apply(window, profile)
     assert not errors
     output = tmp_path / "export"
     if image_source:
@@ -83,9 +84,13 @@ def test_midi_conversion_uses_catalog_order_unless_user_reordered(window, tmp_pa
     else:
         failures, *_ = window._export_regular_files_to_folder(str(output))
         assert not failures
-    songs = parse_smart_pianosoft_song_catalog((output / "PSONG.MNG").read_bytes())
-    assert [song.title for song in songs] == (["Song B", "Song A", "Song C"] if user_reordered else
-                                            ["Song C", "Song B", "Song A"])
+    expected = ["Song B", "Song A", "Song C"] if user_reordered else ["Song C", "Song B", "Song A"]
+    if profile == "e3_850":
+        assert not list(output.glob("*.MNG"))
+        assert [window._row_raw_title(row) for row, *_ in window._preparation_song_rows()] == expected
+    else:
+        songs = parse_smart_pianosoft_song_catalog((output / "PSONG.MNG").read_bytes())
+        assert [song.title for song in songs] == expected
     assert {path.name: path.read_bytes() for path in source.iterdir()} == originals
 
 

@@ -143,8 +143,9 @@ def test_descriptive_rename_cannot_override_prepared_regular_filenames(window, m
 
 @pytest.mark.parametrize("profile_key, force_short_names, force_trim", (
     ("mark_iii", True, False),
+    ("mark_iv", True, False),
     ("midi_export", False, True),
-    ("e3_850", True, True),
+    ("e3_850", False, True),
     ("enspire", False, True),
 ))
 @pytest.mark.parametrize("skip_dialog", (False, True))
@@ -238,6 +239,28 @@ def test_modern_preparation_owns_post_read_title_cleanup(window, monkeypatch, pr
 
     assert window._apply_pending_floppy_read_title_trim() == 0
     assert not window.pendingFloppyReadTrimTitles
+
+
+def test_deferred_read_naming_does_not_follow_a_replaced_session(window, monkeypatch):
+    _apply(window, "enspire")
+    callbacks = []
+    monkeypatch.setattr(main_window.QTimer, "singleShot", lambda _delay, _context, callback: callbacks.append(callback))
+    window._destination_preparation_queued = True
+    window.pendingFloppyReadConvertToMidi = True
+    original_session = window.image_session
+    window.image_session = object()
+    try:
+        window._convert_loaded_floppy_to_midi_after_read()
+        assert len(callbacks) == 1
+        window.image_session = object()
+        applied = []
+        monkeypatch.setattr(window, "_convert_loaded_floppy_to_midi_after_read", lambda: applied.append(True))
+        callbacks[0]()
+        assert not applied
+    finally:
+        window.image_session = original_session
+        window._destination_preparation_queued = False
+        window.pendingFloppyReadConvertToMidi = False
 
 
 def test_new_bulk_job_explains_filename_lock_and_keeps_conversion_manual(window, monkeypatch):

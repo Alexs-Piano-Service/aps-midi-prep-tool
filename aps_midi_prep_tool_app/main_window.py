@@ -123,6 +123,7 @@ from .yamaha_catalogs import yamaha_catalog_metadata_from_directory, yamaha_meta
 from .yamaha_catalog_delivery import (
     catalogs_enabled, catalog_generation_enabled, regular_catalog_source_directories, regular_catalog_names,
     regular_catalog_payloads, image_catalog_payloads, image_catalog_source_directories,
+    validate_catalog_free_export_directories,
     write_catalog_payloads, stage_image_catalogs, catalog_output_path,
 )
 from .long_midi_filename import build_long_midi_filename
@@ -11012,6 +11013,9 @@ class MidiTitleWindow(SelfUpdateMixin, PendingChangesMixin, CatalogActionsMixin,
             for row, path, kind, filename in tuple(self._preparation_song_rows()):
                 if kind != "midi" and (midi_catalogs_only or not profile_requires_short_names):
                     continue
+                if image_mode and profile_requires_short_names:
+                    self.pendingImageExportFilenames.pop(path, None)
+                    self._refresh_image_filename_display(row)
                 directory = (os.path.dirname(self._final_image_path(path)) if image_mode
                              else os.path.dirname(os.path.abspath(path)))
                 if not profile_requires_short_names and not generate_catalogs and directory not in catalog_directories:
@@ -20719,7 +20723,8 @@ class MidiTitleWindow(SelfUpdateMixin, PendingChangesMixin, CatalogActionsMixin,
         catalog_directories = regular_catalog_source_directories(self)
         rows = [row for row in rows if not (
             os.path.basename(self.table.item(row, 1).text()).upper() in {"PSONG.MNG", "PDISK.MNG"}
-            and os.path.dirname(os.path.abspath(self.table.item(row, 1).text())) in catalog_directories
+            and (self._preparation_profile().key == "e3_850"
+                 or os.path.dirname(os.path.abspath(self.table.item(row, 1).text())) in catalog_directories)
         )]
         if not self.is_local_eseq_mode() or MidiTitleWindow._preparation_uses_file_output(self):
             return rows
@@ -20942,7 +20947,14 @@ class MidiTitleWindow(SelfUpdateMixin, PendingChangesMixin, CatalogActionsMixin,
         blocked = action.blockSignals(True)
         action.setChecked(catalog_generation_enabled(self))
         action.blockSignals(blocked)
-        action.setEnabled(self.choose_button.isEnabled())
+        forced_off = self._preparation_profile().key == "e3_850"
+        action.setEnabled(self.choose_button.isEnabled() and not forced_off)
+        reason = (self._preparation_forced_option_reason("Create Missing Yamaha Catalogs", "Off")
+                  if forced_off else self._lt(
+                      "Create PSONG.MNG and PDISK.MNG when missing. Uses DOS 8.3 song filenames. "
+                      "Existing catalogs and titles converted from PIANODIR.FIL are preserved when this is off."))
+        action.setToolTip(reason)
+        action.setStatusTip(reason)
 
     def _random_output_suffixes_enabled(self):
         return random_output_suffixes_enabled(self.settings)
@@ -22736,17 +22748,21 @@ class MidiTitleWindow(SelfUpdateMixin, PendingChangesMixin, CatalogActionsMixin,
         """Stage descriptive folder-export names for songs already stored as MIDI."""
         if not getattr(self, "pendingFloppyReadLongFilenames", False):
             return 0
+        if (self.pendingFloppyReadConvertToMidi
+                and self._preparation_profile().song_format == "midi"
+                and (getattr(self, "_destination_preparation_queued", False)
+                     or getattr(self, "_preparing_destination", False))):
+            # Name the complete, prepared list, including converted E-SEQ songs.
+            return 0
         if not self.pendingFloppyReadConvertToMidi:
             self.pendingFloppyReadLongFilenames = False
         if not self.is_image_mode() or self._preparation_requires_dos83_filenames():
             return 0
-        catalog_directories = image_catalog_source_directories(self)
         midi_rows = [
             row for row in range(self.table.rowCount())
             if not self._is_special_pianodir_row(row)
             and self.table.item(row, 1) is not None
             and self._image_path_is_midi(self.table.item(row, 1).text())
-            and os.path.dirname(self._final_image_path(self.table.item(row, 1).text())) not in catalog_directories
         ]
         for number, row in enumerate(midi_rows, start=1):
             source_path = self.table.item(row, 1).text()
@@ -22862,14 +22878,14 @@ class MidiTitleWindow(SelfUpdateMixin, PendingChangesMixin, CatalogActionsMixin,
         fallback_name = os.path.basename(image_path) or "image-file"
         return [fallback_name]
 
-    def _write_image_row_to_destination(self, source_path, dest_path, *, order_key=None):
+    def _write_image_row_to_destination(self, source_path, dest_path, *, order_key=None, title_override=None):
         source_host_path = self._pending_or_extracted_image_path(source_path)
         final_name = os.path.basename(self._final_image_path(source_path)) or os.path.basename(dest_path)
         if not source_host_path or not os.path.isfile(source_host_path):
             raise FloppyImageError(f"Source file could not be found for export: {final_name}")
 
         os.makedirs(os.path.dirname(dest_path), exist_ok=True)
-        pending_title = self.pendingImageTitleEdits.get(source_path)
+        pending_title = self.pendingImageTitleEdits.get(source_path, title_override)
         title_mode = self._image_path_title_mode(source_path)
         info = getattr(self, "imageFileInfo", {}).get(source_path, {})
         validation_title = pending_title if pending_title is not None else info.get("title") if info.get("title_edited") else None
@@ -22885,7 +22901,7 @@ class MidiTitleWindow(SelfUpdateMixin, PendingChangesMixin, CatalogActionsMixin,
                 title=pending_title if pending_title is not None else None,
                 order_key=order_key,
             )
-        elif pending_title and title_mode == "midi":
+        elif pending_title is not None and title_mode == "midi":
             error_msg = update_midi_title_to_path(source_host_path, pending_title, dest_path)
         else:
             try:
@@ -22942,8 +22958,11 @@ class MidiTitleWindow(SelfUpdateMixin, PendingChangesMixin, CatalogActionsMixin,
 
     def _export_image_session_files_to_folder(self, dest_dir, progress_callback=None):
         export_rows = []
-        yamaha_payloads = image_catalog_payloads(self)
-        catalog_directories = {os.path.dirname(path) for path in yamaha_payloads}
+        yamaha_payloads = image_catalog_payloads(self, for_folder_export=True)
+        output_catalog_directories = {os.path.dirname(path) for path in yamaha_payloads}
+        catalog_directories = image_catalog_source_directories(self) | {
+            os.path.dirname(path) for path in yamaha_payloads
+        }
         order_key_edits = self._image_eseq_order_key_edits()
         for row in range(self.table.rowCount()):
             path_item = self.table.item(row, 1)
@@ -22952,7 +22971,10 @@ class MidiTitleWindow(SelfUpdateMixin, PendingChangesMixin, CatalogActionsMixin,
             source_path = path_item.text()
             if self._is_special_pianodir_path(source_path) or source_path in self.pendingImageDeletes:
                 continue
-            if yamaha_payloads and os.path.basename(source_path).upper() in {"PSONG.MNG", "PDISK.MNG"}:
+            final_path = self._final_image_path(source_path)
+            if ((self._preparation_profile().key == "e3_850"
+                 or os.path.dirname(final_path) in catalog_directories)
+                    and os.path.basename(final_path).upper() in CATALOG_NAMES):
                 continue
             if self.imageEseqMode and not MidiTitleWindow._preparation_uses_file_output(self):
                 if self._image_path_title_mode(source_path) != "eseq":
@@ -22964,6 +22986,17 @@ class MidiTitleWindow(SelfUpdateMixin, PendingChangesMixin, CatalogActionsMixin,
                     continue
             export_rows.append((row, source_path))
 
+        if catalogs_enabled(self) or self._preparation_profile().key == "e3_850":
+            midi_directories = {
+                os.path.dirname(self._final_image_path(path))
+                for _row, path in export_rows if self._image_path_is_midi(path)
+            }
+            validate_catalog_free_export_directories(
+                os.path.join(dest_dir, *self._image_export_relative_parts(directory))
+                if directory else dest_dir
+                for directory in midi_directories - output_catalog_directories
+            )
+
         generate_pianodir = self._should_generate_pianodir(for_export=True)
         total_steps = len(export_rows) + (1 if generate_pianodir else 0)
         total_steps = max(1, total_steps)
@@ -22972,9 +23005,8 @@ class MidiTitleWindow(SelfUpdateMixin, PendingChangesMixin, CatalogActionsMixin,
 
         for index, (row, source_path) in enumerate(export_rows, start=1):
             final_image_path = self._final_image_path(source_path)
-            folder_export_path = (final_image_path if os.path.dirname(final_image_path) in catalog_directories else
-                                  self._image_folder_export_path(source_path, final_image_path))
-            display_name = os.path.basename(final_image_path) or final_image_path
+            folder_export_path = self._image_folder_export_path(source_path, final_image_path)
+            display_name = os.path.basename(folder_export_path) or folder_export_path
             if progress_callback is not None:
                 progress_callback(index - 1, total_steps, self._lt("Saving {filename}...", filename=display_name))
 
@@ -22983,6 +23015,10 @@ class MidiTitleWindow(SelfUpdateMixin, PendingChangesMixin, CatalogActionsMixin,
                 source_path,
                 dest_path,
                 order_key=order_key_edits.get(source_path),
+                title_override=(self._row_raw_title(row)
+                                if self._image_title_is_smart_pianosoft_catalog_backed(source_path)
+                                and os.path.dirname(final_image_path) not in output_catalog_directories
+                                else None),
             )
             output_paths.append(dest_path)
 
@@ -23049,6 +23085,8 @@ class MidiTitleWindow(SelfUpdateMixin, PendingChangesMixin, CatalogActionsMixin,
         output_path_map = {}
 
         try:
+            if self._preparation_profile().key == "e3_850":
+                validate_catalog_free_export_directories([export_dir])
             yamaha_payloads = regular_catalog_payloads(self, path_remap={
                 self.table.item(row, 1).text(): os.path.join(export_dir, self._regular_row_output_filename(row))
                 for row in export_rows
@@ -23735,6 +23773,7 @@ class MidiTitleWindow(SelfUpdateMixin, PendingChangesMixin, CatalogActionsMixin,
     def _translate_dialog_button_box(self, button_box):
         button_labels = {
             QDialogButtonBox.Ok: "OK",
+            QDialogButtonBox.Open: "Open",
             QDialogButtonBox.Cancel: "Cancel",
             QDialogButtonBox.Close: "Close",
             QDialogButtonBox.Yes: "Yes",
@@ -24656,6 +24695,90 @@ class MidiTitleWindow(SelfUpdateMixin, PendingChangesMixin, CatalogActionsMixin,
             source_name=options.get("source_name", "the selected floppy"),
         )
 
+    def _add_disk_import_options(self, dialog, layout):
+        """Share song processing choices between image and physical disk imports."""
+        preparation_profile = self._preparation_profile()
+        conversion_is_forced = bool(preparation_profile.song_format)
+        filenames_are_forced = self._preparation_requires_dos83_filenames()
+        title_trimming_is_forced = preparation_profile.trim_title_spaces
+
+        convert_to_midi_checkbox = QCheckBox(self._lt("Convert E-SEQ files to MIDI after reading"), dialog)
+        convert_to_midi_checkbox.setChecked(
+            self.settings.value(
+                self.SETTING_READ_FLOPPY_CONVERT_TO_MIDI,
+                self.DEFAULT_READ_FLOPPY_CONVERT_TO_MIDI,
+                type=bool,
+            )
+        )
+        convert_to_midi_checkbox.setToolTip(
+            self._lt('After the floppy opens, queue detected Yamaha E-SEQ songs for Standard MIDI conversion.')
+        )
+        if conversion_is_forced:
+            convert_to_midi_checkbox.setChecked(preparation_profile.song_format == "midi")
+            convert_to_midi_checkbox.setEnabled(False)
+            conversion_reason = self._preparation_forced_option_reason(
+                "Convert E-SEQ files to MIDI after reading",
+                "On" if convert_to_midi_checkbox.isChecked() else "Off",
+            )
+            convert_to_midi_checkbox.setToolTip(conversion_reason)
+
+        options_layout = self._make_dialog_form_grid()
+        label_spacer = QLabel("", dialog)
+        options_layout.addWidget(label_spacer, 0, 0)
+        options_layout.addWidget(convert_to_midi_checkbox, 0, 1)
+        long_name_checkbox = QCheckBox(
+            self._lt("Name MIDI files by track number and song title"), dialog
+        )
+        long_name_checkbox.setChecked(self._long_midi_filenames_enabled())
+        long_name_checkbox.setToolTip(
+            self._t("filename_policy.long_read_floppy.tooltip")
+        )
+        long_name_checkbox.setEnabled(not filenames_are_forced)
+        options_layout.addWidget(long_name_checkbox, 1, 1)
+        if filenames_are_forced:
+            filename_reason = self._preparation_forced_option_reason(
+                "Name MIDI files by track number and song title", "Off",
+            )
+            long_name_checkbox.setToolTip(filename_reason)
+
+        trim_titles_checkbox = QCheckBox(self._lt("Trim title spaces after reading"), dialog)
+        trim_titles_checkbox.setChecked(
+            self.settings.value(self.SETTING_READ_FLOPPY_TRIM_TITLES, False, type=bool)
+        )
+        trim_titles_checkbox.setToolTip(
+            self._lt("After reading, remove leading/trailing title spaces and collapse repeated spaces.")
+        )
+        if title_trimming_is_forced:
+            trim_titles_checkbox.setChecked(True)
+            trim_titles_checkbox.setEnabled(False)
+            trim_reason = self._preparation_forced_option_reason(
+                "Trim title spaces after reading", "On",
+            )
+            trim_titles_checkbox.setToolTip(trim_reason)
+
+        options_layout.addWidget(trim_titles_checkbox, 2, 1)
+        if conversion_is_forced or filenames_are_forced or title_trimming_is_forced:
+            preparation_hint = QLabel(self._preparation_options_hint())
+            preparation_hint.setWordWrap(True)
+            options_layout.addWidget(preparation_hint, 3, 1)
+        layout.addLayout(options_layout)
+        return {
+            "convert_to_midi": convert_to_midi_checkbox,
+            "long_filenames": long_name_checkbox,
+            "trim_titles": trim_titles_checkbox,
+        }, label_spacer
+
+    def _save_disk_import_options(self, controls):
+        options = {name: control.isChecked() for name, control in controls.items()}
+        # Destination requirements must not overwrite the user's manual choices.
+        if controls["convert_to_midi"].isEnabled():
+            self.settings.setValue(self.SETTING_READ_FLOPPY_CONVERT_TO_MIDI, options["convert_to_midi"])
+        if controls["long_filenames"].isEnabled():
+            self._set_long_midi_filenames_enabled(options["long_filenames"])
+        if controls["trim_titles"].isEnabled():
+            self.settings.setValue(self.SETTING_READ_FLOPPY_TRIM_TITLES, options["trim_titles"])
+        return options
+
     def _choose_floppy_read_options(self, *, default_recovery=False):
         devices = self._discover_floppy_devices()
         if devices is None:
@@ -24849,81 +24972,7 @@ class MidiTitleWindow(SelfUpdateMixin, PendingChangesMixin, CatalogActionsMixin,
         recovery_layout.addWidget(recovery_hint, 1, 1)
         layout.addLayout(recovery_layout)
 
-        preparation_profile = self._preparation_profile()
-        conversion_is_forced = bool(preparation_profile.song_format)
-        filenames_are_forced = self._preparation_requires_dos83_filenames()
-        title_trimming_is_forced = preparation_profile.trim_title_spaces
-
-        convert_to_midi_checkbox = QCheckBox("Convert E-SEQ files to MIDI after reading")
-        convert_to_midi_checkbox.setChecked(
-            self.settings.value(
-                self.SETTING_READ_FLOPPY_CONVERT_TO_MIDI,
-                self.DEFAULT_READ_FLOPPY_CONVERT_TO_MIDI,
-                type=bool,
-            )
-        )
-        convert_to_midi_checkbox.setToolTip(
-            self._lt('After the floppy opens, queue detected Yamaha E-SEQ songs for Standard MIDI conversion.')
-        )
-        if conversion_is_forced:
-            convert_to_midi_checkbox.setChecked(preparation_profile.song_format == "midi")
-            convert_to_midi_checkbox.setEnabled(False)
-            conversion_reason = self._preparation_forced_option_reason(
-                "Convert E-SEQ files to MIDI after reading",
-                "On" if convert_to_midi_checkbox.isChecked() else "Off",
-            )
-            convert_to_midi_checkbox.setToolTip(conversion_reason)
-
-        convert_layout = QGridLayout()
-        convert_layout.setContentsMargins(0, 0, 0, 0)
-        convert_layout.setHorizontalSpacing(12)
-        convert_layout.setColumnStretch(1, 1)
-        convert_label_spacer = QLabel("")
-        convert_layout.addWidget(convert_label_spacer, 0, 0)
-        convert_layout.addWidget(convert_to_midi_checkbox, 0, 1)
-        long_name_checkbox = QCheckBox(
-            self._lt("Name MIDI files by track number and song title")
-        )
-        long_name_checkbox.setChecked(self._long_midi_filenames_enabled())
-        long_name_checkbox.setToolTip(
-            self._t("filename_policy.long_read_floppy.tooltip")
-        )
-        long_name_checkbox.setEnabled(not filenames_are_forced)
-        convert_layout.addWidget(long_name_checkbox, 1, 1)
-        if filenames_are_forced:
-            filename_reason = self._preparation_forced_option_reason(
-                "Name MIDI files by track number and song title", "Off",
-            )
-            long_name_checkbox.setToolTip(filename_reason)
-        layout.addLayout(convert_layout)
-
-        trim_titles_checkbox = QCheckBox(self._lt("Trim title spaces after reading"))
-        trim_titles_checkbox.setChecked(
-            self.settings.value(self.SETTING_READ_FLOPPY_TRIM_TITLES, False, type=bool)
-        )
-        trim_titles_checkbox.setToolTip(
-            self._lt("After reading, remove leading/trailing title spaces and collapse repeated spaces.")
-        )
-        if title_trimming_is_forced:
-            trim_titles_checkbox.setChecked(True)
-            trim_titles_checkbox.setEnabled(False)
-            trim_reason = self._preparation_forced_option_reason(
-                "Trim title spaces after reading", "On",
-            )
-            trim_titles_checkbox.setToolTip(trim_reason)
-
-        trim_layout = QGridLayout()
-        trim_layout.setContentsMargins(0, 0, 0, 0)
-        trim_layout.setHorizontalSpacing(12)
-        trim_layout.setColumnStretch(1, 1)
-        trim_label_spacer = QLabel("")
-        trim_layout.addWidget(trim_label_spacer, 0, 0)
-        trim_layout.addWidget(trim_titles_checkbox, 0, 1)
-        if conversion_is_forced or filenames_are_forced or title_trimming_is_forced:
-            preparation_hint = QLabel(self._preparation_options_hint())
-            preparation_hint.setWordWrap(True)
-            trim_layout.addWidget(preparation_hint, 1, 1)
-        layout.addLayout(trim_layout)
+        import_controls, import_label_spacer = self._add_disk_import_options(dialog, layout)
         # Keep form rows together when the user enlarges the window.
         layout.addStretch(1)
 
@@ -24943,8 +24992,7 @@ class MidiTitleWindow(SelfUpdateMixin, PendingChangesMixin, CatalogActionsMixin,
             retries_label,
             gw_image_type_label,
             recovery_label_spacer,
-            convert_label_spacer,
-            trim_label_spacer,
+            import_label_spacer,
         ]
         form_label_width = max(label.sizeHint().width() for label in form_labels)
         for label in form_labels:
@@ -25009,16 +25057,11 @@ class MidiTitleWindow(SelfUpdateMixin, PendingChangesMixin, CatalogActionsMixin,
 
         source_kind = source_combo.currentData()
         recover = recovery_checkbox.isChecked()
-        convert_to_midi = convert_to_midi_checkbox.isChecked()
-        long_filenames = long_name_checkbox.isChecked()
-        trim_titles = trim_titles_checkbox.isChecked()
-        if not conversion_is_forced:
-            self.settings.setValue(self.SETTING_READ_FLOPPY_CONVERT_TO_MIDI, convert_to_midi)
-        if not filenames_are_forced:
-            self._set_long_midi_filenames_enabled(long_filenames)
+        import_options = self._save_disk_import_options(import_controls)
+        convert_to_midi = import_options["convert_to_midi"]
+        long_filenames = import_options["long_filenames"]
+        trim_titles = import_options["trim_titles"]
         self.settings.setValue(self.SETTING_READ_FLOPPY_START_RECOVERY, recover)
-        if not title_trimming_is_forced:
-            self.settings.setValue(self.SETTING_READ_FLOPPY_TRIM_TITLES, trim_titles)
         if source_kind == "floppy_usb":
             drive_info = drive_combo.currentData()
             if not isinstance(drive_info, FloppyDriveInfo):
@@ -26171,21 +26214,82 @@ class MidiTitleWindow(SelfUpdateMixin, PendingChangesMixin, CatalogActionsMixin,
             f"{self._lt('All Files')} (*)"
         )
 
-    def open_image_dialog(self):
-        filters = self._image_open_filters()
+    def _choose_image_open_options(self):
+        dialog = QDialog(self)
+        apply_window_icon(dialog)
+        dialog.setWindowTitle("Open Image")
+        dialog.setModal(True)
+        dialog.setMinimumWidth(560)
+
+        layout = QVBoxLayout(dialog)
+        layout.setContentsMargins(18, 18, 18, 18)
+        layout.setSpacing(8)
+
         default_path = self._existing_directory_for_dialog_path(
             self.settings.value(self.SETTING_OPEN_IMAGE_LOCATION, "")
         ) or os.path.expanduser("~")
-        image_path, _ = QFileDialog.getOpenFileName(
-            self,
-            self._lt("Open Floppy Image"),
-            default_path,
-            filters,
+        image_edit = QLineEdit(dialog)
+        image_edit.setObjectName("imagePath")
+        image_edit.setPlaceholderText(self._lt("Choose a floppy image"))
+        browse_button = QPushButton(self._lt("Browse..."), dialog)
+        image_row = QHBoxLayout()
+        image_row.addWidget(image_edit, stretch=1)
+        image_row.addWidget(browse_button)
+        form_grid = self._make_dialog_form_grid()
+        image_label = self._add_dialog_form_row(form_grid, 0, "Image:", image_row)
+        layout.addLayout(form_grid)
+
+        import_controls, import_label_spacer = self._add_disk_import_options(dialog, layout)
+        self._align_dialog_form_labels([image_label, import_label_spacer])
+        layout.addStretch(1)
+
+        def browse_image():
+            image_path, _ = QFileDialog.getOpenFileName(
+                dialog,
+                self._lt("Open Floppy Image"),
+                image_edit.text().strip() or default_path,
+                self._image_open_filters(),
+            )
+            if image_path:
+                image_edit.setText(image_path)
+
+        browse_button.clicked.connect(browse_image)
+
+        def accept_image():
+            image_path = image_edit.text().strip()
+            if not image_path:
+                return
+            if not os.path.isfile(image_path):
+                QMessageBox.warning(
+                    dialog, self._lt("Image Not Found"),
+                    self._lt("The selected image file does not exist:\n\n{path}", path=image_path),
+                )
+                return
+            dialog.accept()
+
+        buttons = self._make_dialog_button_box(
+            QDialogButtonBox.Open | QDialogButtonBox.Cancel, dialog,
         )
-        if not image_path:
-            return
+        buttons.accepted.connect(accept_image)
+        buttons.rejected.connect(dialog.reject)
+        open_button = buttons.button(QDialogButtonBox.Open)
+        open_button.setEnabled(False)
+        image_edit.textChanged.connect(lambda text: open_button.setEnabled(bool(text.strip())))
+        layout.addWidget(buttons)
+
+        if self._exec_child_dialog(dialog) != QDialog.Accepted:
+            return None
+
+        image_path = image_edit.text().strip()
+        options = self._save_disk_import_options(import_controls)
         self.settings.setValue(self.SETTING_OPEN_IMAGE_LOCATION, os.path.dirname(image_path))
-        self.load_image_file(image_path)
+        return {"source": image_path, **options}
+
+    def open_image_dialog(self):
+        options = self._choose_image_open_options()
+        if not options:
+            return
+        self.load_image_file(options["source"], import_options=options)
 
     def repair_image_boot_sector_dialog(self):
         default_path = self._existing_directory_for_dialog_path(
@@ -26438,7 +26542,7 @@ class MidiTitleWindow(SelfUpdateMixin, PendingChangesMixin, CatalogActionsMixin,
         self.load_floppy_drive(default_recovery=True)
 
     @zip_import_operation
-    def load_image_file(self, image_path, prevalidated=False):
+    def load_image_file(self, image_path, prevalidated=False, *, import_options=None):
         self._log_event(
             "Image",
             "Open requested",
@@ -26529,9 +26633,10 @@ class MidiTitleWindow(SelfUpdateMixin, PendingChangesMixin, CatalogActionsMixin,
         if not prevalidated and not self._prepare_for_disk_load("this floppy image"):
             return
 
-        self.pendingFloppyReadConvertToMidi = False
-        self.pendingFloppyReadLongFilenames = False
-        self.pendingFloppyReadTrimTitles = False
+        import_options = import_options or {}
+        self.pendingFloppyReadConvertToMidi = bool(import_options.get("convert_to_midi"))
+        self.pendingFloppyReadLongFilenames = bool(import_options.get("long_filenames"))
+        self.pendingFloppyReadTrimTitles = bool(import_options.get("trim_titles"))
         self._start_disk_load_worker(
             load_kind="image",
             source=image_path,
@@ -29167,7 +29272,8 @@ class MidiTitleWindow(SelfUpdateMixin, PendingChangesMixin, CatalogActionsMixin,
         priority. Apply catalog order only to MIDI rows after conversion, so
         cancellation cannot reorder the remaining native E-SEQ performances.
         """
-        if (not catalogs_enabled(self) or self._eseq_order_changed()
+        if ((not catalogs_enabled(self) and self._preparation_profile().key != "e3_850")
+                or self._eseq_order_changed()
                 or getattr(self, "pendingRegularOrderKeyEdits", {})):
             return []
         image_mode = self.is_image_mode()
@@ -29251,6 +29357,13 @@ class MidiTitleWindow(SelfUpdateMixin, PendingChangesMixin, CatalogActionsMixin,
     def _convert_loaded_floppy_to_midi_after_read_impl(self):
         if not self.pendingFloppyReadConvertToMidi:
             return
+        if (MidiTitleWindow._preparation_profile(self).song_format == "midi"
+                and (getattr(self, "_destination_preparation_queued", False)
+                     or getattr(self, "_preparing_destination", False))):
+            session = self.image_session
+            QTimer.singleShot(25, self, lambda: self._convert_loaded_floppy_to_midi_after_read()
+                              if self.image_session is session else None)
+            return
         use_long_filenames = self.pendingFloppyReadLongFilenames
         self.pendingFloppyReadConvertToMidi = False
         self.pendingFloppyReadLongFilenames = False
@@ -29261,6 +29374,8 @@ class MidiTitleWindow(SelfUpdateMixin, PendingChangesMixin, CatalogActionsMixin,
         if MidiTitleWindow._preparation_profile(self).song_format == "midi":
             # Loading the session already queued preparation and may have
             # completed it. Do not convert again or report a missing E-SEQ file.
+            self.pendingFloppyReadLongFilenames = use_long_filenames
+            self._apply_pending_floppy_read_long_filenames()
             QTimer.singleShot(0, self._offer_post_load_sequence_conversions)
             return
         if self.image_session is None:

@@ -1,13 +1,20 @@
-"""Keep Qt objects within the lifetime of the tests that create them."""
+"""Configure Qt fonts and keep widgets within the tests that create them."""
 
 import gc
 import os
+from pathlib import Path
+import sys
 
 import pytest
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+if sys.platform == "win32" and os.environ["QT_QPA_PLATFORM"].split(":", 1)[0] == "offscreen":
+    # Windows offscreen Qt uses FreeType, which does not discover system fonts.
+    # Without this it measures placeholder boxes instead of real text.
+    os.environ.setdefault("QT_QPA_FONTDIR", str(Path(os.environ.get("WINDIR", "C:/Windows")) / "Fonts"))
 
 from PySide6.QtCore import QCoreApplication, QEvent
+from PySide6.QtGui import QFont, QFontDatabase
 from PySide6.QtWidgets import QApplication
 
 
@@ -15,7 +22,17 @@ from PySide6.QtWidgets import QApplication
 def qt_application():
     # Retain one application throughout the run. Do not explicitly destroy it:
     # PySide owns its shutdown and other session fixtures may still reference it.
-    return QApplication.instance() or QApplication([])
+    application = QApplication.instance() or QApplication([])
+    if sys.platform == "win32" and application.platformName() == "offscreen":
+        # FreeType's directory scan omits collections, including Windows' CJK
+        # fonts. Register them explicitly for translated layout tests.
+        for path in Path(os.environ["QT_QPA_FONTDIR"]).glob("*.ttc"):
+            QFontDatabase.addApplicationFont(str(path))
+        if "Segoe UI" in QFontDatabase.families():
+            font = QFont(application.font())
+            font.setFamily("Segoe UI")
+            application.setFont(font)
+    return application
 
 
 @pytest.fixture(autouse=True)

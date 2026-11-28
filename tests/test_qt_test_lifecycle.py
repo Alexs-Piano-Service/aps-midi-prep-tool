@@ -1,4 +1,4 @@
-"""Exercise Qt fixture teardown across real pytest test boundaries."""
+"""Exercise shared Qt font setup and teardown across real pytest boundaries."""
 
 import os
 from pathlib import Path
@@ -7,6 +7,13 @@ import sys
 import textwrap
 
 import pytest
+from PySide6.QtGui import QFontDatabase, QFontMetrics
+
+
+def test_layout_tests_have_real_fonts(qt_application):
+    assert QFontDatabase.families(), "Qt has no fonts; check QT_QPA_FONTDIR before testing layouts"
+    metrics = QFontMetrics(qt_application.font())
+    assert all(metrics.inFont(char) for char in "Inspecting Disk"), "Qt is measuring missing-glyph boxes"
 
 
 LIFECYCLE_SUITE = """

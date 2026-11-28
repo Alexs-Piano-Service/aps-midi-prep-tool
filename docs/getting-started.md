@@ -37,6 +37,13 @@ which hold a disk's songs and catalog together.
 | A physical floppy | **Disk → Read Floppy...**. For an irreplaceable disk, first make a copy with **Disk → Create Image from Floppy...**. |
 | A ZIP containing songs | Drag the ZIP into the main window; APS extracts supported files, including songs in subfolders. |
 
+**Open Image** opens an options dialog. Choose the image with **Browse...**, then
+review the same song-processing choices offered by **Read Floppy**: convert
+E-SEQ to MIDI, name MIDI files by track number and song title, and trim title
+spaces. Both dialogs remember your choices and apply the selected **Preparing
+for** requirements. Drive and recovery controls appear only in **Read Floppy**.
+Choose **Open** to load the image with those options.
+
 Open one disk image at a time, separately from loose song files. A ZIP containing
 multiple images, or an image alongside songs, is rejected without importing
 anything. Extract it first, then open one image or select the songs separately.

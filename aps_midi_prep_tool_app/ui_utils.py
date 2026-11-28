@@ -4,6 +4,7 @@ import sys
 from PySide6.QtWidgets import QApplication, QDialog, QFrame, QLabel, QScrollArea, QVBoxLayout, QWidget
 from PySide6.QtGui import QPalette, QPixmap, QTextLayout, QTextOption
 from PySide6.QtCore import QByteArray, QEvent, QMargins, QObject, QPoint, QRect, QSize, Qt, QTimer
+from shiboken6 import isValid
 
 from .logo_assets import embedded_logo_dt, embedded_logo_lt
 
@@ -105,6 +106,7 @@ class _CenterDialogOnShow(QObject):
         super().__init__(dialog)
         self.parent_widget = parent_widget
         self.window_handle = dialog.windowHandle()
+        self.detached = False
         self.shown = False
         self.geometry_changed = False
         self.frame_attempts = 0
@@ -115,17 +117,29 @@ class _CenterDialogOnShow(QObject):
             self.window_handle.installEventFilter(self)
 
     def _detach(self):
+        if self.detached:
+            return
+        self.detached = True
         self.frame_timer.stop()
         dialog = self.parent()
-        dialog.removeEventFilter(self)
-        if self.window_handle is not None:
-            self.window_handle.removeEventFilter(self)
-        dialog._aps_center_on_show = None
+        if dialog is not None and isValid(dialog):
+            dialog.removeEventFilter(self)
+            if getattr(dialog, "_aps_center_on_show", None) is self:
+                dialog._aps_center_on_show = None
+        handle, self.window_handle = self.window_handle, None
+        # Native file dialogs can destroy their QWindow before QWidget emits
+        # Hide. The Python wrapper survives, but cannot receive Qt calls.
+        if handle is not None and isValid(handle):
+            handle.removeEventFilter(self)
         self.deleteLater()
 
     def _finish_positioning(self):
+        if self.detached:
+            return
         dialog = self.parent()
-        if self.geometry_changed or not dialog.isVisible():
+        if (dialog is None or not isValid(dialog)
+                or self.window_handle is None or not isValid(self.window_handle)
+                or self.geometry_changed or not dialog.isVisible()):
             self._detach()
             return
         margins = self.window_handle.frameMargins()
@@ -142,6 +156,8 @@ class _CenterDialogOnShow(QObject):
         _position_dialog_on_parent(dialog, self.parent_widget)
 
     def eventFilter(self, watched, event):
+        if self.detached:
+            return False
         # Qt owns this filter through the dialog. Keeping a Python reference
         # back to it would delay native destruction past exec() and can leave
         # queued window events targeting a deleted parentless message box.
@@ -160,7 +176,7 @@ class _CenterDialogOnShow(QObject):
             elif event.type() == QEvent.Hide:
                 self._detach()
         elif (watched is self.window_handle and event.type() == QEvent.Expose
-              and self.shown and self.window_handle.isExposed()):
+              and self.shown and isValid(self.window_handle) and self.window_handle.isExposed()):
             # On X11 the window manager supplies the decorated frame after
             # showEvent. Finish positioning once that native frame is known.
             # Process the native event first so frame margins are current.

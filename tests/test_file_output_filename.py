@@ -5,9 +5,14 @@ from pathlib import Path
 import pytest
 
 from aps_midi_prep_tool_app import main_window
+from aps_midi_prep_tool_app.eseq_converter import convert_midi_bytes_to_eseq_bytes
+from aps_midi_prep_tool_app.dos83_renamer import is_dos83_filename
+from aps_midi_prep_tool_app.eseq_pianodir import PianodirMetadata, PianodirTrackEntry, build_pianodir_bytes
 from aps_midi_prep_tool_app.smart_pianosoft import (
     parse_smart_pianosoft_disk_title, parse_smart_pianosoft_song_catalog,
 )
+from aps_midi_prep_tool_app.yamaha_catalog_delivery import image_catalog_payloads
+from aps_midi_prep_tool_app.preparation_profiles import get_preparation_profile, get_preparation_medium
 from test_preparation_file_output import (  # noqa: F401
     _catalog_image, _digest, _load_floppy, _make_image, _settle_import, _song, destination_window,
 )
@@ -148,23 +153,92 @@ def test_added_file_cannot_take_an_existing_imports_hidden_source_identity(
 
 
 @pytest.mark.parametrize("eseq", (False, True))
-def test_yamaha_folder_export_keeps_short_names_and_catalog_references(
-    destination_window, tmp_path, eseq,
+@pytest.mark.parametrize("long_names", (False, True))
+@pytest.mark.parametrize("profile", ("enspire", "e3_850"))
+def test_floppy_read_naming_option_controls_catalog_backed_folder_export(
+    destination_window, tmp_path, eseq, long_names, profile,
 ):
-    window = destination_window("enspire")
+    window = destination_window(profile, persisted=True)
     source_image, original_digest, _original_song = _catalog_image(tmp_path / "source", eseq=eseq)
+    window._set_long_midi_filenames_enabled(long_names)
+    window.pendingFloppyReadLongFilenames = long_names
+    window.pendingFloppyReadConvertToMidi = True
+    window.pendingFloppyReadTrimTitles = True
     _load_floppy(window, source_image)
-    window.pendingFloppyReadLongFilenames = True
-    window.pendingFloppyReadConvertToMidi = False
 
-    assert window._apply_pending_floppy_read_long_filenames() == 0
-    assert not window.pendingImageExportFilenames
+    row, source, kind, _filename = next(window._preparation_song_rows())
+    assert kind == "midi"
+    expected_name = "01 - Automatic preparation.mid" if long_names else "SONG.MID"
+    assert window.table.item(row, 3).text() == expected_name
+    assert not window.pendingFloppyReadLongFilenames
+    assert not window.pendingFloppyReadConvertToMidi
+    # Folder aliases never invalidate catalogs for disk/image delivery.
+    payloads = image_catalog_payloads(window)
+    if profile == "enspire":
+        songs = parse_smart_pianosoft_song_catalog(payloads["PSONG.MNG"])
+        assert songs[0].filename == "SONG.MID"
+    else:
+        assert payloads == {}
     output = tmp_path / "yamaha-export"
     exported = window._export_image_session_files_to_folder(str(output))
 
-    assert {Path(path).name for path in exported} == {"SONG.MID", "PSONG.MNG", "PDISK.MNG"}
-    songs = parse_smart_pianosoft_song_catalog((output / "PSONG.MNG").read_bytes())
-    assert [(song.filename, song.title) for song in songs] == [("SONG.MID", "Automatic preparation")]
-    assert (output / songs[0].filename).is_file()
-    assert parse_smart_pianosoft_disk_title((output / "PDISK.MNG").read_bytes()) == "Imported album"
+    keep_catalogs = not long_names and profile == "enspire"
+    assert {Path(path).name for path in exported} == (
+        {expected_name, "PSONG.MNG", "PDISK.MNG"} if keep_catalogs else {expected_name}
+    )
+    if keep_catalogs:
+        songs = parse_smart_pianosoft_song_catalog((output / "PSONG.MNG").read_bytes())
+        assert [(song.filename, song.title) for song in songs] == [(expected_name, "Automatic preparation")]
+        assert (output / songs[0].filename).is_file()
+        assert parse_smart_pianosoft_disk_title((output / "PDISK.MNG").read_bytes()) == "Imported album"
     assert _digest(source_image) == original_digest
+
+
+@pytest.mark.parametrize("profile", ("enspire", "e3_850"))
+def test_floppy_read_names_existing_and_converted_midi_in_one_sequence(destination_window, tmp_path, profile):
+    window = destination_window(profile)
+    midi = tmp_path / "FIRST.MID"
+    midi.write_bytes(_song())
+    eseq = tmp_path / "SECOND.FIL"
+    eseq.write_bytes(convert_midi_bytes_to_eseq_bytes(_song(0, note=72)))
+    pianodir = tmp_path / "PIANODIR.FIL"
+    pianodir.write_bytes(build_pianodir_bytes(
+        [PianodirTrackEntry(eseq.name, str(eseq), "Automatic preparation")],
+        metadata=PianodirMetadata(disk_title="Mixed album"),
+    ))
+    image_path = _make_image(tmp_path, [midi, eseq, pianodir])
+    original = _digest(image_path)
+    window.pendingFloppyReadLongFilenames = True
+    window.pendingFloppyReadConvertToMidi = True
+    _load_floppy(window, image_path)
+
+    rows = list(window._preparation_song_rows())
+    expected = ["01 - Automatic preparation.mid", "02 - Automatic preparation.mid"]
+    assert [window.table.item(row, 3).text() for row, *_ in rows] == expected
+    assert all(kind == "midi" for _row, _path, kind, _name in rows)
+    exported = window._export_image_session_files_to_folder(str(tmp_path / "mixed-output"))
+    assert {Path(path).name for path in exported} == set(expected)
+    assert _digest(image_path) == original
+
+
+def test_switch_to_mark_iv_replaces_folder_aliases_with_catalog_compatible_names(destination_window, tmp_path):
+    window = destination_window("enspire")
+    image, original, _song_bytes = _catalog_image(tmp_path / "source")
+    window.pendingFloppyReadLongFilenames = True
+    window.pendingFloppyReadConvertToMidi = True
+    _load_floppy(window, image)
+    assert window.pendingImageExportFilenames
+    profile = get_preparation_profile("mark_iv")
+    window._apply_preparation_profile(profile, get_preparation_medium(profile, "usb"))
+    _settle_import()
+
+    assert window._preparation_requires_dos83_filenames()
+    assert not window.pendingImageExportFilenames
+    row, _path, _kind, _name = next(window._preparation_song_rows())
+    short_name = window.table.item(row, 3).text()
+    assert is_dos83_filename(short_name)
+    exported = window._export_image_session_files_to_folder(str(tmp_path / "mark-iv"))
+    assert {Path(path).name for path in exported} == {short_name, "PSONG.MNG", "PDISK.MNG"}
+    songs = parse_smart_pianosoft_song_catalog((tmp_path / "mark-iv" / "PSONG.MNG").read_bytes())
+    assert songs[0].filename == short_name
+    assert _digest(image) == original

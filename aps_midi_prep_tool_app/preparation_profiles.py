@@ -202,19 +202,24 @@ def requires_yamaha_midi_catalogs(profile_or_key):
     """Whether the destination needs newly generated MIDI management files."""
     profile = (profile_or_key if isinstance(profile_or_key, PianoProfile)
                else get_preparation_profile(profile_or_key))
-    return profile.key in {"dsr1", "mark_ii_xg", "mark_iii", "mark_iv", "e3_850"}
+    return profile.key in {"dsr1", "mark_ii_xg", "mark_iii", "mark_iv"}
 
 
 def preserves_yamaha_midi_catalogs(profile_or_key):
     """Keep source Yamaha catalogs, including translated E-SEQ metadata."""
     profile = (profile_or_key if isinstance(profile_or_key, PianoProfile)
                else get_preparation_profile(profile_or_key))
-    return profile.category == "disklavier" and "midi" in profile.supported_song_formats
+    return (profile.key != "e3_850" and profile.category == "disklavier"
+            and "midi" in profile.supported_song_formats)
 
 
 def generate_yamaha_catalogs_enabled(settings):
-    """Use the saved manual choice, or the destination's default if unset."""
+    """Honor destination restrictions, then the manual choice or default."""
     if settings is None:
+        return False
+    # E3 USB preparation delivers MIDI files without legacy management files,
+    # including installations that saved the previous catalog-enabled default.
+    if settings.value(SETTING_PROFILE, "unsure") == "e3_850":
         return False
     default = requires_yamaha_midi_catalogs(settings.value(SETTING_PROFILE, "unsure"))
     return settings.value(SETTING_GENERATE_YAMAHA_CATALOGS, default, type=bool)

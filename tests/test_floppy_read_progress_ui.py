@@ -19,13 +19,13 @@ def _settle_native_placement(dialog):
 
 
 @pytest.mark.parametrize('style', ['Fusion', 'Windows'])
-@pytest.mark.parametrize('point_size,scale,language', [(9, 'compact', 'en'), (12, 'regular', 'de'), (16, 'large', 'ja')])
+@pytest.mark.parametrize('language', ['en', 'de', 'ja'])
+@pytest.mark.parametrize('point_size,scale', [(9, 'compact'), (12, 'regular'), (16, 'large')])
 def test_read_progress_geometry_is_fixed_across_stages(make_window, style, point_size, scale, language):
     if style not in QStyleFactory.keys():
         pytest.skip(f'{style} is unavailable')
-    parent = make_window(point_size, density=scale)
+    parent = make_window(point_size, density=scale, language=language)
     QApplication.setStyle(style)
-    parent.settings.setValue('language', language)
     dialog = QProgressDialog('Reading floppy...', 'Cancel', 0, 0, parent)
     parent._prepare_disk_read_progress_dialog(dialog)
     parent._show_centered_progress_dialog(dialog)
@@ -44,7 +44,8 @@ def test_read_progress_geometry_is_fixed_across_stages(make_window, style, point
     assert dialog.size().width() <= dialog.screen().availableGeometry().width()
     stages = dialog._aps_disk_read_stages
     assert stages.geometry().bottom() < label.contentsRect().top()
-    for caption in stages.captions:
+    for title, caption in zip(stages.TITLES, stages.captions):
+        assert caption.text() == main_window.translate_text(title, language)
         required = caption.fontMetrics().boundingRect(caption.rect(), Qt.TextWordWrap, caption.text())
         assert required.height() <= caption.height()
         assert required.width() <= caption.width()

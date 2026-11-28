@@ -9,6 +9,7 @@ import tempfile
 import uuid
 
 from .helpers.file_batch import publish_file_batch
+from .dos83_renamer import is_dos83_filename
 from .preparation_profiles import (
     SETTING_PROFILE, preserves_yamaha_midi_catalogs, generate_yamaha_catalogs_enabled,
 )
@@ -256,10 +257,38 @@ def write_catalog_payloads(payloads, *, backup_callback=None):
     return list(payloads)
 
 
-def image_catalog_payloads(window):
-    """Return image-relative catalogs for current MIDI rows and staged edits."""
+def validate_catalog_free_export_directories(directories):
+    """Reject stale destination catalogs before writing catalog-free MIDI output."""
+    for directory in sorted(set(directories)):
+        if not os.path.isdir(directory):
+            continue
+        for name in sorted(os.listdir(directory)):
+            if name.upper() in CATALOG_NAMES:
+                raise ValueError(
+                    f"The destination already contains a Yamaha catalog: {os.path.join(directory, name)}. "
+                    "Choose a folder without MNG catalogs for this export."
+                )
+
+
+def image_catalog_payloads(window, *, for_folder_export=False):
+    """Build catalogs against the actual destination filenames.
+
+    Legacy song records have fixed DOS 8.3 filename fields. A folder containing
+    descriptive export names cannot carry these catalogs; keep its source
+    metadata in the session for disk/image output instead.
+    """
     if not catalogs_enabled(window):
         return {}
+    export_paths = {}
+    incompatible_directories = set()
+    if for_folder_export:
+        for _row, path, kind, _name in window._preparation_song_rows():
+            if kind != "midi" or path in window.pendingImageDeletes:
+                continue
+            final = window._final_image_path(path)
+            export_paths[path] = window._image_folder_export_path(path, final)
+            if not is_dos83_filename(os.path.basename(export_paths[path])):
+                incompatible_directories.add(os.path.dirname(final))
     templates = {}
     pianodir_metadata = {}
     catalog_paths = {}
@@ -286,7 +315,7 @@ def image_catalog_payloads(window):
             parse_smart_pianosoft_disk_title(payload)
         templates.setdefault(directory, {})[name] = payload
         catalog_paths[(directory, name)] = window._final_image_path(path)
-    groups = {directory: [] for directory in templates}
+    groups = {directory: [] for directory in templates if directory not in incompatible_directories}
     for row in range(window.table.rowCount()):
         item = window.table.item(row, 1)
         if item is None:
@@ -296,6 +325,8 @@ def image_catalog_payloads(window):
             continue
         final = window._final_image_path(path)
         directory = os.path.dirname(final)
+        if directory in incompatible_directories:
+            continue
         if not catalog_generation_enabled(window) and directory not in templates and directory not in pianodir_metadata:
             continue
         template = templates.get(directory, {})
@@ -309,7 +340,7 @@ def image_catalog_payloads(window):
             title = window._row_raw_title(row)
         title = window.pendingImageTitleEdits.get(path, window.pendingSmartPianoSoftTitleEdits.get(path, title))
         record = build_smart_pianosoft_song_record(
-            os.path.basename(final), title, source_record=song.raw_record if song else b"",
+            os.path.basename(export_paths.get(path, final)), title, source_record=song.raw_record if song else b"",
             midi_format=_midi_type(window._pending_or_extracted_image_path(path)),
         )
         groups.setdefault(directory, []).append(record)

@@ -12,7 +12,7 @@ import pytest
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 from PySide6.QtCore import QSettings
-from PySide6.QtWidgets import QApplication, QDialog
+from PySide6.QtWidgets import QApplication, QDialog, QLineEdit, QPushButton
 
 from aps_midi_prep_tool_app import main_window, onboarding_dialog, startup_config
 from aps_midi_prep_tool_app.startup_config import (
@@ -268,6 +268,7 @@ def test_open_dialog_paths_use_config_and_remember_selection(application, monkey
     })
     selected = tmp_path / "Nalbantov"
     selected.mkdir()
+    (selected / "DSKA0000.HFE").touch()
     def open_file(_parent, _title, directory, _filters):
         assert directory == str(tmp_path)
         return str(selected / "DSKA0000.HFE"), ""
@@ -277,7 +278,13 @@ def test_open_dialog_paths_use_config_and_remember_selection(application, monkey
     monkeypatch.setattr(main_window.QFileDialog, "getOpenFileName", open_file)
     monkeypatch.setattr(main_window.QFileDialog, "getExistingDirectory", open_folder)
     loaded = []
-    monkeypatch.setattr(window, "load_image_file", loaded.append)
+    monkeypatch.setattr(window, "load_image_file", lambda path, **_kwargs: loaded.append(path))
+    def choose_image(dialog):
+        browse = next(button for button in dialog.findChildren(QPushButton) if "Browse" in button.text())
+        browse.click()
+        assert dialog.findChild(QLineEdit, "imagePath").text() == str(selected / "DSKA0000.HFE")
+        return QDialog.Accepted
+    monkeypatch.setattr(window, "_exec_child_dialog", choose_image)
     try:
         window.open_image_dialog()
         window.browse_directory()

@@ -44,8 +44,8 @@ For Mark II, Mark II XG, and Mark III, **Remove extra spaces from converted song
 titles** defaults to off in Bulk Extraction. Selecting one of these profiles
 turns the option off; you can enable it for a particular extraction if needed.
 
-For Yamaha controllers that use MIDI catalogs (DSR1, Mark II XG, Mark III, Mark IV,
-and E3/DKC-850), saving writes the album title in `PDISK.MNG` and song
+For Yamaha controllers that use MIDI catalogs (DSR1, Mark II XG, Mark III, and Mark IV),
+saving writes the album title in `PDISK.MNG` and song
 titles in `PSONG.MNG`. Missing catalogs are created; existing catalog fields are
 preserved. E-SEQ conversion carries titles and order from `PIANODIR.FIL` into
 the MIDI catalogs. This applies to Save, folder/ZIP/image exports, emulator disk
@@ -56,7 +56,17 @@ ENSPIRE/DKC-900 preserves and updates existing MIDI catalogs and catalogs
 derived from `PIANODIR.FIL`, but does not create them for songs without source
 catalogs. MIDI playback support alone does not enable new catalog generation.
 If only one MNG file exists, ENSPIRE keeps that file without creating its missing
-companion; a valid `PIANODIR.FIL` conversion may produce both.
+companion; a valid `PIANODIR.FIL` conversion may produce both. When descriptive
+filenames are requested, folder exports omit the MNG files for albums whose
+filenames cannot fit their fixed DOS 8.3 fields. Catalog song titles are embedded
+in the exported MIDI files instead. The session retains the source metadata for
+short-name disk/image output.
+Exports that omit catalogs require destination folders without existing MNG
+files, so stale catalogs cannot remain beside newly named songs.
+
+E3 / DKC-800 / DKC-850 preparation exports MIDI without MNG catalogs, even when
+the source includes them. Catalog creation is disabled for this profile. Source
+song titles and PIANODIR playback order are still used during preparation.
 
 Use **Settings → Save Options → Create Missing Yamaha Catalogs** to override
 catalog creation manually. The choice is remembered across restarts. Selecting
@@ -135,8 +145,11 @@ current filenames are incompatible. Existing valid names remain unchanged.
 Yamaha destinations that generate MIDI catalogs also use DOS 8.3 names for USB folders,
 so the filenames match the records in `PSONG.MNG`. Other USB and app folder
 destinations keep descriptive filenames. ENSPIRE leaves descriptive filename
-controls editable and enables them by default. Albums retaining Yamaha catalogs
-still use matching short names; this does not restrict other albums in the export.
+controls editable and enables them by default, as does E3. Checking **Name MIDI
+files by track number and song title** applies to existing MIDI and converted
+E-SEQ songs after preparation finishes. ENSPIRE folder exports with descriptive
+names omit incompatible Yamaha catalogs for the affected albums; short-name
+exports retain catalogs with matching filename references.
 **Settings → Use DOS 8.3 Filenames** controls short filenames when the selected
 destination does not require them.
 Long MIDI filenames use the track number and song title and do not require converting
