@@ -119,6 +119,12 @@ def test_preparation_rebase_clones_baseline_and_deliberate_edits(image_mode):
     before = _snapshot(source, "SONG.MID", "Original")
     after = _snapshot("album/SONG.FIL", "SONG.FIL", "Automatic")
     current = _snapshot("album/SONG.FIL", "RENAMED.FIL", "Deliberate title")
+    if image_mode:
+        # The image rename handler records the actual disk name separately
+        # from the visible filename, which can also be a folder-export alias.
+        current["state"]["pendingImageRenames"] = {
+            "album/SONG.FIL": "album/RENAMED.FIL",
+        }
     source_rows = [snapshot["rows"][0] for snapshot in (before, after, current)]
     original_values = [[_item_values(item) if item is not None else None for item in row]
                        for row in source_rows]

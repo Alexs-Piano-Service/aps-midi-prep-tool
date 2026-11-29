@@ -9,6 +9,8 @@ from aps_midi_prep_tool_app.catalog_table import is_catalog_preview_row
 from aps_midi_prep_tool_app.floppy_image import DISK_FORMAT_BY_KEY, FloppyImageSession
 from test_catalog_table import _catalog_rows, _load_album, _settle_catalog_refresh
 from test_prepared_image_delivery import _apply, window
+from test_smart_pianosoft import _pdisk_bytes
+from test_zip_drop import _drop
 
 
 @pytest.fixture(autouse=True)
@@ -95,8 +97,9 @@ def test_optional_generated_catalog_preview_can_be_omitted_individually(window, 
 
 
 @pytest.mark.parametrize("image_mode", (False, True), ids=("folder", "image"))
+@pytest.mark.parametrize("partial_save", (False, True), ids=("save", "partial-save"))
 def test_save_as_context_handoff_keeps_optional_generated_catalog_omitted(
-        window, monkeypatch, tmp_path, image_mode):
+        window, monkeypatch, tmp_path, image_mode, partial_save):
     originals = _load_album(window, tmp_path, image_mode, catalogs=False)
     _apply(window, "custom", "custom")
     window.toggle_yamaha_catalog_generation(True)
@@ -118,6 +121,85 @@ def test_save_as_context_handoff_keeps_optional_generated_catalog_omitted(
     assert all(Path(path).parent == output for path in window.listedFileInfo)
     assert {path: path.read_bytes() for path in originals} == originals
     assert not window.delivery_errors
+
+    # Omissions in this saved context are committed preferences, not changes
+    # to discard when a later ordinary Save invalidates the undo snapshots.
+    monkeypatch.setattr(window, "_prompt_for_title", lambda *_a, **_k: ("Saved song title", True))
+    window.edit_via_dialog(window._find_regular_row_for_path(str(output / "SONG.MID")))
+    write_catalogs = main_window.write_catalog_payloads
+    errors = []
+    if partial_save:
+        def fail_catalogs(*_a, **_k):
+            raise OSError("Catalog file is locked")
+        monkeypatch.setattr(main_window, "write_catalog_payloads", fail_catalogs)
+        monkeypatch.setattr(window, "_show_error_list", lambda *args, **_kwargs: errors.append(args))
+    window.save_pending_changes()
+    assert bool(errors) is partial_save
+    assert window.editUndoAllAction.isEnabled() is partial_save
+    window.undo_all_staged_changes()
+    _settle_catalog_refresh(window)
+    assert not window.editUndoAllAction.isEnabled()
+    assert not window._pending_changes_to_discard()
+    assert _omitted_names(window, False) == {"PDISK.MNG"}
+    assert set(_catalog_rows(window)) == {"PSONG.MNG"}
+    monkeypatch.setattr(main_window, "write_catalog_payloads", write_catalogs)
+    window.save_pending_changes()
+    assert not (output / "PDISK.MNG").exists()
+
+
+@pytest.mark.parametrize("restore", ("drop", "regenerate"))
+def test_restored_saved_omission_can_be_removed_and_undone_after_partial_save(
+        window, monkeypatch, tmp_path, restore):
+    _load_album(window, tmp_path, False, catalogs=False)
+    _apply(window, "custom", "custom")
+    window.toggle_yamaha_catalog_generation(True)
+    _settle_catalog_refresh(window)
+    _click_remove(window, "PDISK.MNG")
+    output = tmp_path / "saved-folder"
+    output.mkdir()
+    monkeypatch.setattr(main_window.QFileDialog, "getExistingDirectory", lambda *_a, **_k: str(output))
+    monkeypatch.setattr(main_window.QMessageBox, "question", lambda *_a, **_k: main_window.QMessageBox.Yes)
+    window.save_as_changes()
+    catalog = output / "PDISK.MNG"
+
+    if restore == "drop":
+        catalog.write_bytes(_pdisk_bytes(""))
+        _drop(window.table, catalog)
+        _settle_catalog_refresh(window)
+        assert "PDISK.MNG" in _catalog_rows(window)
+        window.undo_last_staged_batch()
+        _settle_catalog_refresh(window)
+        assert _omitted_names(window, False) == {"PDISK.MNG"}
+        assert window.loadedRegularCatalogOmissions == {str(catalog)}
+        _drop(window.table, catalog)
+    else:
+        _apply(window, "mark_iv", "usb")
+        window.save_pending_changes()
+        assert catalog.exists()
+        _apply(window, "custom", "custom")
+    _settle_catalog_refresh(window)
+    assert not _omitted_names(window, False)
+    assert "PDISK.MNG" in _catalog_rows(window)
+    window._clear_staging_history()
+
+    _click_remove(window, "PDISK.MNG")
+    monkeypatch.setattr(window, "_prompt_for_title", lambda *_a, **_k: ("Saved song title", True))
+    window.edit_via_dialog(window._find_regular_row_for_path(str(output / "SONG.MID")))
+    errors = []
+
+    def fail_catalogs(*_a, **_k):
+        raise OSError("Catalog file is locked")
+
+    monkeypatch.setattr(main_window, "write_catalog_payloads", fail_catalogs)
+    monkeypatch.setattr(window, "_show_error_list", lambda *args, **_kwargs: errors.append(args))
+    window.save_pending_changes()
+    assert errors and window.pendingYamahaCatalogPayloads
+    window.undo_all_staged_changes()
+    _settle_catalog_refresh(window)
+
+    assert not _omitted_names(window, False)
+    assert set(_catalog_rows(window)) == {"PDISK.MNG", "PSONG.MNG"}
+    assert not window.editUndoAllAction.isEnabled()
 
 
 @pytest.mark.parametrize("image_mode", (False, True), ids=("folder", "image"))

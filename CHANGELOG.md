@@ -35,6 +35,16 @@ with release sections grouped by version and date.
 
 ### Fixed
 
+- Clear unfinished Yamaha catalog changes when Undo All follows a partially
+  successful Save. Restore catalog rows from the files still on disk and keep
+  song-title edits that were already saved.
+- Cancel stalled SoundFont requests when their dialogs close, and keep download
+  workers and their windows alive until shutdown completes.
+- Reject split SysEx and F7 escape packets before paired playback or export can
+  alter their message boundaries. Continue accepting complete GM and Yamaha
+  SysEx messages, and keep original files intact when preparation is rejected.
+- Reject zero or malformed MIDI tempo events before calculating paired-audio
+  timing, preventing collapsed note durations in verified exports.
 - Confirm image replacement at the final destination after applying its
   extension and album folder. Require explicit replacement consent through
   publication and preserve files that appear while a new image is being saved,

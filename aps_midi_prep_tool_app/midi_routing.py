@@ -1,10 +1,6 @@
 """Validate MIDI routing before reducing source tracks to one playback stream."""
 
-from .midi_type0_converter import _midi_port_number, _parse_track_events
-from .smf import parse_smf_layout
-
-
-def require_single_playback_port(midi, payload, *, check_cancel=None):
+def require_single_playback_port(midi, *, check_cancel=None):
     """Reject routing that a single-destination Disklavier stream cannot retain.
 
     Port declarations apply only to subsequent events in their own source
@@ -14,19 +10,8 @@ def require_single_playback_port(midi, payload, *, check_cancel=None):
     number. Unused declarations and discarded CD-control messages need no
     destination, but musical SysEx matters just as much as channel messages.
     """
-    # Mido tolerates empty/oversized port payloads by supplying port 0 or
-    # taking the first byte. Those guesses are unsafe when flattening routes.
-    _header, chunks, _end = parse_smf_layout(payload)
-    for chunk in chunks:
-        if chunk["id"] != b"MTrk":
-            continue
-        if check_cancel is not None:
-            check_cancel()
-        events, _end_tick = _parse_track_events(payload[chunk["data_start"]:chunk["data_end"]])
-        for _tick, _order, raw in events:
-            if raw[:2] == b"\xff\x21" and _midi_port_number(raw) is None:
-                raise ValueError("Invalid MIDI-port metadata: a port declaration must contain exactly one byte.")
-
+    # validate_playback_smf must check raw port payloads before Mido can guess
+    # a port from malformed metadata. Here every declaration has one byte.
     ports = set()
     for track in midi.tracks:
         port = 0

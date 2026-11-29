@@ -7,7 +7,8 @@ from aps_midi_prep_tool_app import main_window
 from aps_midi_prep_tool_app.helpers import file_batch
 from aps_midi_prep_tool_app.floppy_image import DISK_FORMAT_BY_KEY, FloppyImageSession, create_floppy_images_from_files
 from aps_midi_prep_tool_app.yamaha_catalog_delivery import regular_catalog_payloads, image_catalog_payloads
-from test_prepared_image_delivery import window, _apply, _song
+from test_prepared_image_delivery import window, _apply, _song, _title
+from test_catalog_table import _catalog_rows, _settle_catalog_refresh
 from test_smart_pianosoft import _psong_bytes, _pdisk_bytes
 
 
@@ -112,6 +113,126 @@ def test_failed_catalog_retirement_rolls_back_renames_and_keeps_edits(window, al
     assert not (source / '01 - Moon River.mid').exists()
     assert window.pendingRegularRenames
     assert window.pendingRegularCatalogDeletes
+
+
+@pytest.mark.parametrize('backups', [False, True])
+@pytest.mark.parametrize('edit_after_save', [False, True])
+@pytest.mark.parametrize('omit_catalog_first', [False, True])
+def test_undo_all_after_partial_save_cancels_catalog_retirement(
+        window, album, monkeypatch, backups, edit_after_save, omit_catalog_first):
+    source, original = album
+    song = source / 'SONG.MID'
+    window.backup_checkbox.setChecked(backups)
+    if omit_catalog_first:
+        window.handle_cell_clicked(window._find_regular_row_for_path(str(source / 'PSONG.MNG')), 0)
+        assert window.pendingRegularCatalogOmissions
+    monkeypatch.setattr(window, '_prompt_for_title', lambda *_a, **_k: ('Saved title', True))
+    window.edit_via_dialog(window._find_regular_row_for_path(str(song)))
+    window.create_long_midi_filenames()
+    collision = source / window.pendingRegularRenames[str(song)]
+    collision.write_bytes(b'Unrelated file created after staging the rename')
+    collision_bytes = collision.read_bytes()
+
+    window.save_pending_changes()
+
+    assert window.catalog_test_errors
+    assert _title(song) == 'Saved title'
+    saved_song = song.read_bytes()
+    assert not window.pendingEdits
+    assert window.pendingRegularRenames and window.pendingRegularCatalogDeletes
+    assert window.editUndoAllAction.isEnabled()
+    if edit_after_save:
+        monkeypatch.setattr(window, '_prompt_for_title', lambda *_a, **_k: ('Unfinished title', True))
+        window.edit_via_dialog(window._find_regular_row_for_path(str(song)))
+    window.editUndoAllAction.trigger()
+    _settle_catalog_refresh(window)
+
+    assert not window.pendingRegularCatalogDeletes
+    assert not window.pendingRegularCatalogOmissions
+    assert not window.pendingYamahaCatalogPayloads
+    assert not window.pendingRegularRenames
+    assert not window.pendingEdits
+    assert not window.editUndoAction.isEnabled()
+    assert not window.editUndoAllAction.isEnabled()
+    assert not window._pending_changes_to_discard()
+    assert window._row_raw_title(window._find_regular_row_for_path(str(song))) == 'Saved title'
+    for name in ('PSONG.MNG', 'PDISK.MNG'):
+        row = _catalog_rows(window)[name]
+        assert window.table.item(row, 1).text() == str(source / name)
+        assert window.table.item(row, 4).text() == 'Present'
+
+    window.catalog_test_errors.clear()
+    window.save_pending_changes()
+
+    assert not window.catalog_test_errors
+    assert song.read_bytes() == saved_song
+    assert collision.read_bytes() == collision_bytes
+    for name in ('PSONG.MNG', 'PDISK.MNG'):
+        assert (source / name).read_bytes() == original[source / name]
+
+
+@pytest.mark.parametrize('backups', [False, True])
+def test_undo_all_discards_failed_catalog_update_after_song_title_commits(
+        window, album, monkeypatch, backups):
+    source, original = album
+    song = source / 'SONG.MID'
+    window.backup_checkbox.setChecked(backups)
+    monkeypatch.setattr(window, '_prompt_for_title', lambda *_a, **_k: ('Saved title', True))
+    window.edit_via_dialog(window._find_regular_row_for_path(str(song)))
+    window.imagePianodirTitleEdit.setText('Unfinished album title')
+    write_catalogs = main_window.write_catalog_payloads
+
+    def fail_catalogs(*_a, **_k):
+        raise OSError('Catalog files are locked')
+
+    monkeypatch.setattr(main_window, 'write_catalog_payloads', fail_catalogs)
+    window.save_pending_changes()
+    assert window.catalog_test_errors
+    assert window.pendingYamahaCatalogPayloads
+    assert _title(song) == 'Saved title'
+    assert window.editUndoAllAction.isEnabled()
+    assert 'catalog' in window.editReviewChangesAction.toolTip().lower()
+    saved_song = song.read_bytes()
+
+    window.editUndoAllAction.trigger()
+    _settle_catalog_refresh(window)
+
+    assert not window.pendingYamahaCatalogPayloads
+    assert not window._pending_changes_to_discard()
+    assert not window.editUndoAllAction.isEnabled()
+    assert window.imagePianodirTitleEdit.text() == 'Album'
+    for row in _catalog_rows(window).values():
+        assert window.table.item(row, 4).text() == 'Present'
+    monkeypatch.setattr(main_window, 'write_catalog_payloads', write_catalogs)
+    window.catalog_test_errors.clear()
+    window.save_pending_changes()
+    assert not window.catalog_test_errors
+    assert song.read_bytes() == saved_song
+    for name in ('PSONG.MNG', 'PDISK.MNG'):
+        assert (source / name).read_bytes() == original[source / name]
+
+
+def test_partial_save_undo_all_restores_only_catalogs_still_on_disk(window, album, monkeypatch):
+    source, original = album
+    song = source / 'SONG.MID'
+    monkeypatch.setattr(window, '_prompt_for_title', lambda *_a, **_k: ('Saved title', True))
+    window.edit_via_dialog(window._find_regular_row_for_path(str(song)))
+    window.create_long_midi_filenames()
+    (source / window.pendingRegularRenames[str(song)]).write_bytes(b'Collision')
+    window.save_pending_changes()
+    assert window.catalog_test_errors
+    (source / 'PDISK.MNG').unlink()
+
+    window.editUndoAllAction.trigger()
+    _settle_catalog_refresh(window)
+
+    assert set(_catalog_rows(window)) == {'PSONG.MNG'}
+    assert not window.pendingRegularCatalogDeletes
+    window.catalog_test_errors.clear()
+    window.save_pending_changes()
+    assert not window.catalog_test_errors
+    assert not (source / 'PDISK.MNG').exists()
+    assert (source / 'PSONG.MNG').read_bytes() == original[source / 'PSONG.MNG']
 
 
 def test_required_catalog_profile_cancels_pending_removal(window, album):

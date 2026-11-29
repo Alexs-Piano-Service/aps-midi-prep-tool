@@ -6,6 +6,7 @@ import math
 
 import mido
 
+from .midi_playback_validation import validate_playback_smf
 from .midi_routing import require_single_playback_port
 
 
@@ -116,11 +117,13 @@ def _parse_sps_midi(path, *, include_playback_events):
         with open(str(path), "rb") as source:
             payload = source.read()
     try:
+        if include_playback_events:
+            validate_playback_smf(payload)
         midi = mido.MidiFile(file=io.BytesIO(payload), clip=False)
         if midi.type not in (0, 1) or midi.ticks_per_beat <= 0:
             raise SynchronizationError("Smart PianoSoft requires a synchronous, PPQN MIDI file.")
         if include_playback_events:
-            require_single_playback_port(midi, payload)
+            require_single_playback_port(midi)
         fingerprints = {}
         cd_references = []
         events = []

@@ -4,7 +4,7 @@ from pathlib import Path
 
 import pytest
 
-from aps_midi_prep_tool_app import floppy_image
+from aps_midi_prep_tool_app import floppy_image, main_window
 from test_save_as_overwrite import window
 
 
@@ -114,9 +114,23 @@ def test_guided_physical_delivery_blocks_overflow_before_publishing_or_choosing_
                         (str(output), "img", floppy_image.DISK_FORMAT_BY_KEY["ibm.720"]))
     monkeypatch.setattr(window, "_choose_write_image_floppy_target", lambda:
                         pytest.fail("Overflow must not reach a physical drive"))
+    confirmations = []
+
+    def confirm_replacement(_parent, _title, prompt, buttons, default):
+        assert str(output.parent) in prompt and output.name in prompt
+        assert buttons == main_window.QMessageBox.Yes | main_window.QMessageBox.No
+        assert default == main_window.QMessageBox.No
+        assert output.read_bytes() == before[output]
+        confirmations.append(prompt)
+        return main_window.QMessageBox.Yes
+
+    # Reach the capacity check with explicit overwrite consent, so the test
+    # proves overflow preserves the destination even when replacement is allowed.
+    monkeypatch.setattr(main_window.QMessageBox, "question", confirm_replacement)
 
     window._save_image_and_apply_to_floppy()
 
+    assert len(confirmations) == 1
     assert len(window._test_errors) == 1
     assert "do not fit on one floppy disk" in str(window._test_errors[0])
     assert {path: path.read_bytes() for path in tmp_path.iterdir() if path.is_file() and path.suffix != ".ini"} == before

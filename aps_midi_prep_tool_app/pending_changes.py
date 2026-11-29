@@ -26,7 +26,7 @@ from .smart_pianosoft import smart_pianosoft_catalog_from_session
 _STATE_FIELDS = (
     "pendingEdits", "pendingRegularConversions", "pendingRegularRenames",
     "pendingRegularOrderKeyEdits", "pendingYamahaCatalogPayloads", "pendingRegularCatalogDeletes", "listedFileInfo", "regularEseqMode",
-    "pendingRegularCatalogOmissions", "pendingImageCatalogOmissions",
+    "pendingRegularCatalogOmissions", "loadedRegularCatalogOmissions", "pendingImageCatalogOmissions",
     "regularEseqVariant", "regularHasPianodir", "regularPianodirPopulated",
     "regularPianodirSourcePath", "loadedRegularEseqPaths", "loadedRegularPianodirMetadata",
     "regularTitlesLikelyCentered",
@@ -219,6 +219,8 @@ class PendingChangesMixin:
             or getattr(self, "pendingSmartPianoSoftCatalogReplacement", "")
             or getattr(self, "pendingYamahaCatalogPayloads", {})
             or getattr(self, "pendingRegularCatalogDeletes", {})
+            or (getattr(self, "pendingRegularCatalogOmissions", set())
+                - getattr(self, "loadedRegularCatalogOmissions", set()))
         )
 
     def _can_undo_all_staged_changes(self):
@@ -473,6 +475,8 @@ class PendingChangesMixin:
         self._staging_depth = 1
         try:
             self.discard_staged_song_changes(sorted(self._pending_song_paths()))
+            if not self.is_image_mode():
+                self._discard_remaining_regular_catalog_changes()
             self.pendingGeneratePianodir = False
             self.pendingDeletePianodir = False
             self.pendingExportPianodirMetadata = PianodirMetadata()
@@ -483,6 +487,27 @@ class PendingChangesMixin:
             self._refresh_after_pending_restore()
         finally:
             self._staging_depth = 0
+
+    def _discard_remaining_regular_catalog_changes(self):
+        """Cancel catalog work after a partial save without undoing disk writes."""
+        # Save As carries omitted catalogs into its new source context. Those
+        # choices are already saved and must survive later song edits/saves.
+        saved_omissions = (self.pendingRegularCatalogOmissions
+                           & self.loadedRegularCatalogOmissions)
+        paths = (set(self.pendingRegularCatalogDeletes)
+                 | (self.pendingRegularCatalogOmissions - saved_omissions)
+                 | set(self.pendingYamahaCatalogPayloads))
+        self.pendingRegularCatalogDeletes.clear()
+        self.pendingRegularCatalogOmissions.intersection_update(saved_omissions)
+        self.pendingYamahaCatalogPayloads.clear()
+        # Retirement and omission remove the source rows before Save. Restore
+        # only files that still exist, not the pre-save snapshot: another part
+        # of the save may already have committed successfully.
+        for path in sorted(paths):
+            if not os.path.isfile(path):
+                self._remove_regular_row_for_path(path)
+            elif self._find_regular_row_for_path(path) < 0:
+                self.add_table_row(path, os.path.basename(path), "", "MNG", title_mode="catalog")
 
     def _restore_staged_snapshot(self, snapshot):
         previous_depth = getattr(self, "_staging_depth", 0)
@@ -587,6 +612,7 @@ class PendingChangesMixin:
         label = self._pending_text("count", count=count) if count else self._pending_text("none")
         if (getattr(self, "pendingGeneratePianodir", False) or getattr(self, "pendingDeletePianodir", False)
                 or getattr(self, "pendingRegularCatalogDeletes", {})
+                or getattr(self, "pendingYamahaCatalogPayloads", {})
                 or getattr(self, "pendingImageCatalogRemovals", {})):
             label += " — " + self._pending_text("catalog")
         can_undo = self._can_undo_staged_changes()

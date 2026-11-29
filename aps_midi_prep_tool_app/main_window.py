@@ -194,7 +194,7 @@ from .pending_changes import PendingChangesMixin, manual_midi_batch, manual_midi
 from .self_update_ui import SelfUpdateMixin
 from .helpers.atomic_file import atomic_write_bytes
 from .preview_audio_cache import PreviewAudioCache, file_identity, preview_cache_key
-from .soundfont_network import open_soundfont_url
+from .soundfont_network import SoundFontRequestCancellation, open_soundfont_url
 from .helpers.file_batch import FileBatchWriteError, publish_file_batch
 from .helpers.file_backup import copy_file_backup, plan_file_backups, unique_backup_path
 from .helpers.output_names import SETTING_RANDOM_OUTPUT_SUFFIXES, random_output_suffixes_enabled
@@ -4056,6 +4056,11 @@ class SoundFontCatalogWorker(QThread):
     def __init__(self, url, parent=None):
         super().__init__(parent)
         self.url = str(url or "")
+        self._network_cancellation = SoundFontRequestCancellation()
+
+    def cancel(self):
+        self.requestInterruption()
+        self._network_cancellation.cancel()
 
     def run(self):
         try:
@@ -4068,8 +4073,9 @@ class SoundFontCatalogWorker(QThread):
                     "User-Agent": "APS MIDI Prep Tool SoundFont Manager",
                 },
             )
-            with open_soundfont_url(request, timeout=10) as response:
+            with open_soundfont_url(request, timeout=10, cancellation=self._network_cancellation) as response:
                 payload = response.read(512 * 1024)
+            self._network_cancellation.check()
             data = json.loads(payload.decode("utf-8", errors="replace"))
             self.catalogLoaded.emit(_normalize_soundfont_catalog(data, self.url))
         except Exception as exc:
@@ -4198,10 +4204,12 @@ class SoundFontDownloadWorker(QThread):
         super().__init__(parent)
         self.entry = dict(entry or {})
         self._cancelled = False
+        self._network_cancellation = SoundFontRequestCancellation()
 
     def cancel(self):
         self._cancelled = True
         self.requestInterruption()
+        self._network_cancellation.cancel()
 
     def _cancel_requested(self):
         return self._cancelled or self.isInterruptionRequested()
@@ -4328,7 +4336,7 @@ class SoundFontDownloadWorker(QThread):
                 url,
                 headers={"User-Agent": "APS MIDI Prep Tool SoundFont Manager"},
             )
-            with open_soundfont_url(request, timeout=30) as response:
+            with open_soundfont_url(request, timeout=30, cancellation=self._network_cancellation) as response:
                 total = int(response.headers.get("Content-Length") or 0)
                 done = 0
                 hasher = hashlib.sha256()
@@ -4338,6 +4346,7 @@ class SoundFontDownloadWorker(QThread):
                         if self._cancel_requested():
                             raise RuntimeError("SoundFont download cancelled.")
                         chunk = response.read(1024 * 128)
+                        self._network_cancellation.check()
                         if not chunk:
                             break
                         handle.write(chunk)
@@ -4349,6 +4358,7 @@ class SoundFontDownloadWorker(QThread):
             expected_hash = str(self.entry.get("sha256") or "").strip().lower()
             if expected_hash and hasher.hexdigest().lower() != expected_hash:
                 raise RuntimeError("The downloaded SoundFont did not match the expected SHA-256 hash.")
+            self._network_cancellation.check()
             installed_path = self._install_downloaded_package(temp_path, output_path, package_extension)
             _write_soundfont_metadata(installed_path, self.entry)
             if temp_path and os.path.exists(temp_path):
@@ -5154,6 +5164,8 @@ class SoundFontManagerDialog(QDialog):
         super().__init__(parent)
         self.catalog_worker = None
         self.download_worker = None
+        self._close_pending_result = None
+        self._waiting_parent_closes = set()
         self.catalog_entries = []
         self.language = _message_parent_language(parent)
         self.t = lambda text: translate_text(text, self.language)
@@ -5334,7 +5346,7 @@ class SoundFontManagerDialog(QDialog):
         self.download_button.setEnabled(can_download)
 
     def refresh_catalog(self):
-        if self.catalog_worker is not None:
+        if self.catalog_worker is not None or self._close_pending_result is not None:
             return
         url = _soundfont_catalog_url()
         self.status_label.setText(self.t("Checking online SoundFont list..."))
@@ -5362,9 +5374,10 @@ class SoundFontManagerDialog(QDialog):
         self.catalog_worker = None
         if worker is not None:
             worker.deleteLater()
+        self._finish_pending_close()
 
     def download_selected(self, item=None):
-        if self.download_worker is not None:
+        if self.download_worker is not None or self._close_pending_result is not None:
             return
         item = item or self.tree.currentItem()
         payload = item.data(0, Qt.UserRole) if item is not None else {}
@@ -5412,6 +5425,7 @@ class SoundFontManagerDialog(QDialog):
         if worker is not None:
             worker.deleteLater()
         self._refresh_button_state()
+        self._finish_pending_close()
 
     def add_local_soundfont(self):
         path, _selected_filter = QFileDialog.getOpenFileName(
@@ -5444,14 +5458,44 @@ class SoundFontManagerDialog(QDialog):
     def open_soundfont_folder(self):
         QDesktopServices.openUrl(QUrl.fromLocalFile(_user_soundfont_dir(create=True)))
 
+    @property
+    def is_busy(self):
+        # Wait for finished slots, not just for run() to return: they release
+        # the worker safely and are dispatched by the still-live event loop.
+        return self.catalog_worker is not None or self.download_worker is not None
+
+    def _finish_pending_close(self):
+        if self._close_pending_result is not None and not self.is_busy:
+            super().done(self._close_pending_result)
+
+    def done(self, result):
+        self._close_pending_result = result
+        if self.is_busy:
+            for worker in (self.catalog_worker, self.download_worker):
+                if worker is not None:
+                    worker.cancel()
+            self.setEnabled(False)
+            self.status_label.setText(self.t("Cancelling..."))
+            return
+        super().done(result)
+
     def closeEvent(self, event):
-        if self.catalog_worker is not None:
-            self.catalog_worker.requestInterruption()
-            self.catalog_worker.wait(12000)
-        if self.download_worker is not None:
-            self.download_worker.cancel()
-            self.download_worker.wait(3000)
-        super().closeEvent(event)
+        if self.is_busy:
+            event.ignore()
+            self.reject()
+        else:
+            super().closeEvent(event)
+
+
+def _defer_close_for_soundfont_workers(owner):
+    """Keep parent dialogs and the main event loop alive during cancellation."""
+    dialogs = [dialog for dialog in owner.findChildren(SoundFontManagerDialog) if dialog.is_busy]
+    for dialog in dialogs:
+        if id(owner) not in dialog._waiting_parent_closes:
+            dialog._waiting_parent_closes.add(id(owner))
+            dialog.finished.connect(owner.close)
+        dialog.reject()
+    return bool(dialogs)
 
 
 class BatchAudioRenderDialog(QDialog):
@@ -5693,7 +5737,14 @@ class BatchAudioRenderDialog(QDialog):
             self.render_worker.cancel()
             self.status_label.setText(self.t("Cancelling audio render..."))
 
+    def done(self, result):
+        if not _defer_close_for_soundfont_workers(self):
+            super().done(result)
+
     def closeEvent(self, event):
+        if _defer_close_for_soundfont_workers(self):
+            event.ignore()
+            return
         if self.render_worker is not None:
             self.render_worker.cancel()
             self.render_worker.wait(3000)
@@ -8651,7 +8702,14 @@ class FileInspectionDialog(QDialog):
         if handoff_active:
             self._clear_preview_audio()
 
+    def done(self, result):
+        if not _defer_close_for_soundfont_workers(self):
+            super().done(result)
+
     def closeEvent(self, event):
+        if _defer_close_for_soundfont_workers(self):
+            event.ignore()
+            return
         self._closing = True
         self._midi_playback_clock_active = False
         self._live_synth_clock_active = False
@@ -9200,6 +9258,7 @@ class MidiTitleWindow(SelfUpdateMixin, PendingChangesMixin, CatalogActionsMixin,
         self.pendingRegularConversions = {}
         self.pendingRegularCatalogDeletes = {}
         self.pendingRegularCatalogOmissions = set()
+        self.loadedRegularCatalogOmissions = set()
         self.pendingYamahaCatalogPayloads = {}
         self.pendingRegularRenames = {}
         self.regularModeContextPath = ""
@@ -18336,6 +18395,9 @@ class MidiTitleWindow(SelfUpdateMixin, PendingChangesMixin, CatalogActionsMixin,
         return "keep", do_all
 
     def closeEvent(self, event):
+        if _defer_close_for_soundfont_workers(self):
+            event.ignore()
+            return
         update_dialog = getattr(self, "selfUpdateDialog", None)
         if update_dialog is not None and update_dialog.is_running:
             event.ignore()
@@ -20372,6 +20434,7 @@ class MidiTitleWindow(SelfUpdateMixin, PendingChangesMixin, CatalogActionsMixin,
             output_paths, f'Current context moved to: "{export_dir}"', prepare_destination=False,
         )
         self.pendingRegularCatalogOmissions = omissions
+        self.loadedRegularCatalogOmissions = set(omissions)
         self._restore_album_metadata_if_needed(album_metadata)
         self._schedule_catalog_table_refresh()
 
@@ -20741,6 +20804,7 @@ class MidiTitleWindow(SelfUpdateMixin, PendingChangesMixin, CatalogActionsMixin,
         self.pendingEdits.clear()
         self.pendingRegularCatalogDeletes = {}
         self.pendingRegularCatalogOmissions = set()
+        self.loadedRegularCatalogOmissions = set()
         self.pendingYamahaCatalogPayloads = {}
         self.pendingRegularOrderKeyEdits.clear()
         self.listedFileInfo.clear()
@@ -22232,6 +22296,9 @@ class MidiTitleWindow(SelfUpdateMixin, PendingChangesMixin, CatalogActionsMixin,
         target = key(path)
         omissions = self.pendingImageCatalogOmissions if image_mode else self.pendingRegularCatalogOmissions
         omissions.difference_update(value for value in tuple(omissions) if key(value) == target)
+        if not image_mode:
+            saved_omissions = self.loadedRegularCatalogOmissions
+            saved_omissions.difference_update(value for value in tuple(saved_omissions) if key(value) == target)
         removals = self.pendingImageCatalogRemovals if image_mode else self.pendingRegularCatalogDeletes
         for value in tuple(removals):
             if key(value) == target:
@@ -34735,6 +34802,11 @@ class MidiTitleWindow(SelfUpdateMixin, PendingChangesMixin, CatalogActionsMixin,
             try:
                 write_catalog_payloads(yamaha_payloads, backup_callback=self._create_backup_if_enabled)
                 self.pendingYamahaCatalogPayloads = {}
+                written_catalogs = {os.path.abspath(path).casefold() for path in yamaha_payloads}
+                self.loadedRegularCatalogOmissions = {
+                    path for path in getattr(self, "loadedRegularCatalogOmissions", set())
+                    if os.path.abspath(path).casefold() not in written_catalogs
+                }
                 self.loadedRegularPianodirMetadata = self._current_regular_pianodir_metadata()
                 self._invalidate_staged_undo()
             except Exception as exc:

@@ -73,7 +73,7 @@ def _parse_midi_chunks(midi_bytes):
     return header.header_end, header.format_type, header.track_count, chunks
 
 
-def _parse_track_events(track_data):
+def _parse_track_events(track_data, *, reject_trailing_data=False):
     pos = 0
     end = len(track_data)
     abs_tick = 0
@@ -116,6 +116,8 @@ def _parse_track_events(track_data):
             if meta_type == 0x2F:
                 if meta_len != 0:
                     raise ValueError("End of Track meta event must have zero length.")
+                if reject_trailing_data and payload_end != end:
+                    raise ValueError("Unexpected MIDI data after End of Track.")
                 # The declared track end is a boundary, even if its chunk
                 # contains trailing padding or another recoverable fragment.
                 # Preserve its delta while leaving later bytes out of music.

@@ -124,8 +124,10 @@ def export_midi_mp3(events, audio_path, output_stem, *, midi_offset_seconds=0.0,
 
     ``events`` are ordered (absolute seconds, complete MIDI bytes) tuples or
     objects with ``time_seconds`` and ``data``, for one MIDI destination.
-    Source MIDI parsers must validate track-local port routing before reducing
-    it to these wire events; this Disklavier delivery format cannot preserve
+    Source MIDI parsers must validate raw tempo, SysEx packets and track-local
+    port routing before reducing them to these wire events. Split SysEx/F7
+    escapes must be rejected until their packet semantics can be retained;
+    this Disklavier delivery format cannot preserve
     independent MIDI ports. Every musical event receives
     the same affine timing map. A sample-aligned shared lead-in protects
     negative mapped events without dropping or clamping notes/controllers.
