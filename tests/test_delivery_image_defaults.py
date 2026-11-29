@@ -139,7 +139,7 @@ def test_dialog_override_is_the_export_choice(window, monkeypatch, tmp_path):
     assert options["output_ext"] == "img" and options["disk_format"].key == "ibm.720"
     calls = []
 
-    def save_name(_parent, _title, initial, file_filter):
+    def save_name(_parent, _title, initial, file_filter, **_kwargs):
         calls.append((initial, file_filter))
         return str(tmp_path / "chosen.img"), file_filter
 
@@ -166,7 +166,7 @@ def test_save_image_remembers_selected_format_on_reopen_and_restart(window, monk
         return QDialog.Accepted
 
     monkeypatch.setattr(window, "_exec_child_dialog", choose_format)
-    monkeypatch.setattr(main_window.QFileDialog, "getSaveFileName", lambda *_args: (output, ""))
+    monkeypatch.setattr(main_window.QFileDialog, "getSaveFileName", lambda *_args, **_kwargs: (output, ""))
     assert window._prompt_for_save_image_options()[1] == selected_ext
 
     def inspect_remembered(dialog):
@@ -206,7 +206,7 @@ def test_cancelled_or_forced_img_export_keeps_remembered_format(window, monkeypa
             image_type.setCurrentIndex(image_type.findData("img"))
         return QDialog.Rejected if route == "cancel_options" else QDialog.Accepted
 
-    def choose_filename(*_args):
+    def choose_filename(*_args, **_kwargs):
         assert route != "cancel_options"
         return ("" if route == "cancel_filename" else str(tmp_path / "forced.img")), ""
 
@@ -251,7 +251,7 @@ def test_manual_image_format_is_remembered_for_its_destination_only(window, monk
         return QDialog.Accepted
 
     monkeypatch.setattr(window, "_exec_child_dialog", choose_img)
-    monkeypatch.setattr(main_window.QFileDialog, "getSaveFileName", lambda *_: (str(tmp_path / "chosen.img"), ""))
+    monkeypatch.setattr(main_window.QFileDialog, "getSaveFileName", lambda *_, **_kwargs: (str(tmp_path / "chosen.img"), ""))
     assert window._prompt_for_save_image_options()[1] == "img"
     # A newly selected profile receives its own default, despite the old IMG choice.
     _choose(window, "unsure", "flashfloppy_hfe")
@@ -355,7 +355,7 @@ def test_open_img_exports_real_hfe_with_selected_default_and_keeps_source(window
         return QDialog.Accepted
 
     monkeypatch.setattr(window, "_exec_child_dialog", inspect)
-    monkeypatch.setattr(main_window.QFileDialog, "getSaveFileName", lambda *_a: (str(output), ""))
+    monkeypatch.setattr(main_window.QFileDialog, "getSaveFileName", lambda *_a, **_kwargs: (str(output), ""))
     monkeypatch.setattr(window, "_show_save_as_image_complete", lambda *_a, **_k: None)
     window.save_image_as()
     assert option_dialogs == [True]

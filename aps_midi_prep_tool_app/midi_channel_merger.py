@@ -10,9 +10,11 @@ from .midi_type0_converter import (
     _build_raw_midi_track,
     _expand_channel_controller_resets,
     _expand_channel_note_terminations,
+    _events_with_midi_ports,
     _merge_track_event_groups,
     _parse_track_events,
     _parse_vlq,
+    _piano_program_initializations,
     _replace_event_raw,
     _replace_track_event_groups_from_merged,
 )
@@ -88,12 +90,14 @@ def _acoustic_grand_program_event():
 
 
 def _is_canonical_channel_merge(format_type, tracks):
-    note_track_indexes = []
-    program_events = []
+    first_notes = {}
+    program_events = {}
 
     for track_index, track in enumerate(tracks):
-        has_notes = False
-        for abs_tick, order, raw in track["original_events"]:
+        for event, port in _events_with_midi_ports(track["original_events"]):
+            abs_tick, order, raw = event
+            destination = (track_index, port) if format_type == 2 else port
+            event_order = (abs_tick, track_index, order)
             _remapped_meta, meta_changed = _remap_channel_prefix(raw)
             if meta_changed:
                 return False
@@ -104,29 +108,22 @@ def _is_canonical_channel_merge(format_type, tracks):
             if (raw[0] & 0x0F) != PIANO_CHANNEL:
                 return False
             if message_type in (0x80, 0x90):
-                has_notes = True
+                first_notes[destination] = min(
+                    first_notes.get(destination, event_order), event_order,
+                )
             if message_type == 0xB0 and raw[1] in (
                 MIDI_BANK_SELECT_CONTROLLERS | MIDI_CHANNEL_MODE_CONTROLLERS
             ) - {MIDI_ALL_SOUND_OFF_CONTROLLER}:
                 return False
             if message_type == 0xC0:
-                program_events.append((track_index, abs_tick, order, raw))
-        if has_notes:
-            note_track_indexes.append(track_index)
+                if (destination in program_events or abs_tick != 0
+                        or raw != _acoustic_grand_program_event()):
+                    return False
+                program_events[destination] = event_order
 
-    required_tracks = (
-        note_track_indexes if format_type == 2 else note_track_indexes[:1]
-    )
-    if len(program_events) != len(required_tracks):
-        return False
-    return all(
-        track_index == required_track
-        and abs_tick == 0
-        and raw == _acoustic_grand_program_event()
-        for (track_index, abs_tick, _order, raw), required_track in zip(
-            program_events,
-            required_tracks,
-        )
+    return program_events.keys() == first_notes.keys() and all(
+        program_events[destination] < first_note
+        for destination, first_note in first_notes.items()
     )
 
 
@@ -170,6 +167,7 @@ def merge_midi_channels_to_channel0_bytes(midi_bytes, *, overlap_mode="off", ove
             track["events"], track["changed"], _has_notes = _merge_track_events(
                 timeline
             )
+            track["events"].extend(_piano_program_initializations(track["events"]))
             track["changed"] |= track["events"] != track["original_events"]
     else:
         # Type 1 tracks share channel state. A controller track can terminate
@@ -177,25 +175,13 @@ def merge_midi_channels_to_channel0_bytes(midi_bytes, *, overlap_mode="off", ove
         merged, _changed, _has_notes = _merge_track_events(
             timelines[0]
         )
+        merged.extend(_piano_program_initializations(merged))
         _replace_track_event_groups_from_merged(tracks, merged)
         for track in tracks:
             track["changed"] = (
                 [(tick, raw) for tick, _, raw in track["events"]]
                 != [(tick, raw) for tick, _, raw in track["original_events"]]
             )
-
-    note_track_indexes = [
-        index for index, track in enumerate(tracks)
-        if any(raw and (raw[0] & 0xF0) in (0x80, 0x90) for _, _, raw in track["events"])
-    ]
-    if format_type != 2 and note_track_indexes:
-        note_track_indexes = note_track_indexes[:1]
-
-    for track_index in note_track_indexes:
-        tracks[track_index]["events"].append(
-            (0, -1, _acoustic_grand_program_event())
-        )
-        tracks[track_index]["changed"] = True
 
     if not any(track["changed"] for track in tracks):
         return midi_bytes, False

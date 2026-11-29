@@ -196,7 +196,7 @@ def test_windows_exact_capture_fails_but_open_and_explicit_logical_capture_prese
     exact = tmp_path / "exact.img"
     exact.write_bytes(b"previous exact image")
     with pytest.raises(image.FloppyCaptureReadError) as failed:
-        image.capture_floppy_drive_image(drive, exact)
+        image.capture_floppy_drive_image(drive, exact, replace_existing=True)
     assert exact.read_bytes() == b"previous exact image"
     assert failed.value.diagnostics["failed_read_length_bytes"] == 65536
     assert not failed.value.diagnostics["failed_sector_exact"]
@@ -263,7 +263,7 @@ def test_image_floppy_offers_recovery_after_worker_stops_and_requires_consent(
         prompts.append(prompt.windowTitle())
         return QMessageBox.No if decision == "decline" else QMessageBox.Yes
 
-    def choose(_parent, title, default, filters):
+    def choose(_parent, title, default, filters, **_kwargs):
         assert title == "Save Logical Recovery Image"
         assert default.endswith("exact-logical-recovery.img")
         return ("" if decision == "cancel_destination" else str(recovered), filters)
@@ -311,6 +311,7 @@ def test_logical_recovery_cancellation_keeps_existing_destination(tmp_path, monk
         image.capture_logical_floppy_image(
             drive, output, cancel_callback=lambda: bool(stopped),
             progress_callback=lambda step, *_args: stopped.append(True) if step >= 98 else None,
+            replace_existing=True,
         )
     assert output.read_bytes() == b"existing image"
     assert not list(tmp_path.glob("*.recovery-*.json"))
@@ -397,12 +398,12 @@ def test_failed_logical_publication_preserves_destination_and_removes_own_report
     output = tmp_path / "logical.img"
     output.write_bytes(b"existing image")
 
-    def fail_publication(*_args):
+    def fail_publication(*_args, **_kwargs):
         raise OSError("Destination disconnected")
 
     monkeypatch.setattr(image, "_finish_capture_output", fail_publication)
     with pytest.raises(OSError, match="disconnected"):
-        image.capture_logical_floppy_image(drive, output)
+        image.capture_logical_floppy_image(drive, output, replace_existing=True)
     assert output.read_bytes() == b"existing image"
     assert not list(tmp_path.glob("*.recovery-*.json"))
     assert not list(tmp_path.glob(".aps_capture_*"))

@@ -76,7 +76,9 @@ def test_protected_capture_waits_before_replacing_output(
         selected_source = tmp_path / "source.scp"
         selected_source.write_bytes(b"Synthetic flux source")
 
-    worker = workers.DiskImageCaptureWorker(source_kind, selected_source, output, disk_format=disk_format)
+    worker = workers.DiskImageCaptureWorker(
+        source_kind, selected_source, output, disk_format=disk_format, replace_existing=True,
+    )
     worker.yamaha_consent_required = True
     requests, successes, cancellations, failures = [], [], [], []
 
@@ -130,7 +132,9 @@ def test_raw_smart_fingerprints_gate_before_conversion_but_ordinary_catalog_does
     monkeypatch.setattr(image, "_read_block_device", read)
     monkeypatch.setattr(image, "_gw_convert", convert)
     selected = source if source_kind == "image_convert" else image.FloppyDriveInfo(str(source), len(original))
-    worker = workers.DiskImageCaptureWorker(source_kind, selected, output, disk_format=disk_format)
+    worker = workers.DiskImageCaptureWorker(
+        source_kind, selected, output, disk_format=disk_format, replace_existing=True,
+    )
     worker.yamaha_consent_required = True
     requests, successes, cancellations, failures = [], [], [], []
 

@@ -168,9 +168,9 @@ def test_session_export_stages_beside_destination_and_cleans_up(tmp_path, fail):
     session = SimpleNamespace(temp_dir=tmp_path, _write_image_direct=write)
     if fail:
         with pytest.raises(OSError, match="simulated image write failure"):
-            image.FloppyImageSession.write_image(session, "prepared.img", output, "img")
+            image.FloppyImageSession.write_image(session, "prepared.img", output, "img", replace_existing=True)
     else:
-        image.FloppyImageSession.write_image(session, "prepared.img", output, "img")
+        image.FloppyImageSession.write_image(session, "prepared.img", output, "img", replace_existing=True)
 
     assert output.read_bytes() == (b"previous good image" if fail else b"new image")
     assert list(output.parent.iterdir()) == [output]
@@ -215,7 +215,7 @@ def test_save_as_can_copy_read_only_image(tmp_path, monkeypatch, windows, cross_
     fake_os.replace = replace
     monkeypatch.setattr(image, "os", fake_os)
     try:
-        session.write_image(source, output, "img")
+        session.write_image(source, output, "img", replace_existing=True)
 
         assert output.read_bytes() == source.read_bytes() == b"read-only source image"
         assert stat.S_IMODE(source.stat().st_mode) == original_mode

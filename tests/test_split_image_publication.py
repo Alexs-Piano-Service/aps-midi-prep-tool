@@ -106,7 +106,9 @@ def test_selected_single_image_can_still_be_replaced(tmp_path, songs):
     output = tmp_path / "Collection.img"
     output.write_bytes(b"Previous explicitly selected destination")
 
-    assert _export(tmp_path, songs[:1]) == [str(output)]
+    assert image.create_floppy_images_from_files(
+        songs[:1], output, "img", image.DISK_FORMAT_BY_KEY["ibm.720"], replace_existing=True,
+    ) == [str(output)]
 
     assert image._read_fat12_file_bytes(output, "FIRST.BIN") == Path(songs[0][0]).read_bytes()
     assert not (tmp_path / "Collection_01.img").exists()

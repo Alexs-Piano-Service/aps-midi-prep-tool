@@ -42,6 +42,8 @@ def test_logical_report_collision_uses_number_without_replacing_existing_path(
             collision.symlink_to(source if collision_kind == "symlink" else tmp_path / "missing")
         except OSError as exc:
             pytest.skip(f"Symbolic links are unavailable: {exc}")
+        if not collision.is_symlink():
+            pytest.skip("This environment did not create the requested symbolic link")
 
     result = image.capture_logical_floppy_image(drive, tmp_path / "logical.img", random_suffixes=False)
 
@@ -63,12 +65,12 @@ def test_failed_image_publication_removes_only_its_numbered_report(tmp_path, mon
     report = tmp_path / "logical.img.recovery.json"
     report.write_bytes(b"existing report")
 
-    def fail_publication(*_args):
+    def fail_publication(*_args, **_kwargs):
         raise OSError("Destination disconnected")
 
     monkeypatch.setattr(image, "_finish_capture_output", fail_publication)
     with pytest.raises(OSError, match="disconnected"):
-        image.capture_logical_floppy_image(drive, output, random_suffixes=False)
+        image.capture_logical_floppy_image(drive, output, random_suffixes=False, replace_existing=True)
 
     assert output.read_bytes() == b"existing image"
     assert report.read_bytes() == b"existing report"
@@ -89,7 +91,7 @@ def test_report_publication_does_not_retry_noncollision_errors(tmp_path, monkeyp
 
     monkeypatch.setattr(atomic_file, "publish_new_file", fail_report)
     with pytest.raises(error_type, match="Unrelated publication failure"):
-        image.capture_logical_floppy_image(drive, output, random_suffixes=False)
+        image.capture_logical_floppy_image(drive, output, random_suffixes=False, replace_existing=True)
 
     assert len(attempts) == 1
     assert output.read_bytes() == b"existing image"

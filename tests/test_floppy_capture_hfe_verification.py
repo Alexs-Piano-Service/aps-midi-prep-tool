@@ -43,11 +43,13 @@ def test_hfe_capture_verifies_full_non_fat_image_before_publication(tmp_path, mo
     drive = image.FloppyDriveInfo(str(source), len(captured))
 
     if decoded == "exact":
-        assert image.capture_floppy_drive_image(drive, output, disk_format) == str(output)
+        assert image.capture_floppy_drive_image(
+            drive, output, disk_format, replace_existing=True,
+        ) == str(output)
         assert output.read_bytes() == b"staged HFE"
     else:
         with pytest.raises(image.FloppyImageError, match="sector data differs"):
-            image.capture_floppy_drive_image(drive, output, disk_format)
+            image.capture_floppy_drive_image(drive, output, disk_format, replace_existing=True)
         assert output.read_bytes() == previous
     assert conversions == [(".img", ".hfe"), (".hfe", ".img")]
     assert source.read_bytes() == captured
@@ -79,6 +81,7 @@ def test_cancelled_hfe_readback_preserves_existing_destination(tmp_path, monkeyp
         image.capture_floppy_drive_image(
             image.FloppyDriveInfo("fake drive", disk_format.size_bytes), output, disk_format,
             cancel_callback=lambda: cancelled,
+            replace_existing=True,
         )
     assert output.read_bytes() == b"previous good HFE"
     assert list(tmp_path.iterdir()) == [output]
@@ -138,12 +141,12 @@ def test_session_capture_export_checks_all_sectors_without_requiring_fat(tmp_pat
 
     monkeypatch.setattr(image, "_gw_convert", convert)
     if readback == "exact":
-        session.write_image(source, output, "hfe", verify_entire_image=True)
+        session.write_image(source, output, "hfe", verify_entire_image=True, replace_existing=True)
         assert output.read_bytes() == b"converted HFE"
     else:
         message = "Cancelled readback" if readback == "cancelled" else "sector data differs"
         with pytest.raises(image.FloppyImageError, match=message):
-            session.write_image(source, output, "hfe", verify_entire_image=True)
+            session.write_image(source, output, "hfe", verify_entire_image=True, replace_existing=True)
         assert output.read_bytes() == b"previous good HFE"
     assert source.read_bytes() == captured
     assert set(tmp_path.iterdir()) == {source, output}

@@ -43,11 +43,13 @@ def test_locked_destination_is_preserved_and_retry_succeeds(tmp_path, bundled_mt
     with opened(path) as session:
         with locked_for_reading(output):
             with pytest.raises(OSError):
-                session.export_to(str(output), "img", renames={"SONG.MID": "RENAMED.MID"})
+                session.export_to(str(output), "img", renames={"SONG.MID": "RENAMED.MID"},
+                                  replace_existing=True)
             assert output.read_bytes() == before
             assert path.read_bytes() == before
         assert not list(Path(session.temp_dir).glob(".aps_image_*"))
-        session.export_to(str(output), "img", renames={"SONG.MID": "RENAMED.MID"})
+        session.export_to(str(output), "img", renames={"SONG.MID": "RENAMED.MID"},
+                          replace_existing=True)
     with opened(output) as session:
         assert contents(session) == {"RENAMED.MID": midi_bytes("Source")}
 
@@ -65,7 +67,8 @@ def test_cancelled_export_preserves_both_images_and_removes_partial_output(tmp_p
                 cancel = True
         with pytest.raises(image.FloppyOperationCancelled):
             session.export_to(str(output), "img", renames={"SONG.MID": "RENAMED.MID"},
-                              progress_callback=progress, cancel_callback=lambda: cancel)
+                              progress_callback=progress, cancel_callback=lambda: cancel,
+                              replace_existing=True)
         assert cancel, "The test must reach the output-writing stage"
         assert output.read_bytes() == path.read_bytes() == before
         assert not list(Path(session.temp_dir).glob(".aps_image_*"))

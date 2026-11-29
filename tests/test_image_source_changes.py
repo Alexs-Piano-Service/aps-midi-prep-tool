@@ -174,10 +174,10 @@ def test_save_and_export_recheck_source_at_publication(tmp_path, monkeypatch, op
 
     def export_to(path):
         if operation == "direct":
-            session.export_to(path, "img", **edits)
+            session.export_to(path, "img", replace_existing=True, **edits)
         else:
             disk_format = image.DISK_FORMAT_BY_KEY["ibm.1440"] if operation == "resized" else session.disk_format
-            session.export_to_images(path, "img", disk_format, **edits)
+            session.export_to_images(path, "img", disk_format, replace_existing=True, **edits)
 
     try:
         with monkeypatch.context() as patch:

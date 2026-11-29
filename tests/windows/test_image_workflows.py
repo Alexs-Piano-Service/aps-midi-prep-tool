@@ -154,10 +154,11 @@ def test_full_image_overflow_preserves_existing_output_and_can_retry(tmp_path, i
         full_bytes = near_full.read_bytes()
         filler.write_bytes(bytes(capacity + session.list_entries().cluster_size))
         with pytest.raises(image.FloppyImageError, match="(?i)(full|space|capacity|large)"):
-            session.export_to(str(near_full), image_extension, additions={"FILL.DAT": str(filler)})
+            session.export_to(str(near_full), image_extension, additions={"FILL.DAT": str(filler)},
+                              replace_existing=True)
         assert near_full.read_bytes() == full_bytes
         assert path.read_bytes() == before
-        session.export_to(str(near_full), image_extension)
+        session.export_to(str(near_full), image_extension, replace_existing=True)
         with opened(near_full) as retried:
             assert contents(retried) == {"SMALL.MID": midi_bytes("Small")}
 

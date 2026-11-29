@@ -628,7 +628,7 @@ class DiskImageCaptureWorker(_CancellableDiskWorker):
     captureRecoveryAvailable = Signal(object)
 
     def __init__(self, source_kind, source, output_path, *, disk_format=None, exact_failure=None,
-                 random_suffixes=True, parent=None):
+                 random_suffixes=True, replace_existing=False, parent=None):
         super().__init__(parent)
         self.source_kind = source_kind
         self.source = source
@@ -636,6 +636,7 @@ class DiskImageCaptureWorker(_CancellableDiskWorker):
         self.disk_format = disk_format
         self.exact_failure = exact_failure
         self.random_suffixes = bool(random_suffixes)
+        self.replace_existing = bool(replace_existing)
 
     def run(self):
         try:
@@ -647,6 +648,7 @@ class DiskImageCaptureWorker(_CancellableDiskWorker):
                     progress_callback=self._emit_progress,
                     cancel_callback=self._cancel_requested,
                     before_publish=self._confirm_yamaha_capture,
+                    replace_existing=self.replace_existing,
                 )
             elif self.source_kind == "floppy_usb_recovery":
                 recovery_result = capture_logical_floppy_image(
@@ -655,6 +657,7 @@ class DiskImageCaptureWorker(_CancellableDiskWorker):
                     random_suffixes=self.random_suffixes,
                     progress_callback=self._emit_progress, cancel_callback=self._cancel_requested,
                     before_publish=self._confirm_yamaha_capture,
+                    replace_existing=self.replace_existing,
                 )
                 output_path = recovery_result["output_path"]
             elif self.source_kind == "floppy_gw":
@@ -664,6 +667,7 @@ class DiskImageCaptureWorker(_CancellableDiskWorker):
                     progress_callback=self._emit_progress,
                     cancel_callback=self._cancel_requested,
                     before_publish=self._confirm_yamaha_capture,
+                    replace_existing=self.replace_existing,
                 )
                 if isinstance(capture_result, tuple):
                     output_path, sector_map = capture_result
@@ -679,6 +683,7 @@ class DiskImageCaptureWorker(_CancellableDiskWorker):
                     progress_callback=self._emit_progress,
                     cancel_callback=self._cancel_requested,
                     before_publish=self._confirm_yamaha_capture,
+                    replace_existing=self.replace_existing,
                 )
             else:
                 raise ValueError(f"Unsupported disk image capture source kind: {self.source_kind}")

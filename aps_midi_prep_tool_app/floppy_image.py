@@ -2227,7 +2227,7 @@ def _finish_temp_output(
     if before_replace is not None:
         before_replace(output_path)
     if not replace_existing:
-        # Numbered filenames were not selected for replacement. Exclusive
+        # Replacement was not approved for this destination. Exclusive
         # publication also protects files created after destination validation.
         # The caller owns cleanup of the stage retained by publish_new_file.
         publish_new_file(
@@ -2754,6 +2754,7 @@ def create_floppy_images_from_files(
     allow_split=True,
     validate_output_path=None,
     cancel_callback=None,
+    replace_existing=False,
 ):
     if not file_specs:
         raise FloppyImageError("There are no files to save into an image. Add MIDI or E-SEQ files first.")
@@ -2869,7 +2870,7 @@ def create_floppy_images_from_files(
         def validate_destination(path):
             if validate_output_path is not None:
                 validate_output_path(path)
-            if total_images > 1 and os.path.lexists(path):
+            if (total_images > 1 or not replace_existing) and os.path.lexists(path):
                 raise FloppyImageError(collision_message.format(path))
 
         # Check the complete generated list before preparing or publishing any
@@ -2904,7 +2905,7 @@ def create_floppy_images_from_files(
 
         # A corrupt later conversion must not leave an earlier disk published.
         # Recheck every destination after conversion, then publish exclusively
-        # for split sets to close the race with another writer.
+        # unless replacement of this single output was explicitly approved.
         for final_path in output_paths:
             validate_destination(final_path)
         for temp_output, final_path, report in staged_outputs:
@@ -2912,7 +2913,7 @@ def create_floppy_images_from_files(
             try:
                 _finish_temp_output(
                     temp_output, final_path, before_replace=validate_destination,
-                    replace_existing=total_images == 1,
+                    replace_existing=total_images == 1 and replace_existing,
                     check_cancel=lambda: _raise_if_cancelled(cancel_callback),
                     published_callback=published_outputs.append,
                 )
@@ -4630,9 +4631,9 @@ def _capture_temp_output_path(output_path, *, suffix=None):
     return temp_path
 
 
-def _finish_capture_output(temp_path, output_path):
+def _finish_capture_output(temp_path, output_path, *, replace_existing=False):
     output_path = os.path.abspath(output_path)
-    return _finish_temp_output(temp_path, output_path)
+    return _finish_temp_output(temp_path, output_path, replace_existing=replace_existing)
 
 
 def _save_greaseweazle_capture_copy(
@@ -4677,6 +4678,7 @@ def capture_floppy_drive_image(
     cancel_callback=None,
     *,
     before_publish=None,
+    replace_existing=False,
 ):
     """Copy a physical floppy to an image without opening/scanning it."""
     if not isinstance(drive_info, FloppyDriveInfo):
@@ -4735,8 +4737,7 @@ def capture_floppy_drive_image(
 
         if raw_output:
             _notify_progress(progress_callback, 95, 100, "Saving floppy image...")
-            final_path = _finish_capture_output(raw_temp_path, output_path)
-            raw_temp_path = ""
+            final_path = _finish_capture_output(raw_temp_path, output_path, replace_existing=replace_existing)
         else:
             if not isinstance(disk_format, DiskFormat):
                 raise FloppyImageError(
@@ -4771,8 +4772,7 @@ def capture_floppy_drive_image(
                 100,
                 "Saving converted floppy image...",
             )
-            final_path = _finish_capture_output(converted_temp_path, output_path)
-            converted_temp_path = ""
+            final_path = _finish_capture_output(converted_temp_path, output_path, replace_existing=replace_existing)
 
         _notify_progress(progress_callback, 100, 100, "Floppy image saved.")
         return final_path
@@ -4815,6 +4815,7 @@ def _guard_logical_capture_destination(drive_info, output_path):
 def capture_logical_floppy_image(
     drive_info, output_path, *, disk_format=None, exact_failure=None,
     progress_callback=None, cancel_callback=None, before_publish=None, random_suffixes=True,
+    replace_existing=False,
 ):
     """Explicitly reconstruct a readable IMG; never represent it as raw acquisition."""
     from .helpers.atomic_file import publish_new_file
@@ -4913,7 +4914,7 @@ def capture_logical_floppy_image(
             report_published = True
             break
         _raise_if_cancelled(cancel_callback)
-        _finish_capture_output(stage, output_path)
+        _finish_capture_output(stage, output_path, replace_existing=replace_existing)
         image_published = True
         return {"output_path": output_path, "diagnostics_path": report_path,
                 "capture_kind": "logical_recovery", "diagnostics": diagnostics}
@@ -4935,6 +4936,7 @@ def capture_greaseweazle_floppy_image(
     cancel_callback=None,
     *,
     before_publish=None,
+    replace_existing=False,
 ):
     """Read a Greaseweazle floppy image without converting/opening it afterward."""
     if not isinstance(gw_source, GreaseweazleFloppySource):
@@ -4976,8 +4978,7 @@ def capture_greaseweazle_floppy_image(
             before_publish(temp_path, sector_map)
             _raise_if_cancelled(cancel_callback)
         _notify_progress(progress_callback, 95, 100, f"Saving {capture_kind}...")
-        final_path = _finish_capture_output(temp_path, output_path)
-        temp_path = ""
+        final_path = _finish_capture_output(temp_path, output_path, replace_existing=replace_existing)
         _notify_progress(progress_callback, 100, 100, "Floppy image saved.")
         return final_path, sector_map
     finally:
@@ -4997,6 +4998,7 @@ def convert_greaseweazle_image_file(
     *,
     allow_sector_failures=True,
     before_publish=None,
+    replace_existing=False,
 ):
     if not isinstance(disk_format, DiskFormat):
         raise FloppyImageError("Invalid Greaseweazle conversion format.")
@@ -5026,8 +5028,7 @@ def convert_greaseweazle_image_file(
             before_publish(temp_path, sector_map)
             _raise_if_cancelled(cancel_callback)
         _notify_progress(progress_callback, 95, 100, "Saving converted image...")
-        final_path = _finish_capture_output(temp_path, output_path)
-        temp_path = ""
+        final_path = _finish_capture_output(temp_path, output_path, replace_existing=replace_existing)
         _notify_progress(progress_callback, 100, 100, "Converted image saved.")
         return final_path, sector_map
     finally:
@@ -13278,7 +13279,7 @@ class FloppyImageSession(_WindowsFileSaveMixin):
 
     def write_image(
         self, source_img, output_path, output_ext, progress_callback=None, cancel_callback=None,
-        *, verify_entire_image=False, replace_existing=True,
+        *, verify_entire_image=False, replace_existing=False,
     ):
         output_path = os.path.abspath(output_path)
         validate_output_path = lambda path: FloppyImageSession._assert_export_destination_unchanged(self, path)
@@ -13757,6 +13758,7 @@ class FloppyImageSession(_WindowsFileSaveMixin):
         delete_pianodir=False,
         progress_callback=None,
         cancel_callback=None,
+        replace_existing=False,
     ):
         modified_img = self.create_modified_image(
             renames=renames,
@@ -13781,6 +13783,7 @@ class FloppyImageSession(_WindowsFileSaveMixin):
                 output_ext,
                 progress_callback=progress_callback,
                 cancel_callback=cancel_callback,
+                replace_existing=replace_existing,
             )
         finally:
             if os.path.exists(modified_img):
@@ -13805,6 +13808,7 @@ class FloppyImageSession(_WindowsFileSaveMixin):
         progress_callback=None,
         cancel_callback=None,
         allow_split=True,
+        replace_existing=False,
     ):
         if not isinstance(disk_format, DiskFormat):
             raise FloppyImageError("Invalid disk format for image export.")
@@ -13835,6 +13839,7 @@ class FloppyImageSession(_WindowsFileSaveMixin):
                     output_ext,
                     progress_callback=progress_callback,
                     cancel_callback=cancel_callback,
+                    replace_existing=replace_existing,
                 )
                 return [output_path]
 
@@ -13876,6 +13881,7 @@ class FloppyImageSession(_WindowsFileSaveMixin):
                 allow_split=allow_split,
                 validate_output_path=lambda path: FloppyImageSession._assert_export_destination_unchanged(self, path),
                 cancel_callback=cancel_callback,
+                replace_existing=replace_existing,
             )
             self.latest_gw_sector_reports = _gw_sector_reports(*reports)
             return output_paths

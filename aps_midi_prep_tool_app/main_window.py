@@ -16848,16 +16848,9 @@ class MidiTitleWindow(SelfUpdateMixin, PendingChangesMixin, CatalogActionsMixin,
                 return ""
             if image_extension(output_path) != "scp":
                 output_path = f"{output_path}.scp"
-            replace_existing = False
-            if os.path.lexists(output_path):
-                replace_existing = QMessageBox.question(
-                    self, self._t("save_as.overwrite.title"),
-                    self._t("save_as.overwrite.prompt", count=1,
-                            folder=os.path.dirname(output_path), files=os.path.basename(output_path)),
-                    QMessageBox.Yes | QMessageBox.No, QMessageBox.No,
-                ) == QMessageBox.Yes
-                if not replace_existing:
-                    continue
+            replace_existing = self._confirm_image_output_replacement(output_path)
+            if replace_existing is None:
+                continue
             try:
                 temporary_directory = os.path.realpath(temp_dir)
                 destination = os.path.realpath(output_path)
@@ -17117,6 +17110,7 @@ class MidiTitleWindow(SelfUpdateMixin, PendingChangesMixin, CatalogActionsMixin,
             self._lt("Save Converted Image"),
             default_path,
             f"{self._lt('IMG raw sector image')} (*.img);;{self._lt('All Files')} (*)",
+            options=QFileDialog.DontConfirmOverwrite,
         )
         if not output_path:
             self.pendingFloppyReadConvertToMidi = False
@@ -22225,6 +22219,68 @@ class MidiTitleWindow(SelfUpdateMixin, PendingChangesMixin, CatalogActionsMixin,
         self.pendingGeneratePianodir = False
         return self.regularPianodirPopulated
 
+    def _restore_imported_catalog(self, path):
+        """Commit an explicit import only after its file and row are ready."""
+        image_mode = self.is_image_mode()
+
+        def key(value):
+            value = str(value).replace("\\", "/")
+            if not image_mode:
+                value = os.path.abspath(value)
+            return os.path.normpath(value).replace("\\", "/").casefold()
+
+        target = key(path)
+        omissions = self.pendingImageCatalogOmissions if image_mode else self.pendingRegularCatalogOmissions
+        omissions.difference_update(value for value in tuple(omissions) if key(value) == target)
+        removals = self.pendingImageCatalogRemovals if image_mode else self.pendingRegularCatalogDeletes
+        for value in tuple(removals):
+            if key(value) == target:
+                removals.pop(value, None)
+        if image_mode:
+            self.pendingImageDeletes.difference_update(
+                value for value in tuple(self.pendingImageDeletes) if key(value) == target
+            )
+            # Re-importing an original image entry replaces that entry. Leaving
+            # it in additions as well would give image publication two sources
+            # for the same filename after its pending deletion is cancelled.
+            if path in self.imageEntriesByPath and path in self.pendingImageAdditions:
+                self.pendingImageReplacements[path] = self.pendingImageAdditions.pop(path)
+
+    @staged_batch
+    def _add_regular_catalog_from_drop(self, full_path):
+        rollback = self._capture_staged_state()
+        try:
+            self.add_table_row(full_path, os.path.basename(full_path), "", "MNG", title_mode="catalog")
+            self._restore_imported_catalog(full_path)
+        except Exception:
+            self._restore_staged_snapshot(dict(rollback, copies={}))
+            raise
+        finally:
+            rollback["assets"].cleanup()
+        return {"status": "added", "kind": "catalog", "path": full_path}
+
+    def _add_image_catalog_from_drop(self, target_path, target_name, staged_host_path, host_path):
+        rollback = self._capture_staged_state()
+        try:
+            size = os.path.getsize(staged_host_path)
+            _is_midi, title, midi_type, _title_mode, order_key = self._probe_image_file(
+                target_path, size, staged_host_path,
+            )
+            self.pendingImageAdditions[target_path] = staged_host_path
+            self.imageFileInfo[target_path].update(MidiTitleWindow._image_conversion_review_details(
+                self, target_path, staged_host_path, added_source_path=host_path,
+            ))
+            self.add_image_table_row(
+                target_path, target_name, size, title=title, midi_type=midi_type,
+                order_key=order_key, is_pending_addition=target_path not in self.imageEntriesByPath,
+            )
+            self._restore_imported_catalog(target_path)
+        except Exception:
+            self._restore_staged_snapshot(dict(rollback, copies={}))
+            raise
+        finally:
+            rollback["assets"].cleanup()
+
     def add_regular_file_from_drop(self, file_path):
         try:
             full_path = os.path.abspath(file_path)
@@ -22251,8 +22307,7 @@ class MidiTitleWindow(SelfUpdateMixin, PendingChangesMixin, CatalogActionsMixin,
                 if choice != "replace":
                     return {"status": "skipped", "kind": "catalog", "path": full_path}
                 return self._replace_regular_file_from_drop(full_path, existing_path)
-            self.add_table_row(full_path, os.path.basename(full_path), "", "MNG", title_mode="catalog")
-            return {"status": "added", "kind": "catalog", "path": full_path}
+            return self._add_regular_catalog_from_drop(full_path)
         if file_kind not in {"midi", "eseq"}:
             return {"status": "error", "path": full_path, "message": "Unsupported file type."}
         if self.regularDropBatchPrepared:
@@ -24915,6 +24970,7 @@ class MidiTitleWindow(SelfUpdateMixin, PendingChangesMixin, CatalogActionsMixin,
             title,
             default_path,
             filters,
+            options=QFileDialog.DontConfirmOverwrite,
         )
         if not output_path:
             return ""
@@ -26395,16 +26451,9 @@ class MidiTitleWindow(SelfUpdateMixin, PendingChangesMixin, CatalogActionsMixin,
 
         # The album subfolder and inferred extension can change the path chosen
         # in the dialog. Obtain consent for the complete destination only.
-        replace_existing = False
-        if os.path.lexists(output_path):
-            replace_existing = QMessageBox.question(
-                self, self._t("save_as.overwrite.title"),
-                self._t("save_as.overwrite.prompt", count=1,
-                        folder=os.path.dirname(output_path), files=os.path.basename(output_path)),
-                QMessageBox.Yes | QMessageBox.No, QMessageBox.No,
-            ) == QMessageBox.Yes
-            if not replace_existing:
-                return
+        replace_existing = self._confirm_image_output_replacement(output_path)
+        if replace_existing is None:
+            return
 
         progressDialog = QProgressDialog("Exporting floppy image...", None, 0, 5, self)
         self._prepare_progress_dialog(progressDialog)
@@ -26971,6 +27020,12 @@ class MidiTitleWindow(SelfUpdateMixin, PendingChangesMixin, CatalogActionsMixin,
             QMessageBox.information(self, "Busy", "Please wait for disk processing to finish.")
             return
 
+        # Callers have resolved any inferred suffix before reaching this shared
+        # boundary, including conversion and logical-recovery retry dialogs.
+        replace_existing = self._confirm_image_output_replacement(output_path)
+        if replace_existing is None:
+            return
+
         if source_kind.startswith("floppy") and source_kind != "floppy_usb_recovery":
             self.lastDiskReadDiagnostics = {}
             self.lastDiskReadContext = {}
@@ -26993,6 +27048,7 @@ class MidiTitleWindow(SelfUpdateMixin, PendingChangesMixin, CatalogActionsMixin,
             disk_format=disk_format,
             exact_failure=exact_failure,
             random_suffixes=self._random_output_suffixes_enabled(),
+            replace_existing=replace_existing,
             parent=self,
         )
         self._configure_yamaha_consent(worker)
@@ -27171,6 +27227,7 @@ class MidiTitleWindow(SelfUpdateMixin, PendingChangesMixin, CatalogActionsMixin,
         output_path, _selected = QFileDialog.getSaveFileName(
             self, self._lt("Save Logical Recovery Image"), default_path,
             self._lt("Logical recovery image (*.img)"),
+            options=QFileDialog.DontConfirmOverwrite,
         )
         if not output_path:
             return
@@ -32001,6 +32058,7 @@ class MidiTitleWindow(SelfUpdateMixin, PendingChangesMixin, CatalogActionsMixin,
                 used_paths.add(dos_filename_key(target_path))
                 replaced.append(target_path)
                 if original_name.upper() in CATALOG_NAMES:
+                    self._restore_imported_catalog(existing_path)
                     imported_catalogs.append(host_path)
                 elif self._image_path_is_midi(existing_path):
                     imported_songs.append(existing_path)
@@ -32015,6 +32073,12 @@ class MidiTitleWindow(SelfUpdateMixin, PendingChangesMixin, CatalogActionsMixin,
                 continue
 
             target_path = target_name
+            if original_name.upper() in CATALOG_NAMES:
+                # Keep the original entry's identity (including filename case)
+                # when a dropped catalog restores an entry removed with X.
+                target_path = next((path for path in self.imageEntriesByPath
+                                    if path in self.pendingImageDeletes
+                                    and dos_filename_key(path) == dos_filename_key(target_name)), target_name)
             try:
                 staged_host_path = self._stage_image_addition_host_file(
                     host_path,
@@ -32034,6 +32098,22 @@ class MidiTitleWindow(SelfUpdateMixin, PendingChangesMixin, CatalogActionsMixin,
                 except OSError:
                     pass
                 skipped.append(f"{original_name}: not enough free space in image")
+                continue
+
+            if original_name.upper() in CATALOG_NAMES:
+                try:
+                    self._add_image_catalog_from_drop(target_path, target_name, staged_host_path, host_path)
+                except Exception as exc:
+                    pending_extra.pop(target_path, None)
+                    with contextlib.suppress(OSError):
+                        os.remove(staged_host_path)
+                    skipped.append(f"{original_name}: {exc}")
+                    continue
+                if target_path in self.pendingImageReplacements:
+                    pending_extra.pop(target_path, None)
+                used_paths.add(dos_filename_key(target_path))
+                added.append(target_path)
+                imported_catalogs.append(host_path)
                 continue
 
             size = os.path.getsize(staged_host_path)
@@ -32087,9 +32167,7 @@ class MidiTitleWindow(SelfUpdateMixin, PendingChangesMixin, CatalogActionsMixin,
                 is_pending_addition=True,
             )
             added.append(target_path)
-            if original_name.upper() in CATALOG_NAMES:
-                imported_catalogs.append(host_path)
-            elif is_midi:
+            if is_midi:
                 imported_songs.append(target_path)
 
         apply_catalogs = getattr(self, "_apply_imported_catalogs", None)
@@ -33688,6 +33766,22 @@ class MidiTitleWindow(SelfUpdateMixin, PendingChangesMixin, CatalogActionsMixin,
             return ""
         return selected_filter.split("*.", 1)[1].split(")", 1)[0].strip().lower()
 
+    def _confirm_image_output_replacement(self, output_path):
+        """Approve only the resolved output, after extension/folder changes.
+
+        None means cancel; False authorizes only exclusive creation. Keep that
+        distinction through publication so a file arriving later is preserved.
+        """
+        if not os.path.lexists(output_path):
+            return False
+        accepted = QMessageBox.question(
+            self, self._t("save_as.overwrite.title"),
+            self._t("save_as.overwrite.prompt", count=1,
+                    folder=os.path.dirname(output_path), files=os.path.basename(output_path)),
+            QMessageBox.Yes | QMessageBox.No, QMessageBox.No,
+        ) == QMessageBox.Yes
+        return True if accepted else None
+
     @zip_import_operation
     def save_image_as(self, *, for_floppy=False):
         if self.image_session is None:
@@ -33743,6 +33837,9 @@ class MidiTitleWindow(SelfUpdateMixin, PendingChangesMixin, CatalogActionsMixin,
 
         selected_output_path, selected_ext, disk_format = options
         output_path = self._image_output_with_album_subfolder(selected_output_path)
+        replace_existing = self._confirm_image_output_replacement(output_path)
+        if replace_existing is None:
+            return
         album_subfolder_note = self._save_as_image_album_subfolder_note(
             selected_output_path,
             output_path,
@@ -33787,6 +33884,7 @@ class MidiTitleWindow(SelfUpdateMixin, PendingChangesMixin, CatalogActionsMixin,
                 eseq_directory_order=self._image_eseq_directory_order(),
                 delete_pianodir=delete_pianodir,
                 progress_callback=progress_callback,
+                replace_existing=replace_existing,
                 **({"allow_split": False} if for_floppy else {}),
             )
             export_sector_reports = getattr(self.image_session, "latest_gw_sector_reports", ())
@@ -34003,6 +34101,7 @@ class MidiTitleWindow(SelfUpdateMixin, PendingChangesMixin, CatalogActionsMixin,
             self._lt("Save As Image"),
             default_path,
             f"{output_label} (*.{output_ext})",
+            options=QFileDialog.DontConfirmOverwrite,
         )
         if not output_path:
             return None
@@ -34231,6 +34330,9 @@ class MidiTitleWindow(SelfUpdateMixin, PendingChangesMixin, CatalogActionsMixin,
 
         selected_output_path, output_ext, disk_format = options
         output_path = self._image_output_with_album_subfolder(selected_output_path)
+        replace_existing = self._confirm_image_output_replacement(output_path)
+        if replace_existing is None:
+            return
         album_subfolder_note = self._save_as_image_album_subfolder_note(
             selected_output_path,
             output_path,
@@ -34268,6 +34370,7 @@ class MidiTitleWindow(SelfUpdateMixin, PendingChangesMixin, CatalogActionsMixin,
                 disk_format,
                 progress_callback=progress_callback,
                 sector_report_callback=sector_reports.append,
+                replace_existing=replace_existing,
                 **({"allow_split": False} if for_floppy else {}),
             )
 

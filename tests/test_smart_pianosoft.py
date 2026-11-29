@@ -228,6 +228,7 @@ def test_catalog_backed_image_title_edit_stages_psong_not_midi(tmp_path):
         imageEntriesByPath={"PSONG.MNG": object()},
         pendingImageAdditions={},
         pendingImageDeletes=set(),
+        pendingImageCatalogRemovals={},
         pendingSmartPianoSoftCatalogReplacement="",
         pendingSmartPianoSoftTitleEdits={},
         pendingImageReplacements={},

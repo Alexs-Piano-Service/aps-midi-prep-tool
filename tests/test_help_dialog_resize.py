@@ -259,7 +259,11 @@ def test_bug_report_optional_context_wraps_with_long_translated_caption(
             check for check in group.findChildren(QCheckBox)
             if check.text() == caption_text
         )
-        assert caption.caption.height() >= 2 * caption.fontMetrics().height()
+        label = caption.caption
+        assert label.wordWrap()
+        assert label.fontMetrics().horizontalAdvance(label.text()) > label.width()
+        assert label.height() >= label.heightForWidth(label.width())
+        assert label.heightForWidth(label.width()) > label.heightForWidth(4000)
         fields = group.findChildren(QComboBox) + group.findChildren(QLineEdit)
         assert fields
         for checked in (True, False, True):

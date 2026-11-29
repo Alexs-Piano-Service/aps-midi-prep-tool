@@ -97,7 +97,7 @@ def test_exact_capture_accepts_successful_smaller_requests_and_preserves_source(
     devices = _install_windows_volume(monkeypatch, read)
     drive = image.FloppyDriveInfo("A:", len(original))
 
-    assert image.capture_floppy_drive_image(drive, output) == str(output)
+    assert image.capture_floppy_drive_image(drive, output, replace_existing=True) == str(output)
 
     assert devices[0].calls[:3] == [(0, CHUNK_SIZE), (0, CHUNK_SIZE // 2), (CHUNK_SIZE // 2, CHUNK_SIZE // 2)]
     assert all(device.closed for device in devices)
@@ -126,7 +126,7 @@ def test_exact_capture_still_fails_at_missing_sector_and_keeps_destination(tmp_p
     drive = image.FloppyDriveInfo("A:", len(original))
 
     with pytest.raises(image.FloppyCaptureReadError) as caught:
-        image.capture_floppy_drive_image(drive, output)
+        image.capture_floppy_drive_image(drive, output, replace_existing=True)
 
     diagnostics = caught.value.diagnostics
     assert diagnostics["failed_read_offset_bytes"] == CHUNK_SIZE
@@ -216,6 +216,7 @@ def test_cancellation_during_exact_fallback_keeps_existing_destination(tmp_path,
         image.capture_floppy_drive_image(
             image.FloppyDriveInfo("A:", CHUNK_SIZE), output,
             cancel_callback=lambda: cancelled,
+            replace_existing=True,
         )
 
     assert devices[0].calls[-1] == (0, SECTOR_SIZE)

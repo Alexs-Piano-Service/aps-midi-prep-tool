@@ -532,7 +532,7 @@ def test_zip_non_fat_export_retains_source_until_capture_worker_finishes(window,
     monkeypatch.setattr(main_window.QTimer, "singleShot", lambda _delay, callback: queued.append(callback))
     monkeypatch.setattr(window, "_exec_child_dialog", lambda dialog: dialog.defaultButton().click())
 
-    def choose_destination(_parent, _title, default_path, *_args):
+    def choose_destination(_parent, _title, default_path, *_args, **_kwargs):
         assert Path(default_path).parent == tmp_path
         return str(destination), ""
 

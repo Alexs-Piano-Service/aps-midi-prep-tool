@@ -262,6 +262,69 @@ def _events_with_midi_ports(events):
         yield event, ports[track]
 
 
+def _piano_program_initializations(events, *, required_ports=None):
+    """Select piano at tick zero on each destination that receives notes.
+
+    A synthetic event before a track's first port declaration otherwise goes
+    to implicit port zero. Bracket each track's initialization with explicit
+    routing and restore its initial default before the original events.
+    Type 2 callers pass one independent track at a time.
+    """
+    first_notes = {}
+    for event, port in _events_with_midi_ports(events):
+        raw = event[-1]
+        if raw and (raw[0] & 0xF0) in (0x80, 0x90):
+            if required_ports is None or port in required_ports:
+                first_notes.setdefault(port, event)
+
+    by_track = defaultdict(list)
+    for port, event in first_notes.items():
+        track = event[1] if len(event) == 4 else 0
+        by_track[track].append((port, event))
+
+    initialized = []
+    for track, destinations in by_track.items():
+        first_sequence = min(
+            [0] + [_event_sequence_value(event) for event in events
+                   if event[0] == 0 and (event[1] if len(event) == 4 else 0) == track]
+        )
+        sequence = first_sequence - (2 * len(destinations) + 1)
+        current_port = 0
+        for port, reference in destinations:
+            if port != current_port:
+                initialized.append(_make_synthetic_event_like(
+                    reference, 0, sequence, b"\xFF\x21\x01" + bytes([port]),
+                ))
+                sequence += 1
+                current_port = port
+            initialized.append(_make_synthetic_event_like(
+                reference, 0, sequence, _channel1_acoustic_grand_event(),
+            ))
+            sequence += 1
+        if current_port:
+            initialized.append(_make_synthetic_event_like(
+                reference, 0, sequence, b"\xFF\x21\x01\x00",
+            ))
+    return initialized
+
+
+def _has_routed_piano_programs(events):
+    """Keep correct initialization intact when a prepared file is remapped again."""
+    first_notes = {}
+    programs = {}
+    for event, port in _events_with_midi_ports(events):
+        raw = event[-1]
+        if raw and (raw[0] & 0xF0) in (0x80, 0x90):
+            first_notes.setdefault(port, event[:-1])
+        elif raw and (raw[0] & 0xF0) == 0xC0:
+            if port in programs or event[0] != 0 or raw != _channel1_acoustic_grand_event():
+                return False
+            programs[port] = event[:-1]
+    return programs.keys() == first_notes.keys() and all(
+        programs[port] < first_note for port, first_note in first_notes.items()
+    )
+
+
 def _is_midi_system_reset(raw):
     """Recognize complete GM/GM2, GS, XG and escaped System Reset messages."""
     if raw == b"\xFF":
@@ -1469,16 +1532,16 @@ def _normalize_disklavier_merged_events(merged_events):
     normalized = []
     changed = False
     first_channel1_note_tick = None
-    first_channel1_note_track = 0
-    has_channel1_program_before_notes = False
+    first_notes_by_port = {}
     legacy_pedal_channel_has_notes = False
     channel1_has_pedal_controller = False
 
-    for abs_tick, track_index, order, raw in merged_events:
+    for event, port in _events_with_midi_ports(merged_events):
+        abs_tick, track_index, order, raw = event
         if _is_channel1_note_on(raw):
+            first_notes_by_port.setdefault(port, event[:-1])
             if first_channel1_note_tick is None or abs_tick < first_channel1_note_tick:
                 first_channel1_note_tick = abs_tick
-                first_channel1_note_track = track_index
         if is_disklavier_channel_note_event(raw, DISKLAVIER_LEGACY_PEDAL_CHANNEL):
             legacy_pedal_channel_has_notes = True
         if _is_pedal_controller(raw, DISKLAVIER_PIANO_CHANNEL):
@@ -1516,21 +1579,24 @@ def _normalize_disklavier_merged_events(merged_events):
                     changed = True
             routed_pedal_values.clear()
 
-    if first_channel1_note_tick is not None:
-        for abs_tick, _, _, raw in normalized:
-            if abs_tick <= first_channel1_note_tick and _is_channel1_program_change(raw):
-                has_channel1_program_before_notes = True
-                break
-        if not has_channel1_program_before_notes:
-            normalized.append((0, first_channel1_note_track, -1, _channel1_acoustic_grand_event()))
-            changed = True
+    missing_program_ports = set(first_notes_by_port)
+    for event, port in _events_with_midi_ports(normalized):
+        if (port in missing_program_ports and _is_channel1_program_change(event[-1])
+                and event[:-1] < first_notes_by_port[port]):
+            missing_program_ports.remove(port)
+    if missing_program_ports:
+        normalized.extend(_piano_program_initializations(
+            normalized, required_ports=missing_program_ports,
+        ))
+        changed = True
 
     deduped = []
     last_channel_events = {}
-    for event in sorted(normalized, key=lambda item: (item[0], item[1], item[2])):
+    for event, port in _events_with_midi_ports(normalized):
         abs_tick, _, _, raw = event
         key = _disklavier_normalized_event_dedupe_key(abs_tick, raw)
         if key is not None:
+            key = (port, *key)
             if last_channel_events.get(key) == raw:
                 changed = True
                 continue
@@ -1557,8 +1623,7 @@ def _remap_merged_events_to_piano_channel0(merged_events):
     merged_events, reset_changed = _expand_channel_controller_resets(merged_events)
     changed = changed or reset_changed
     remapped = []
-    first_note_track = 0
-    has_notes = False
+    keep_programs = _has_routed_piano_programs(merged_events)
 
     for abs_tick, track_index, order, raw in merged_events:
         if not raw or not (0x80 <= raw[0] <= 0xEF):
@@ -1567,11 +1632,6 @@ def _remap_merged_events_to_piano_channel0(merged_events):
 
         message_type = raw[0] & 0xF0
         channel = raw[0] & 0x0F
-        if message_type in (0x80, 0x90):
-            if not has_notes:
-                first_note_track = track_index
-            has_notes = True
-
         # Source resets and note terminations have already been expanded.
         # Only CC120 commands proven safe by the source-channel pass survive.
         if message_type == 0xB0 and len(raw) >= 3:
@@ -1581,9 +1641,9 @@ def _remap_merged_events_to_piano_channel0(merged_events):
                 changed = True
                 continue
 
-        # Replace all source program changes with one deterministic piano
-        # selection at tick zero after the complete event stream is remapped.
-        if message_type == 0xC0:
+        # Replace source programs with tick-zero piano selection on every
+        # destination that receives notes after the stream is remapped.
+        if message_type == 0xC0 and not keep_programs:
             changed = True
             continue
 
@@ -1591,8 +1651,9 @@ def _remap_merged_events_to_piano_channel0(merged_events):
         changed = changed or channel != DISKLAVIER_PIANO_CHANNEL
         remapped.append((abs_tick, track_index, order, remapped_raw))
 
-    if has_notes:
-        remapped.append((0, first_note_track, -2, _channel1_acoustic_grand_event()))
+    programs = [] if keep_programs else _piano_program_initializations(remapped)
+    if programs:
+        remapped.extend(programs)
         changed = True
 
     remapped.sort(key=lambda item: (item[0], item[1], item[2]))

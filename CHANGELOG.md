@@ -35,6 +35,14 @@ with release sections grouped by version and date.
 
 ### Fixed
 
+- Confirm image replacement at the final destination after applying its
+  extension and album folder. Require explicit replacement consent through
+  publication and preserve files that appear while a new image is being saved,
+  including direct captures, conversions, and logical recovery images.
+- Route generated piano program changes to the same MIDI ports as their notes
+  during Merge Channels to Piano, Type 0 conversion, and normalization.
+- Restore explicitly re-added Yamaha catalogs to normal Save As output, clearing
+  their prior removal state and keeping the import undoable.
 - Require a verified original-image backup before rebuilding an HFE during
   boot-sector repair, including repair with format conversion. Explain that
   verification checks logical sectors and does not establish preservation of

@@ -131,7 +131,7 @@ def test_packed_hfe_images_are_verified_before_any_publication(
 
     if corrupt_image is None:
         written_paths = floppy_image.create_floppy_images_from_files(
-            specs, destination, "hfe", disk_format,
+            specs, destination, "hfe", disk_format, replace_existing=True,
         )
         assert written_paths == [str(path) for path in expected_paths]
         for index, path in enumerate(expected_paths, start=1):
@@ -141,7 +141,9 @@ def test_packed_hfe_images_are_verified_before_any_publication(
         assert set(output_dir.iterdir()) == set(expected_paths) | {destination}
     else:
         with pytest.raises(floppy_image.FloppyImageError, match=f"contents differ for SONG{corrupt_image}.MID"):
-            floppy_image.create_floppy_images_from_files(specs, destination, "hfe", disk_format)
+            floppy_image.create_floppy_images_from_files(
+                specs, destination, "hfe", disk_format, replace_existing=True,
+            )
         assert destination.read_bytes() == previous
         assert list(output_dir.iterdir()) == [destination]
 
@@ -191,7 +193,8 @@ def test_save_verifies_converted_payloads_before_replacing_destination(
         if operation == "commit":
             session.commit_to_source(cancel_callback=cancel_callback)
         else:
-            session.write_image(prepared, destination, "hfe", cancel_callback=cancel_callback)
+            session.write_image(prepared, destination, "hfe", cancel_callback=cancel_callback,
+                                replace_existing=True)
 
     def convert(source, output, format_key, **kwargs):
         assert format_key == disk_format.key
