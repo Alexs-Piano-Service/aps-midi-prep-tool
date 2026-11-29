@@ -380,7 +380,7 @@ def prepare_album(album, output_parent, *, cd_device="", audio_paths=None,
     from .audio_tools import decode_mp3, find_lame_command
     from .paired_audio import export_midi_mp3
     from .smart_pianosoft_media import CDReadError, read_cd_toc, rip_cd_track
-    from .smart_pianosoft_sync import synchronize
+    from .smart_pianosoft_sync import FingerprintMismatch, synchronize
 
     _check_cancel(cancel)
     if output_format not in {"encoded_wav", "midi_mp3"}:
@@ -545,14 +545,25 @@ def prepare_album(album, output_parent, *, cd_device="", audio_paths=None,
                 candidates = ([hint] if hint is not None else []) + [
                     candidate for candidate in audio_candidates.values() if candidate != hint
                 ]
-                matches = []
+                matches, unresolved = [], []
                 for candidate in candidates:
                     _check_cancel(cancel)
                     try:
                         result = match_audio(track.metadata, candidate)
                         matches.append((candidate, result))
-                    except ValueError:
+                    except FingerprintMismatch:
                         continue
+                    except ValueError as exc:
+                        # An ambiguous or unreadable reference has not ruled
+                        # out this recording, even if another one aligns.
+                        unresolved.append(f"{candidate.name}: {exc}")
+                if unresolved:
+                    raise ValueError(
+                        f"{track.title or track.filename}: no unique matching CD track because "
+                        "some candidates could not be conclusively evaluated: "
+                        + "; ".join(unresolved)
+                        + ". Pair the correct WAV or MP3 file and retry."
+                    )
                 if len(matches) != 1 or matches[0][0] in used:
                     raise ValueError(f"{track.title or track.filename}: no unique matching CD track. Pair the correct WAV or MP3 file and retry.")
                 audio, alignment = matches[0]

@@ -9,6 +9,26 @@ def _translations(*values):
 
 
 BOOT_SECTOR_TRANSLATIONS = {
+    "Create backups for raw images": _translations(
+        "Crear copias de seguridad de imágenes sin procesar", "Créer des sauvegardes des images brutes",
+        "Sicherungskopien für Rohabbilder erstellen", "Crea copie di sicurezza delle immagini grezze",
+        "Criar backups de imagens brutas", "Създаване на резервни копия на сурови образи",
+        "Back-ups maken van ruwe images", "Twórz kopie zapasowe obrazów surowych",
+        "RAWイメージのバックアップを作成", "원시 이미지의 백업 만들기", "为原始格式映像创建备份",
+    ),
+    "HFE repairs always save a byte-for-byte backup of the original image. Verification checks logical sectors; reconstructed tracks may differ. Keep the backup to preserve the original track information.": _translations(
+        "Las reparaciones HFE siempre guardan una copia de seguridad idéntica, byte por byte, de la imagen original. La verificación comprueba los sectores lógicos; las pistas reconstruidas pueden diferir. Conserva la copia de seguridad para preservar la información original de las pistas.",
+        "Les réparations HFE enregistrent toujours une sauvegarde de l’image originale identique octet par octet. La vérification porte sur les secteurs logiques ; les pistes reconstruites peuvent différer. Conservez la sauvegarde pour préserver les informations des pistes originales.",
+        "Bei HFE-Reparaturen wird immer eine bytegenaue Sicherungskopie des ursprünglichen Abbilds gespeichert. Die Überprüfung kontrolliert logische Sektoren; rekonstruierte Spuren können abweichen. Bewahren Sie die Sicherungskopie auf, um die ursprünglichen Spurinformationen zu erhalten.",
+        "Le riparazioni HFE salvano sempre una copia di sicurezza identica byte per byte dell’immagine originale. La verifica controlla i settori logici; le tracce ricostruite possono differire. Conserva la copia di sicurezza per preservare le informazioni delle tracce originali.",
+        "Os reparos HFE sempre salvam um backup idêntico, byte a byte, da imagem original. A verificação confere os setores lógicos; as trilhas reconstruídas podem ser diferentes. Guarde o backup para preservar as informações originais das trilhas.",
+        "Поправките на HFE винаги запазват резервно копие на оригиналния образ, идентично байт по байт. Проверката обхваща логическите сектори; възстановените писти може да се различават. Запазете резервното копие, за да съхраните оригиналната информация за пистите.",
+        "Bij HFE-herstel wordt altijd een byte voor byte identieke back-up van de oorspronkelijke image opgeslagen. De controle verifieert logische sectoren; opnieuw opgebouwde sporen kunnen afwijken. Bewaar de back-up om de oorspronkelijke spoorinformatie te behouden.",
+        "Naprawa HFE zawsze zapisuje kopię zapasową oryginalnego obrazu identyczną bajt po bajcie. Weryfikacja sprawdza sektory logiczne; odtworzone ścieżki mogą się różnić. Zachowaj kopię zapasową, aby zachować oryginalne informacje o ścieżkach.",
+        "HFEの修復では、元のイメージとバイト単位で同一のバックアップを必ず保存します。検証の対象は論理セクターであり、再構築されたトラックは元と異なる場合があります。元のトラック情報を保持するため、バックアップを保管してください。",
+        "HFE 복구 시 원본 이미지와 바이트 단위로 동일한 백업이 항상 저장됩니다. 검증은 논리 섹터를 확인하며, 재구성된 트랙은 원본과 다를 수 있습니다. 원래 트랙 정보를 보존하려면 백업을 보관하세요.",
+        "HFE 修复始终保存与原映像逐字节一致的备份。验证检查的是逻辑扇区，重建后的磁道可能与原磁道不同。请保留备份，以保存原始磁道信息。",
+    ),
     "This repair includes the open image. Save or discard its pending edits before repairing?": _translations(
         "Esta reparación incluye la imagen abierta. ¿Guardar o descartar sus cambios pendientes antes de reparar?",
         "Cette réparation inclut l’image ouverte. Enregistrer ou abandonner ses modifications en attente avant de réparer ?",

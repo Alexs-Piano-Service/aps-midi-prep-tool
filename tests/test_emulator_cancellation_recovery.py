@@ -107,10 +107,14 @@ def test_cancel_after_first_publication_visibly_reports_recovery(
         def no_hardlinks(*_args, **_kwargs):
             raise OSError(errno.EOPNOTSUPP, "Hard links are unavailable")
 
+        def no_exclusive_rename(*_args, **_kwargs):
+            raise OSError(errno.ENOSYS, "Atomic exclusive rename is unavailable")
+
         # Limit the unsupported-filesystem simulation to the ownership helper.
         monkeypatch.setattr(atomic_file, "os", SimpleNamespace(**(
             vars(os) | {"name": "posix", "link": no_hardlinks}
         )))
+        monkeypatch.setattr(atomic_file, "_rename_noreplace", no_exclusive_rename)
 
     real_verify = builder.verify_image_payloads
     published = []

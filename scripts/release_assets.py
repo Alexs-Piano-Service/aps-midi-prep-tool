@@ -11,10 +11,10 @@ import subprocess
 
 try:
     from .release_gate import ReleaseGateError, github_get, require_successful_ci
-    from .release_metadata import ReleaseMetadataError, ROOT, validate_release_metadata
+    from .release_metadata import CHANGELOG_HEADING_RE, ReleaseMetadataError, ROOT, validate_release_metadata
 except ImportError:
     from release_gate import ReleaseGateError, github_get, require_successful_ci
-    from release_metadata import ReleaseMetadataError, ROOT, validate_release_metadata
+    from release_metadata import CHANGELOG_HEADING_RE, ReleaseMetadataError, ROOT, validate_release_metadata
 
 
 CHECKS = {"launch", "img_create_reopen", "hfe_roundtrip", "mp3_render"}
@@ -93,9 +93,13 @@ def release_assets(mode, tag, repository, *, files=(), acceptance_path=None):
         if mode != "stage":
             raise ReleaseGateError("Prepare a draft before publication.")
         changelog = (ROOT / "CHANGELOG.md").read_text(encoding="utf-8")
-        notes = changelog.split(f"## [{metadata['version']}] - ", 1)[1].split("\n## [", 1)[0]
-        notes = notes.split("\n", 1)[1].strip()
-        gh("release", "create", tag, "--repo", repository, "--draft", "--verify-tag", "--title", tag,
+        heading = CHANGELOG_HEADING_RE.search(changelog)
+        if heading is None or heading["version"] != metadata["version"]:
+            raise ReleaseGateError("The current release changelog section is missing.")
+        following = CHANGELOG_HEADING_RE.search(changelog, heading.end())
+        notes = changelog[heading.end():following.start() if following else None].strip()
+        title = f"{tag} ({heading['name']})" if heading["name"] else tag
+        gh("release", "create", tag, "--repo", repository, "--draft", "--verify-tag", "--title", title,
            "--notes", notes)
     else:
         require_draft(matching, tag)

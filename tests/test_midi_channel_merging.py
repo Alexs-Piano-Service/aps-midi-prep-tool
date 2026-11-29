@@ -1,6 +1,8 @@
 import os
 import struct
 
+import pytest
+
 from aps_midi_prep_tool_app.midi_channel_merger import (
     merge_midi_channels_to_channel0_bytes,
     merge_midi_channels_to_channel0_path,
@@ -207,7 +209,8 @@ def test_running_status_channel_events_are_merged():
     assert merged_again is merged
 
 
-def test_canonical_running_status_file_is_left_byte_for_byte_unchanged():
+@pytest.mark.parametrize("overlap_mode", ("off", "smart", "retrigger"))
+def test_canonical_running_status_file_is_left_byte_for_byte_unchanged(overlap_mode):
     payload = (
         b"\x00\xC0\x00"
         b"\x00\x90\x3C\x64"
@@ -217,7 +220,7 @@ def test_canonical_running_status_file_is_left_byte_for_byte_unchanged():
     )
     source = _midi(b"MTrk" + len(payload).to_bytes(4, "big") + payload)
 
-    merged, changed = merge_midi_channels_to_channel0_bytes(source)
+    merged, changed = merge_midi_channels_to_channel0_bytes(source, overlap_mode=overlap_mode)
 
     assert not changed
     assert merged is source

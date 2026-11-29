@@ -40,7 +40,6 @@ from .midi_metadata import (
     read_first_title_from_midi,
 )
 from .smart_pianosoft import (
-    smart_pianosoft_catalog_from_session,
     smart_pianosoft_disk_title_from_session,
 )
 
@@ -342,15 +341,14 @@ def bulk_extract_images(
             entry_total = len(entries)
             if job is not None:
                 image_record["entry_count"] = entry_total
-            smart_pianosoft_song_catalog = smart_pianosoft_catalog_from_session(
-                session,
-                entries,
-            )
-            midi_catalogs = ExtractedMidiCatalogs(
+            # Source metadata remains folder-local even when playback catalogs
+            # are disabled. Repeated basenames in another album are unrelated.
+            source_catalogs = ExtractedMidiCatalogs(
                 session, entries, fallback_title=os.path.splitext(image_name)[0],
                 trim_title_spaces=trim_title_spaces,
                 generate_yamaha_catalogs=generate_yamaha_catalogs,
-            ) if generate_yamaha_catalogs or preserve_yamaha_catalogs else None
+            )
+            midi_catalogs = source_catalogs if generate_yamaha_catalogs or preserve_yamaha_catalogs else None
             if job is not None and preserve_yamaha_catalogs:
                 image_record["catalog_sources"] = midi_catalogs.source_catalogs
                 job.save()
@@ -543,12 +541,10 @@ def bulk_extract_images(
                         rename_midi_entry = False
                     if rename_midi_entry:
                         extracted_midi_number += 1
-                        catalog_song = smart_pianosoft_song_catalog.get(
-                            os.path.basename(str(entry.path or "")).casefold()
-                        )
+                        catalog_song = source_catalogs.song_info(entry.path)
                         if catalog_song is not None:
-                            track_number = catalog_song.track_number
-                            midi_title = catalog_song.title
+                            track_number = catalog_song[0] + 1
+                            midi_title = catalog_song[1]
                         else:
                             track_number = extracted_midi_number
                             try:

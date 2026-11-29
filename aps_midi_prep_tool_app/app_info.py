@@ -1,6 +1,14 @@
 APP_NAME = "APS MIDI Prep Tool"
-APP_VERSION = "0.9.0"
-APP_TITLE_WITH_VERSION = f"{APP_NAME} v{APP_VERSION}"
+APP_VERSION = "0.9.1"
+
+
+def display_version(version):
+    """Add the release name to visible text, preserving numeric version IDs."""
+    return f"{version} (Ankylosaurus)" if version.lstrip("vV").startswith("0.9.") else version
+
+
+APP_DISPLAY_VERSION = display_version(APP_VERSION)
+APP_TITLE_WITH_VERSION = f"{APP_NAME} v{APP_DISPLAY_VERSION}"
 APP_WEBSITE = "https://www.alexanderpeppe.com/"
 UPDATE_CHECK_URL = "https://www.alexanderpeppe.com/aps-midi-prep-tool-data/update.json"
 BUG_REPORT_URL = "https://www.alexanderpeppe.com/aps-midi-prep-tool-data/bug-report.php"

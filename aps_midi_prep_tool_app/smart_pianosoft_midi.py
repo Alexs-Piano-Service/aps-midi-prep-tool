@@ -6,6 +6,8 @@ import math
 
 import mido
 
+from .midi_routing import require_single_playback_port
+
 
 class SynchronizationError(ValueError):
     """The MIDI and audio cannot be paired confidently."""
@@ -84,12 +86,27 @@ def _cd_track_reference(data):
 
 
 def parse_sps_midi(path):
-    """Parse an SMF, preserving its complete tempo map in event timestamps.
+    """Parse an SMF for one playback destination, retaining its tempo map.
 
     Yamaha's 43 71 05 01 message is CD control, not a track number. The
     sequencer-specific 43 71 7D meta event can identify the intended CD track;
     selection must still be verified by both audio fingerprints.
     """
+    return _parse_sps_midi(path, include_playback_events=True)
+
+
+def validate_sps_fingerprints(path):
+    """Validate Smart metadata for consent without preparing any MIDI events.
+
+    Fingerprinted content still requires consent when its independent port
+    routing cannot be delivered to one piano. This recognition-only path
+    deliberately returns no flattened timeline that a caller could export.
+    Filesystem read failures propagate separately from invalid MIDI content.
+    """
+    _parse_sps_midi(path, include_playback_events=False)
+
+
+def _parse_sps_midi(path, *, include_playback_events):
     # Keep filesystem errors separate from mido's OSError for malformed SMF
     # headers. Consent recognition may reject invalid MIDI as non-Smart content,
     # but it must report an actual failed read of the local working copy.
@@ -102,9 +119,12 @@ def parse_sps_midi(path):
         midi = mido.MidiFile(file=io.BytesIO(payload), clip=False)
         if midi.type not in (0, 1) or midi.ticks_per_beat <= 0:
             raise SynchronizationError("Smart PianoSoft requires a synchronous, PPQN MIDI file.")
+        if include_playback_events:
+            require_single_playback_port(midi, payload)
         fingerprints = {}
         cd_references = []
         events = []
+        has_musical_events = False
         elapsed = 0.0
         for message in midi:
             elapsed += message.time
@@ -139,7 +159,9 @@ def parse_sps_midi(path):
                 # Yamaha musical SysEx.
                 if data[:3] in {(0x43, 0x71, 0x05), (0x43, 0x71, 0x7E)}:
                     continue
-            events.append(TimedMidiEvent(elapsed, bytes(message.bytes())))
+            has_musical_events = True
+            if include_playback_events:
+                events.append(TimedMidiEvent(elapsed, bytes(message.bytes())))
     except (EOFError, OSError, ValueError, KeyError, IndexError) as exc:
         if isinstance(exc, SynchronizationError):
             raise
@@ -149,8 +171,10 @@ def parse_sps_midi(path):
     head, tail = fingerprints[0], fingerprints[2]
     if tail.reference_seconds - head.reference_seconds < 1:
         raise SynchronizationError("Smart PianoSoft reference times are too close or out of order.")
-    if not events:
+    if not has_musical_events:
         raise SynchronizationError("The MIDI contains no musical events.")
+    if not include_playback_events:
+        return
     cd_track = cd_references[0] if cd_references and len(set(cd_references)) == 1 else None
     return SPSMetadata(cd_track, head, tail, tuple(events), elapsed)
 

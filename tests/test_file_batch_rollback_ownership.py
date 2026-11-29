@@ -119,6 +119,8 @@ def test_later_failure_preserves_symlink_replacing_publication(
         probe.symlink_to(target)
     except OSError:
         pytest.skip("Symbolic links are unavailable")
+    if not probe.is_symlink():
+        pytest.skip("This environment did not create the requested symbolic link")
     probe.unlink()
     first = tmp_path / "DISK001.HFE"
     if existed:

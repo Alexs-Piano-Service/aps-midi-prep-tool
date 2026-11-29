@@ -244,6 +244,7 @@ All entries below are booleans except `eseq_to_midi_switch_mode` and `piano_over
 | `skip_first_time_dialog` | Skip the welcome screen; Help can still open it. |
 | `skip_type0_warning` | Skip the remembered Type 0 conversion warning. |
 | `skip_piano_overlap_dialog` | Apply `piano_overlap_mode` automatically to future channel merges. Defaults to `false`, asking for each affected song. |
+| `skip_long_filename_prompt` | Skip the song-title filename confirmation. Defaults to `false`. Catalog removal still requires separate confirmation. |
 | `skip_image_remove_warning` | Skip the remembered image removal warning. |
 | `skip_image_delete_on_save_warning` | Skip the remembered image deletion-on-save warning. |
 | `skip_floppy_write_warning` | Skip the remembered floppy write warning. |

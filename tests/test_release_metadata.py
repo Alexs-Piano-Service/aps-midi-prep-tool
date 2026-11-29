@@ -66,6 +66,19 @@ def test_development_metadata_is_valid_for_builds_but_refuses_release_tagging(tm
         validate_release_metadata(root, tag=f"v{VERSION}", require_ready=True)
 
 
+@pytest.mark.parametrize("ready", (False, True))
+def test_display_release_name_preserves_version_and_status_validation(tmp_path, ready):
+    root = _write_release(tmp_path, ready=ready)
+    _replace(root, "README.md", f"`{VERSION}`", f"`{VERSION}` (Ankylosaurus)")
+    _replace(root, "CHANGELOG.md", f"[{VERSION}]", f"[{VERSION}] (Ankylosaurus)")
+    assert validate_release_metadata(root, tag=f"v{VERSION}", require_ready=ready)["version"] == VERSION
+    with pytest.raises(ReleaseMetadataError, match="tag"):
+        validate_release_metadata(root, tag=f"v{VERSION} (Ankylosaurus)")
+    _replace(root, "CHANGELOG.md", RELEASE_DATE if ready else "Unreleased", "2020-01-03")
+    with pytest.raises(ReleaseMetadataError, match="changelog"):
+        validate_release_metadata(root)
+
+
 @pytest.mark.parametrize("tag", ("v1.2.4", "v9.8.7", "1.2.3", "v1.2.3-rc1"))
 def test_requested_tag_must_match_application_version(ready_release, tag):
     with pytest.raises(ReleaseMetadataError, match="tag"):
@@ -124,7 +137,10 @@ def test_development_appstream_date_must_match_metadata(tmp_path):
         validate_release_metadata(root)
 
 
-@pytest.mark.parametrize("heading", ("## [Unreleased]\n\n", f"## [{VERSION}] - {RELEASE_DATE}\n\n"))
+@pytest.mark.parametrize("heading", (
+    "## [Unreleased]\n\n", f"## [{VERSION}] - {RELEASE_DATE}\n\n",
+    f"## [{VERSION}] (Ankylosaurus) - {RELEASE_DATE}\n\n",
+))
 def test_current_release_cannot_be_split_across_changelog_sections(ready_release, heading):
     path = ready_release / "CHANGELOG.md"
     path.write_text(heading + path.read_text(encoding="utf-8"), encoding="utf-8")

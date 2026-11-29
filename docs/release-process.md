@@ -6,22 +6,26 @@ changelog, and AppStream metadata. `unreleased` has no publication date;
 day, use `ready`, set `date` to the actual UTC release date, and update the matching
 documentation. The tagging helper and packaging workflow check this identity.
 
-The current checkout is a **0.9.0 rerelease candidate**. The original
+The current checkout is a **0.9.1 (Ankylosaurus) release candidate**. The previous
 [0.9.0 (Ankylosaurus)](https://github.com/Alexs-Piano-Service/aps-midi-prep-tool/releases/tag/v0.9.0)
 was published on November 26, 2026 in America/New_York (November 27 UTC).
-Its Windows installer and standalone EXE omitted NumPy. The candidate retains
-unreleased metadata until the corrected packages complete release acceptance;
-source tests and Wine checks alone do not make it ready to republish.
+Its Windows installer and standalone EXE omitted NumPy. Version 0.9.1 (Ankylosaurus)
+includes the packaging correction and subsequent reliability fixes. The candidate
+retains unreleased metadata until its packages complete release acceptance;
+source tests and Wine checks alone do not make it ready to publish. Preserve the
+published `v0.9.0` tag and assets.
 
-The 0.9.x branch is
-reserved for bug fixes, reliability, and polish of existing workflows, with no
+The 0.9.x (Ankylosaurus) branch is reserved for bug fixes, reliability, and polish
+of existing workflows, with no
 major feature additions, in preparation for a stable 1.0 release. No 1.0 release
 date is scheduled. The example release commands and acceptance record below
-describe a future release; they do not mark 0.9.0 ready for publication.
+describe the proposed 0.9.1 (Ankylosaurus) release; they do not mark it ready for
+publication.
 
-Before tagging, remove the README's planned-changes wording as well as changing
-its version label; the metadata check rejects a released README that still calls
-its changes planned. After publication, update the version badge, latest-version
+Before tagging, remove release-candidate wording from the README and AppStream
+description, as well as changing the README's version label. Remove any
+planned-changes wording; the metadata check rejects a released README that still
+calls its changes planned. After publication, update the version badge, latest-version
 text, release date, and release-notes link on the
 [download page](https://www.alexanderpeppe.com/aps-midi-prep-tool/) together.
 Check them against the published GitHub release, then advance this checkout to
@@ -138,11 +142,12 @@ record, including the ZIP hash when testing an extracted portable distribution.
 Keep the executable hash in the linked Windows environment record as well.
 Provide one record per package/platform; test kits need no separate acceptance.
 Any extra uploaded EXE, ZIP, or AppImage also needs acceptance. This example is
-for a future v0.9.0 release; it is not evidence for the published v0.8.9 assets.
+for the proposed v0.9.1 (Ankylosaurus) release; it is not acceptance evidence for
+any package.
 
 ```json
 {
-  "tag": "v0.9.0",
+  "tag": "v0.9.1",
   "commit": "FULL_VALIDATED_COMMIT_SHA",
   "packages": [
     {

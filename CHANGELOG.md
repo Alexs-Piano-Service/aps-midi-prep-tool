@@ -5,7 +5,113 @@ All notable changes to APS MIDI Prep Tool will be recorded here.
 This project follows a practical changelog format inspired by Keep a Changelog,
 with release sections grouped by version and date.
 
-## [0.9.0] - Unreleased
+## [0.9.1] (Ankylosaurus) - Unreleased
+
+### Changed
+
+- Show a persistent "Possible Yamaha PianoSoft Disk" notice during Read
+  Floppy when inspection or reading finds a protection pattern. Change it to
+  "Yamaha PianoSoft Disk" when PIANODIR.FIL or Yamaha MNG catalogs are found,
+  and append the album title when available. Briefly delay label updates and
+  combine rapid detections so intermediate messages do not flash past.
+- Start Quick Start workflows with piano preparation and the main buttons,
+  including Read Floppy, before introducing advanced tools.
+- Show PDISK.MNG and PSONG.MNG as DIR rows with save-status descriptions,
+  including planned catalogs. Italicize their titles and PIANODIR.FIL titles.
+- Allow optional PDISK.MNG and PSONG.MNG rows to be removed for E3, ENSPIRE,
+  and other compatible destinations. Keep removed catalogs out of the list
+  and exports, including after Save As, and restore them with Undo.
+- Let the song-title filename confirmation be hidden and restored through
+  Reset Hidden Dialogs. Catalog-removal confirmation remains separate.
+- Show conversion, track-number and song-title filenames, and title-space
+  cleanup options when opening a disk image, using the same preferences and
+  preparation-profile locks as Read Floppy.
+- Honor descriptive MIDI filenames for E3 and ENSPIRE, including existing MIDI
+  and newly converted E-SEQ songs. Keep this option disabled for Mark IV and
+  earlier targets that require short filenames.
+- Omit MNG catalogs for E3 exports and when ENSPIRE output uses incompatible
+  long filenames. Preserve catalog-backed song titles in the MIDI files and
+  refuse destinations containing catalogs that would become stale.
+
+### Fixed
+
+- Require a verified original-image backup before rebuilding an HFE during
+  boot-sector repair, including repair with format conversion. Explain that
+  verification checks logical sectors and does not establish preservation of
+  original track layout.
+- Restore failed batch writes on Linux media without hard links using atomic
+  renames that refuse existing destinations. Retain recovery copies when safe
+  restoration is unavailable or another file appears during rollback.
+- Reject source MIDI with independent musical events on multiple ports before
+  preparing paired MIDI/MP3 or encoded Disklavier audio. Keep single-port Type 1
+  performances supported without silently combining different destinations.
+- Restore original disk filenames when switching unsaved descriptive-name
+  imports to Mark IV or earlier destinations, while preserving manual renames.
+- Allow descriptive MIDI renames for compatible destinations when Yamaha MNG
+  catalogs are present. Confirm and stage catalog removal, make it undoable,
+  and commit folder renames and catalog deletions together with rollback.
+  Save As keeps source catalogs intact and rejects stale destination catalogs.
+- Validate wrapped help-dialog labels using Qt's actual layout height instead
+  of assuming native font height equals line spacing on Windows.
+- Stage image-to-folder exports before publication, confirm replacement of all
+  existing outputs, and honor backups. Roll back failed writes for Save As and
+  Save Prepared, including generated catalogs and metadata summaries.
+- Preserve current unsaved titles, filenames, conversions, ordering, and album
+  edits when a dropped replacement fails. Make successful replacements undoable
+  as one operation, restoring the latest staged state and selection.
+- Derive sustain softening from the combined playback timeline for each MIDI
+  port and channel, accounting for controller and system resets while keeping
+  Type 2 sequences independent. Preserve pedal threshold timing and routing.
+- Keep pedal cleanup state separate for each MIDI port and route generated
+  final releases to the correct destination.
+- Use each album folder's catalog titles and track order for descriptive Bulk
+  Extraction filenames, including when catalog generation is disabled.
+- Apply explicitly requested overlap repair to already merged MIDI and E-SEQ
+  songs. Keep exact original bytes when no repair is needed.
+- Give existing MIDI and converted E-SEQ songs one track-number filename
+  sequence in Custom preparation, retaining separate files when titles match.
+  Reject duplicate export paths, including case-only conflicts, before writing.
+- Omit incompatible MNG catalogs from descriptive-name exports in Custom and
+  Standard MIDI preparation too. Preserve catalog-backed MIDI titles, retain
+  compatible catalogs in other albums, and reject stale destination catalogs.
+- Keep a known album catalog number in the current APS session after saving
+  converted Mark III MIDI files or images. Continue loading the saved album
+  title from `PDISK.MNG`; a fresh MIDI-only reopen cannot recover the catalog
+  number from that format.
+- Handle a dialog's native window being deleted before centering cleanup or
+  delayed positioning completes, preventing crashes in Save As and Open Image.
+- Fit translated read-progress captions without clipping while keeping the
+  progress window fixed in size. Correct Windows font loading in the related
+  regression checks.
+- Read Linux floppy sectors with aligned direct I/O so an unreadable boot
+  sector cannot cause neighbouring FAT sectors to fail through the page cache.
+- Keep **Organizing Files** visible through automatic conversion and table
+  preparation, closing the read dialog after the populated list is painted.
+- Check stored catalog filenames in the Save As regression test so Windows
+  case-insensitive path lookup does not falsely report uppercase duplicates.
+- Keep Yamaha disk recognition and MIDI fingerprint parsing independent of
+  NumPy while preserving consent for protected and Smart PianoSoft disks.
+- Preserve disk-load failure stage and exception type. Report dependency and
+  local storage failures as application errors instead of offering recovery.
+- Retain raw SCP captures after save failures and retry another destination
+  without rereading the floppy. Verify saves before cleanup; require explicit
+  discard when cancelling an unsaved capture.
+- Route archival SCP reads through capture saving before decoding, so decoder
+  failures cannot delete a successful acquisition. Use the same save/retry
+  workflow for SCP replacement and honor explicit overwrite consent.
+- Confirm the final Greaseweazle image destination after applying its extension
+  and album subfolder. Preserve existing captures when replacement is declined
+  and files that appear during a save without replacement consent.
+- Stop automatic Smart PianoSoft preparation when any competing CD recording
+  has an unresolved fingerprint match, even if another recording matches
+  confidently. Require explicit pairing instead of claiming a unique match.
+- Share a writable capture-save default across SCP, image, and partial recovery
+  dialogs: the last successful directory, Documents, then another user folder.
+- Validate NumPy in the Windows build interpreter, collect its native runtime,
+  and package the same standalone payload in the installer. Check protected
+  ordinary reads and Smart PianoSoft audio in both package acceptance runs.
+
+## [0.9.0] (Ankylosaurus) - 2026-11-27
 
 ### Added
 
@@ -105,30 +211,12 @@ with release sections grouped by version and date.
   media is detected, with a link to the disclaimer. **Agree** continues reading;
   **Cancel** stops it. **Never show this again** starts checked and remembers
   only an agreement. Previously displaying the notice does not count as agreement.
-- Begin the 0.9.x development branch for bug fixes, reliability, and polish
+- Begin the 0.9.x (Ankylosaurus) development branch for bug fixes, reliability,
+  and polish
   toward a stable 1.0 release. This branch excludes major feature additions;
   no 1.0 release date is scheduled.
 
 ### Fixed
-
-- Read Linux floppy sectors with aligned direct I/O so an unreadable boot
-  sector cannot cause neighbouring FAT sectors to fail through the page cache.
-- Keep **Organizing Files** visible through automatic conversion and table
-  preparation, closing the read dialog after the populated list is painted.
-- Check stored catalog filenames in the Save As regression test so Windows
-  case-insensitive path lookup does not falsely report uppercase duplicates.
-- Keep Yamaha disk recognition and MIDI fingerprint parsing independent of
-  NumPy while preserving consent for protected and Smart PianoSoft disks.
-- Preserve disk-load failure stage and exception type. Report dependency and
-  local storage failures as application errors instead of offering recovery.
-- Retain raw SCP captures after save failures and retry another destination
-  without rereading the floppy. Verify saves before cleanup; require explicit
-  discard when cancelling an unsaved capture.
-- Share a writable capture-save default across SCP, image, and partial recovery
-  dialogs: the last successful directory, Documents, then another user folder.
-- Validate NumPy in the Windows build interpreter, collect its native runtime,
-  and package the same standalone payload in the installer. Check protected
-  ordinary reads and Smart PianoSoft audio in both package acceptance runs.
 
 - Export MIDI/MP3 pairs when a WAV header leaves an incomplete final sample
   frame. Preserve every declared complete frame, continue to reject missing

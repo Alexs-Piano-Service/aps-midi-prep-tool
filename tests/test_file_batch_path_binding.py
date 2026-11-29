@@ -31,6 +31,8 @@ def _require_symlinks(directory):
         probe.symlink_to(directory / "unused")
     except OSError:
         pytest.skip("Symbolic links are unavailable")
+    if not probe.is_symlink():
+        pytest.skip("This environment did not create the requested symbolic link")
     probe.unlink()
 
 

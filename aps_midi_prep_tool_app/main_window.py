@@ -81,6 +81,10 @@ from PySide6.QtWidgets import (
 )
 
 from .catalog_inspection import CATALOG_NAMES
+from .catalog_table import (
+    CATALOG_PREVIEW_ROLE, catalog_rows_removable, is_catalog_preview_row, is_yamaha_catalog_row,
+    refresh_yamaha_catalog_rows, style_yamaha_catalog_row,
+)
 from .capture_save import capture_save_path, remember_capture_directory
 
 from .midi_metadata import (
@@ -122,8 +126,9 @@ from .preparation_profiles import (
 from .yamaha_catalogs import yamaha_catalog_metadata_from_directory, yamaha_metadata_from_pianodir_bytes
 from .yamaha_catalog_delivery import (
     catalogs_enabled, catalog_generation_enabled, regular_catalog_source_directories, regular_catalog_names,
+    publish_catalog_free_renames,
     regular_catalog_payloads, image_catalog_payloads, image_catalog_source_directories,
-    validate_catalog_free_export_directories,
+    validate_catalog_free_export_directories, image_catalog_incompatible_export_directories,
     write_catalog_payloads, stage_image_catalogs, catalog_output_path,
 )
 from .long_midi_filename import build_long_midi_filename
@@ -263,7 +268,9 @@ from .app_info import (
     APP_LICENSE,
     APP_NAME,
     APP_TITLE_WITH_VERSION,
+    APP_DISPLAY_VERSION,
     APP_VERSION,
+    display_version,
     APP_WEBSITE,
     BUG_REPORT_PUBLIC_TOKEN,
     BUG_REPORT_URL,
@@ -9018,6 +9025,7 @@ class MidiTitleWindow(SelfUpdateMixin, PendingChangesMixin, CatalogActionsMixin,
     SETTING_HIDE_RECOVERY_COMPLETE_DIALOG = "hide_recovery_complete_dialog"
     SETTING_HIDE_SAVE_AS_IMAGE_COMPLETE_DIALOG = "hide_save_as_image_complete_dialog"
     SETTING_SKIP_ESEQ_TO_MIDI_CONVERSION_PROMPT = "skip_eseq_to_midi_conversion_prompt"
+    SETTING_SKIP_LONG_FILENAME_PROMPT = "skip_long_filename_prompt"
     SETTING_LONG_MIDI_FILENAMES = "long_midi_filenames"
     SETTING_FILENAME_DEFAULTS_VERSION = "filename_defaults_version"
     FILENAME_DEFAULTS_VERSION = 1
@@ -9167,6 +9175,8 @@ class MidiTitleWindow(SelfUpdateMixin, PendingChangesMixin, CatalogActionsMixin,
         self.pendingImageRenames = {}  # keys: image paths, values: target image paths
         self.pendingImageTitleEdits = {}  # keys: image paths, values: new embedded titles
         self.pendingImageDeletes = set()
+        self.pendingImageCatalogRemovals = {}
+        self.pendingImageCatalogOmissions = set()
         self.pendingImageAdditions = {}  # keys: target image paths, values: host file paths
         self.pendingImageReplacements = {}  # keys: image paths, values: replacement host file paths
         self.pendingImageExportFilenames = {}  # optional host-folder names that differ from image names
@@ -9188,6 +9198,8 @@ class MidiTitleWindow(SelfUpdateMixin, PendingChangesMixin, CatalogActionsMixin,
         self.midiScratchDir = None
         self.listedFileInfo = {}
         self.pendingRegularConversions = {}
+        self.pendingRegularCatalogDeletes = {}
+        self.pendingRegularCatalogOmissions = set()
         self.pendingYamahaCatalogPayloads = {}
         self.pendingRegularRenames = {}
         self.regularModeContextPath = ""
@@ -11000,6 +11012,18 @@ class MidiTitleWindow(SelfUpdateMixin, PendingChangesMixin, CatalogActionsMixin,
     def _prepare_destination_filenames(self, *, midi_catalogs_only=False):
         profile_requires_short_names = proposed_settings(self._preparation_profile(), self._preparation_medium()).get("use_dos83_filenames")
         image_mode = self.is_image_mode()
+        if not catalog_rows_removable(self):
+            self.pendingRegularCatalogOmissions.clear()
+            self.pendingImageCatalogOmissions.clear()
+        if profile_requires_short_names:
+            self.pendingRegularCatalogDeletes.clear()
+            for path, addition in tuple(self.pendingImageCatalogRemovals.items()):
+                if path in self.pendingImageCatalogOmissions:
+                    continue
+                self.pendingImageDeletes.discard(path)
+                if addition:
+                    self.pendingImageAdditions[path] = addition
+                self.pendingImageCatalogRemovals.pop(path, None)
         generate_catalogs = catalog_generation_enabled(self)
         catalog_directories = set()
         if not profile_requires_short_names and not generate_catalogs:
@@ -14123,6 +14147,8 @@ class MidiTitleWindow(SelfUpdateMixin, PendingChangesMixin, CatalogActionsMixin,
         if stages is None:
             return
         worker.readPhaseChanged.connect(stages.set_phase)
+        worker.yamahaProtectionDetected.connect(stages.note_yamaha_protection)
+        worker.yamahaPianoSoftConfirmed.connect(stages.confirm_yamaha_pianosoft)
         worker.operationCancelled.connect(stages.stop)
         if finish_on_worker:
             worker.finished.connect(stages.stop)
@@ -16749,65 +16775,18 @@ class MidiTitleWindow(SelfUpdateMixin, PendingChangesMixin, CatalogActionsMixin,
             return
 
         self.reviewPrompt.record_successful_read("floppy_gw")
-        drive_name = gw_source.drive.lower()
-        from .floppy_image import _save_greaseweazle_capture_copy
-
-        # This loop owns the acquired bytes until a verified save or an explicit
-        # discard. A failed destination never forces another physical read.
-        while True:
-            default_path = capture_save_path(self.settings, f"gw_drive_{drive_name}_raw.scp")
-            output_path, _ = QFileDialog.getSaveFileName(
-                self, self._lt("Save Raw SCP Capture"), default_path,
-                f"{self._lt('SCP flux capture')} (*.scp *.SCP)",
-                options=QFileDialog.DontConfirmOverwrite,
-            )
-            if not output_path:
-                discard = QMessageBox.question(
-                    self, self._lt("Discard capture?"),
-                    self._lt("The captured floppy has not been saved. Discard the captured data?"),
-                    QMessageBox.Yes | QMessageBox.No, QMessageBox.No,
-                )
-                if discard != QMessageBox.Yes:
-                    continue
-                capture.cleanup()
-                self.pendingFloppyReadConvertToMidi = False
-                self.pendingFloppyReadLongFilenames = False
-                self.pendingFloppyReadTrimTitles = False
-                self.status_label.setText(self._lt("Greaseweazle capture was not saved; opening cancelled."))
-                return
-            if image_extension(output_path) != "scp":
-                output_path = f"{output_path}.scp"
-            replace_existing = False
-            if os.path.lexists(output_path):
-                replace_existing = QMessageBox.question(
-                    self, self._t("save_as.overwrite.title"),
-                    self._t("save_as.overwrite.prompt", count=1,
-                            folder=os.path.dirname(output_path), files=os.path.basename(output_path)),
-                    QMessageBox.Yes | QMessageBox.No, QMessageBox.No,
-                ) == QMessageBox.Yes
-                if not replace_existing:
-                    continue
-            try:
-                temporary_directory = os.path.realpath(capture.temp_dir)
-                destination = os.path.realpath(output_path)
-                # Saving inside the owned scratch directory would delete the
-                # saved copy at cleanup (including aliases to the source).
-                if Path(destination).is_relative_to(temporary_directory):
-                    raise OSError("Choose a destination outside the temporary capture folder.")
-                _save_greaseweazle_capture_copy(
-                    capture_path, output_path, replace_existing=replace_existing,
-                )
-            except Exception as exc:
-                self._show_operation_error(
-                    "SCP Save Failed",
-                    self._lt("Could not save the raw Greaseweazle capture to {filename}", filename=os.path.basename(output_path)),
-                    exc,
-                    guidance="The capture is retained. Choose another destination without reading the floppy again",
-                )
-                continue
-            remember_capture_directory(self.settings, output_path)
-            capture.cleanup()
-            break
+        output_path = self._save_greaseweazle_capture_with_retry(
+            capture_path,
+            filename=f"gw_drive_{gw_source.drive.lower()}_raw.scp",
+            temp_dir=capture.temp_dir,
+        )
+        capture.cleanup()
+        if not output_path:
+            self.pendingFloppyReadConvertToMidi = False
+            self.pendingFloppyReadLongFilenames = False
+            self.pendingFloppyReadTrimTitles = False
+            self.status_label.setText(self._lt("Greaseweazle capture was not saved; opening cancelled."))
+            return
 
         self._show_greaseweazle_sector_reports(
             [
@@ -16845,6 +16824,60 @@ class MidiTitleWindow(SelfUpdateMixin, PendingChangesMixin, CatalogActionsMixin,
             final_message="Opening floppy contents...",
             failure_title="Greaseweazle Conversion Failed",
         )
+
+    def _save_greaseweazle_capture_with_retry(self, capture_path, *, filename, temp_dir):
+        from .floppy_image import _save_greaseweazle_capture_copy
+
+        # This loop owns the acquired bytes until a verified save or an explicit
+        # discard. A failed destination never forces another physical read.
+        while True:
+            default_path = capture_save_path(self.settings, filename)
+            output_path, _ = QFileDialog.getSaveFileName(
+                self, self._lt("Save Raw SCP Capture"), default_path,
+                f"{self._lt('SCP flux capture')} (*.scp *.SCP)",
+                options=QFileDialog.DontConfirmOverwrite,
+            )
+            if not output_path:
+                discard = QMessageBox.question(
+                    self, self._lt("Discard capture?"),
+                    self._lt("The captured floppy has not been saved. Discard the captured data?"),
+                    QMessageBox.Yes | QMessageBox.No, QMessageBox.No,
+                )
+                if discard != QMessageBox.Yes:
+                    continue
+                return ""
+            if image_extension(output_path) != "scp":
+                output_path = f"{output_path}.scp"
+            replace_existing = False
+            if os.path.lexists(output_path):
+                replace_existing = QMessageBox.question(
+                    self, self._t("save_as.overwrite.title"),
+                    self._t("save_as.overwrite.prompt", count=1,
+                            folder=os.path.dirname(output_path), files=os.path.basename(output_path)),
+                    QMessageBox.Yes | QMessageBox.No, QMessageBox.No,
+                ) == QMessageBox.Yes
+                if not replace_existing:
+                    continue
+            try:
+                temporary_directory = os.path.realpath(temp_dir)
+                destination = os.path.realpath(output_path)
+                # Saving inside the owned scratch directory would delete the
+                # saved copy at cleanup (including aliases to the source).
+                if Path(destination).is_relative_to(temporary_directory):
+                    raise OSError("Choose a destination outside the temporary capture folder.")
+                _save_greaseweazle_capture_copy(
+                    capture_path, output_path, replace_existing=replace_existing,
+                )
+            except Exception as exc:
+                self._show_operation_error(
+                    "SCP Save Failed",
+                    self._lt("Could not save the raw Greaseweazle capture to {filename}", filename=os.path.basename(output_path)),
+                    exc,
+                    guidance="The capture is retained. Choose another destination without reading the floppy again",
+                )
+                continue
+            remember_capture_directory(self.settings, output_path)
+            return output_path
 
     @zip_import_operation
     def _on_disk_load_failure(self, message):
@@ -17780,6 +17813,7 @@ class MidiTitleWindow(SelfUpdateMixin, PendingChangesMixin, CatalogActionsMixin,
         return (
             self.SETTING_SKIP_TYPE0_WARNING,
             self.SETTING_SKIP_PIANO_OVERLAP_DIALOG,
+            self.SETTING_SKIP_LONG_FILENAME_PROMPT,
             self.SETTING_SKIP_IMAGE_REMOVE_WARNING,
             self.SETTING_SKIP_IMAGE_DELETE_ON_SAVE_WARNING,
             self.SETTING_SKIP_FLOPPY_WRITE_WARNING,
@@ -19643,6 +19677,17 @@ class MidiTitleWindow(SelfUpdateMixin, PendingChangesMixin, CatalogActionsMixin,
             self.saveAsImageButton.setToolTip(self._lt("Create one or more floppy images from the currently listed files."))
         self._update_menu_actions()
 
+    def _has_missing_image_catalogs(self):
+        if not catalog_generation_enabled(self):
+            return False
+        existing = {dos_filename_key(self._final_image_path(path)) for path in self.imageEntriesByPath}
+        omitted = {dos_filename_key(self._final_image_path(path))
+                   for path in self.pendingImageCatalogOmissions}
+        return any(dos_filename_key(self._join_image_path(
+            os.path.dirname(self._final_image_path(path)), name)) not in existing | omitted
+            for _row, path, kind, _filename in self._preparation_song_rows() if kind == "midi"
+            for name in CATALOG_NAMES)
+
     def _has_pending_image_changes(self):
         return bool(
             self.pendingImageRenames
@@ -19657,11 +19702,7 @@ class MidiTitleWindow(SelfUpdateMixin, PendingChangesMixin, CatalogActionsMixin,
                 for path in self.imageEntriesByPath if path not in self.pendingImageDeletes
             )) and (
                 self._current_image_pianodir_metadata() != self.loadedImagePianodirMetadata
-                or (catalog_generation_enabled(self) and self._image_mode_file_counts()[0] and (
-                    not self.smartPianoSoftCatalogPath or not any(
-                        os.path.basename(path).upper() == "PDISK.MNG" for path in self.imageEntriesByPath
-                    )
-                ))
+                or MidiTitleWindow._has_missing_image_catalogs(self)
             ))
             or self._image_directory_filename_mismatch()
             or self._should_generate_pianodir()
@@ -19692,6 +19733,8 @@ class MidiTitleWindow(SelfUpdateMixin, PendingChangesMixin, CatalogActionsMixin,
         self.pendingImageRenames.clear()
         self.pendingImageTitleEdits.clear()
         self.pendingImageDeletes.clear()
+        self.pendingImageCatalogRemovals.clear()
+        self.pendingImageCatalogOmissions.clear()
         self.pendingImageAdditions.clear()
         self.pendingImageReplacements.clear()
         self.pendingImageExportFilenames.clear()
@@ -20302,15 +20345,52 @@ class MidiTitleWindow(SelfUpdateMixin, PendingChangesMixin, CatalogActionsMixin,
         if not self._metadata_has_text(metadata):
             return
         current_metadata = self._current_regular_pianodir_metadata()
-        if self._metadata_has_text(current_metadata):
-            self.pendingExportPianodirMetadata = current_metadata
-            return
+        # MIDI exports reload their album title from PDISK, but that catalog
+        # has no supported catalog-number field. Preserve each missing field
+        # independently so the loaded album does not discard the known number.
+        metadata = PianodirMetadata(
+            catalog_number=current_metadata.catalog_number or metadata.catalog_number,
+            disk_title=current_metadata.disk_title or metadata.disk_title,
+        )
         self.pendingExportPianodirMetadata = metadata
         if hasattr(self, "imagePianodirTitleEdit"):
             self.imagePianodirTitleEdit.setText(metadata.disk_title)
         if hasattr(self, "imagePianodirCatalogEdit"):
             self.imagePianodirCatalogEdit.setText(metadata.catalog_number)
         self._update_image_pianodir_metadata_ui()
+
+    def _load_saved_folder_output(self, output_paths, export_dir):
+        """Move to exported files while retaining intentionally omitted catalogs."""
+        album_metadata = self._current_album_metadata_for_preservation()
+        if self.is_image_mode():
+            omissions = {os.path.join(export_dir, *self._image_export_relative_parts(
+                self._final_image_path(path))) for path in self.pendingImageCatalogOmissions}
+            self._cleanup_midi_scratch_dir()
+            self._reset_image_state()
+        else:
+            omissions = {os.path.join(export_dir, os.path.basename(path))
+                         for path in self.pendingRegularCatalogOmissions}
+        # Merged exports may retain a catalog requested by a different source
+        # folder. Only carry omissions that actually survived publication.
+        written = {os.path.abspath(path).casefold() for path in output_paths}
+        omissions = {path for path in omissions if os.path.abspath(path).casefold() not in written}
+        self._load_regular_files(
+            output_paths, f'Current context moved to: "{export_dir}"', prepare_destination=False,
+        )
+        self.pendingRegularCatalogOmissions = omissions
+        self._restore_album_metadata_if_needed(album_metadata)
+        self._schedule_catalog_table_refresh()
+
+    def _activate_saved_disk_session(self, session, listing):
+        if self.is_image_mode():
+            omissions = {self._final_image_path(path) for path in self.pendingImageCatalogOmissions}
+        else:
+            omissions = {os.path.basename(path) for path in self.pendingRegularCatalogOmissions}
+        written = {dos_filename_key(entry.path) for entry in listing.entries}
+        omissions = {path for path in omissions if dos_filename_key(path) not in written}
+        self._activate_disk_session(session, listing, prepare_destination=False)
+        self.pendingImageCatalogOmissions = omissions
+        self._schedule_catalog_table_refresh()
 
     def _image_pianodir_metadata_changed(self):
         return (
@@ -20665,6 +20745,8 @@ class MidiTitleWindow(SelfUpdateMixin, PendingChangesMixin, CatalogActionsMixin,
         self.table.setSortingEnabled(False)
         self.table.setRowCount(0)
         self.pendingEdits.clear()
+        self.pendingRegularCatalogDeletes = {}
+        self.pendingRegularCatalogOmissions = set()
         self.pendingYamahaCatalogPayloads = {}
         self.pendingRegularOrderKeyEdits.clear()
         self.listedFileInfo.clear()
@@ -20955,6 +21037,27 @@ class MidiTitleWindow(SelfUpdateMixin, PendingChangesMixin, CatalogActionsMixin,
                       "Existing catalogs and titles converted from PIANODIR.FIL are preserved when this is off."))
         action.setToolTip(reason)
         action.setStatusTip(reason)
+
+    def _schedule_catalog_table_refresh(self):
+        if (not getattr(self, "_pending_review_initialized", False)
+                or getattr(self, "_catalog_table_refresh_queued", False)):
+            return
+        self._catalog_table_refresh_queued = True
+        QTimer.singleShot(0, self, self._refresh_catalog_table)
+
+    def _refresh_catalog_table(self):
+        # Preview rows are presentation only. Wait until row-based operations
+        # finish so adding/removing a preview cannot shift their song indexes.
+        if (getattr(self, "_staging_depth", 0)
+                or getattr(self.table, "_zip_import_use_depth", 0)
+                or getattr(self, "_preparing_destination", False)
+                or getattr(self, "_destination_preparation_queued", False)
+                or not self.choose_button.isEnabled()
+                or QApplication.activeModalWidget() is not None):
+            QTimer.singleShot(25, self, self._refresh_catalog_table)
+            return
+        self._catalog_table_refresh_queued = False
+        refresh_yamaha_catalog_rows(self)
 
     def _random_output_suffixes_enabled(self):
         return random_output_suffixes_enabled(self.settings)
@@ -21751,6 +21854,9 @@ class MidiTitleWindow(SelfUpdateMixin, PendingChangesMixin, CatalogActionsMixin,
         row_items[3].setText(directory_name)
         row_items[3].setToolTip(self._lt("Directory file for Yamaha E-SEQ folders."))
         row_items[4].setText(self._lt(title_text))
+        title_font = row_items[4].font()
+        title_font.setItalic(True)
+        row_items[4].setFont(title_font)
         if is_missing and refresh_on_save:
             row_items[4].setToolTip(self._lt("{filename} will be generated automatically on save.", filename=directory_name))
         elif is_missing:
@@ -21795,7 +21901,7 @@ class MidiTitleWindow(SelfUpdateMixin, PendingChangesMixin, CatalogActionsMixin,
 
     def _probe_regular_file(self, file_path):
         if os.path.basename(file_path).upper() in CATALOG_NAMES:
-            return "", "MNG", "catalog", False, b""
+            return "", "DIR", "catalog", False, b""
         title = ""
         title_mode = ""
         is_midi = is_midi_file(file_path)
@@ -21943,7 +22049,7 @@ class MidiTitleWindow(SelfUpdateMixin, PendingChangesMixin, CatalogActionsMixin,
         if not target_name:
             return -1
         for row in range(self.table.rowCount()):
-            if self._is_special_pianodir_row(row):
+            if self._is_special_pianodir_row(row) or is_catalog_preview_row(self, row):
                 continue
             filename_item = self.table.item(row, 3)
             row_name = filename_item.text() if filename_item is not None else ""
@@ -21983,6 +22089,29 @@ class MidiTitleWindow(SelfUpdateMixin, PendingChangesMixin, CatalogActionsMixin,
         self.pendingRegularConversions.pop(full_path, None)
         self.pendingRegularRenames.pop(full_path, None)
         self.listedFileInfo.pop(full_path, None)
+
+    @staged_batch
+    def _replace_regular_file_from_drop(self, full_path, existing_path):
+        # Conversion and row setup can fail after removal. Keep the entire
+        # staged state, including edits made since the last undo boundary.
+        rollback = self._capture_staged_state()
+        restored = False
+        try:
+            self._remove_regular_row_for_path(existing_path)
+            result = self.add_regular_file_from_drop(full_path)
+            if result.get("status") not in {"added", "converted"}:
+                restored = True
+                self._restore_staged_snapshot(dict(rollback, copies={}))
+            return result
+        except Exception:
+            restored = True
+            self._restore_staged_snapshot(dict(rollback, copies={}))
+            raise
+        finally:
+            # Removal only drops references; incoming conversion uses fresh
+            # paths. Rollback therefore retains the original staged filenames.
+            if not restored:
+                rollback["assets"].cleanup()
 
     def _drop_mng_catalog_rows_for_eseq(self):
         """Omit MIDI companion catalogs from an E-SEQ set, leaving sources intact."""
@@ -22121,7 +22250,7 @@ class MidiTitleWindow(SelfUpdateMixin, PendingChangesMixin, CatalogActionsMixin,
                     return {"status": "cancelled", "path": full_path}
                 if choice != "replace":
                     return {"status": "skipped", "kind": "catalog", "path": full_path}
-                self._remove_regular_row_for_path(existing_path)
+                return self._replace_regular_file_from_drop(full_path, existing_path)
             self.add_table_row(full_path, os.path.basename(full_path), "", "MNG", title_mode="catalog")
             return {"status": "added", "kind": "catalog", "path": full_path}
         if file_kind not in {"midi", "eseq"}:
@@ -22165,7 +22294,7 @@ class MidiTitleWindow(SelfUpdateMixin, PendingChangesMixin, CatalogActionsMixin,
                 return {"status": "cancelled", "path": full_path, "message": "Drop cancelled."}
             if choice != "replace":
                 return {"status": "skipped", "path": full_path, "message": "Kept listed file."}
-            self._remove_regular_row_for_path(existing_path)
+            return self._replace_regular_file_from_drop(full_path, existing_path)
 
         will_add_eseq = self.is_local_eseq_mode() and (title_mode == "eseq" or target_kind == "eseq")
         if will_add_eseq and not self._ensure_eseq_file_limit(
@@ -22956,11 +23085,103 @@ class MidiTitleWindow(SelfUpdateMixin, PendingChangesMixin, CatalogActionsMixin,
         atomic_write_bytes(output_path, payload)
         return output_path
 
-    def _export_image_session_files_to_folder(self, dest_dir, progress_callback=None):
+    def _export_image_session_files_to_folder(
+        self, dest_dir, progress_callback=None, *, confirm_overwrite=False, include_summary=False,
+    ):
+        """Prepare the complete image export before publishing any destination."""
+        with tempfile.TemporaryDirectory(prefix="aps_image_export_") as staging_dir:
+            staged_outputs = self._stage_image_session_files_to_folder(
+                staging_dir, progress_callback=progress_callback, catalog_validation_dir=dest_dir,
+            )
+            if include_summary and self._metadata_summary_enabled():
+                entries = []
+                for row in range(self.table.rowCount()):
+                    item = self.table.item(row, 1)
+                    if item is None:
+                        continue
+                    source = item.text()
+                    relative = self._image_folder_export_path(source, self._final_image_path(source))
+                    path = os.path.join(staging_dir, *self._image_export_relative_parts(relative))
+                    if path in staged_outputs and is_midi_file(path):
+                        entries.append({"path": path, "title": self._song_list_display_text(
+                            self._song_title_for_row(row), "",
+                        )})
+                if entries:
+                    entries.sort(key=lambda entry: (os.path.basename(entry["path"]).upper(), entry["path"].upper()))
+                    summary_path = self._metadata_summary_path_for_directory(staging_dir)
+                    # A source file with this name must not be replaced by the
+                    # generated summary inside the preparation directory either.
+                    with open(summary_path, "x", encoding="utf-8", newline="\n") as handle:
+                        handle.write(self._metadata_summary_text(entries, path_labels={
+                            entry["path"]: os.path.relpath(entry["path"], staging_dir).replace(os.sep, "/")
+                            for entry in entries
+                        }))
+            prepared = []
+            destination_keys = set()
+            expected_hashes = {}
+            for path in sorted(Path(staging_dir).rglob("*")):
+                if not path.is_file():
+                    continue
+                destination = os.path.join(dest_dir, str(path.relative_to(staging_dir)))
+                if path.name.upper() in CATALOG_NAMES:
+                    destination = catalog_output_path(os.path.dirname(destination), path.name)
+                key = dos_filename_key(os.path.normcase(os.path.realpath(destination)))
+                if key in destination_keys:
+                    raise FloppyImageError(self._t("save_as.duplicate_name", filename=os.path.basename(destination)))
+                destination_keys.add(key)
+                if os.path.lexists(destination):
+                    if os.path.islink(destination) or not os.path.isfile(destination):
+                        raise FloppyImageError(f"Destination is not a regular file: {destination}")
+                    expected_hashes[destination] = hashlib.sha256(Path(destination).read_bytes()).hexdigest()
+                else:
+                    expected_hashes[destination] = None
+                prepared.append((str(path), destination))
+            existing = [path for path, digest in expected_hashes.items() if digest is not None]
+            if existing:
+                if not confirm_overwrite:
+                    raise FileExistsError(f"Output already exists: {existing[0]}")
+                lines = [os.path.relpath(path, dest_dir) for path in existing[:12]]
+                if len(existing) > 12:
+                    lines.append(self._t("error.more_count", count=len(existing) - 12))
+                answer = QMessageBox.question(
+                    self, self._t("save_as.overwrite.title"),
+                    self._t("save_as.overwrite.prompt", count=len(existing), folder=dest_dir,
+                            files="\n".join(lines)),
+                    QMessageBox.Yes | QMessageBox.No, QMessageBox.No,
+                )
+                if answer != QMessageBox.Yes:
+                    self.status_label.setText(self._t("save_as.overwrite.cancelled"))
+                    return None
+            for _source, destination in prepared:
+                os.makedirs(os.path.dirname(os.path.abspath(destination)), exist_ok=True)
+            backup_paths = {}
+            if self.backup_checkbox.isChecked():
+                reserved_paths = [path for entry in prepared for path in entry]
+                backup_paths = dict(plan_file_backups(
+                    existing, reserved_paths=reserved_paths,
+                    backup_path_builder=lambda path: self._get_backup_path(path, reserved_paths=reserved_paths),
+                ))
+            publish_file_batch(
+                prepared, expected_hashes=expected_hashes,
+                backup_callback=lambda path: self._create_backup_if_enabled(path, backup_path=backup_paths.get(path)),
+                progress_callback=(lambda index, total, path: progress_callback(
+                    index, total, self._lt("Saving {filename}...", filename=os.path.basename(path)),
+                )) if progress_callback is not None else None,
+            )
+            published_paths = dict(prepared)
+            return [published_paths[path] for path in staged_outputs]
+
+    def _stage_image_session_files_to_folder(
+        self, dest_dir, progress_callback=None, *, catalog_validation_dir=None,
+    ):
+        """Write prepared image files into a private export directory."""
         export_rows = []
         yamaha_payloads = image_catalog_payloads(self, for_folder_export=True)
+        incompatible_catalog_directories = image_catalog_incompatible_export_directories(self)
         output_catalog_directories = {os.path.dirname(path) for path in yamaha_payloads}
-        catalog_directories = image_catalog_source_directories(self) | {
+        output_song_catalog_directories = {os.path.dirname(path) for path in yamaha_payloads
+                                           if os.path.basename(path).upper() == "PSONG.MNG"}
+        catalog_directories = image_catalog_source_directories(self) | incompatible_catalog_directories | {
             os.path.dirname(path) for path in yamaha_payloads
         }
         order_key_edits = self._image_eseq_order_key_edits()
@@ -22986,18 +23207,39 @@ class MidiTitleWindow(SelfUpdateMixin, PendingChangesMixin, CatalogActionsMixin,
                     continue
             export_rows.append((row, source_path))
 
+        catalog_free_directories = set(incompatible_catalog_directories)
         if catalogs_enabled(self) or self._preparation_profile().key == "e3_850":
             midi_directories = {
                 os.path.dirname(self._final_image_path(path))
                 for _row, path in export_rows if self._image_path_is_midi(path)
             }
-            validate_catalog_free_export_directories(
-                os.path.join(dest_dir, *self._image_export_relative_parts(directory))
-                if directory else dest_dir
-                for directory in midi_directories - output_catalog_directories
-            )
+            catalog_free_directories.update(midi_directories - output_catalog_directories)
+        validation_dir = catalog_validation_dir if catalog_validation_dir is not None else dest_dir
+        validate_catalog_free_export_directories(
+            os.path.join(validation_dir, *self._image_export_relative_parts(directory))
+            if directory else validation_dir
+            for directory in catalog_free_directories
+        )
 
         generate_pianodir = self._should_generate_pianodir(for_export=True)
+        destination_paths = [
+            os.path.join(dest_dir, *self._image_export_relative_parts(self._image_folder_export_path(
+                path, self._final_image_path(path),
+            ))) for _row, path in export_rows
+        ]
+        destination_paths.extend(os.path.join(dest_dir, *self._image_export_relative_parts(path))
+                                 for path in yamaha_payloads)
+        if generate_pianodir or (self.imageHasPianodir and not self.pendingDeletePianodir
+                                 and not MidiTitleWindow._preparation_uses_file_output(self)):
+            destination_paths.append(os.path.join(dest_dir, self._eseq_directory_filename(self.imageEseqVariant)))
+        destination_keys = set()
+        for destination in destination_paths:
+            # The same batch must never overwrite itself, including on a USB
+            # filesystem whose names are case-insensitive.
+            key = dos_filename_key(os.path.normcase(os.path.realpath(destination)))
+            if key in destination_keys:
+                raise FloppyImageError(self._t("save_as.duplicate_name", filename=os.path.basename(destination)))
+            destination_keys.add(key)
         total_steps = len(export_rows) + (1 if generate_pianodir else 0)
         total_steps = max(1, total_steps)
         output_paths = []
@@ -23017,7 +23259,7 @@ class MidiTitleWindow(SelfUpdateMixin, PendingChangesMixin, CatalogActionsMixin,
                 order_key=order_key_edits.get(source_path),
                 title_override=(self._row_raw_title(row)
                                 if self._image_title_is_smart_pianosoft_catalog_backed(source_path)
-                                and os.path.dirname(final_image_path) not in output_catalog_directories
+                                and os.path.dirname(final_image_path) not in output_song_catalog_directories
                                 else None),
             )
             output_paths.append(dest_path)
@@ -23085,7 +23327,7 @@ class MidiTitleWindow(SelfUpdateMixin, PendingChangesMixin, CatalogActionsMixin,
         output_path_map = {}
 
         try:
-            if self._preparation_profile().key == "e3_850":
+            if self._preparation_profile().key == "e3_850" or self.pendingRegularCatalogDeletes:
                 validate_catalog_free_export_directories([export_dir])
             yamaha_payloads = regular_catalog_payloads(self, path_remap={
                 self.table.item(row, 1).text(): os.path.join(export_dir, self._regular_row_output_filename(row))
@@ -23497,7 +23739,10 @@ class MidiTitleWindow(SelfUpdateMixin, PendingChangesMixin, CatalogActionsMixin,
                 pass
 
     def _stage_image_title_edit(self, image_path, new_title):
-        if self._image_title_is_smart_pianosoft_catalog_backed(image_path):
+        catalog_removed = any(os.path.basename(path).upper() == "PSONG.MNG"
+                              and os.path.dirname(path).casefold() == os.path.dirname(image_path).casefold()
+                              for path in self.pendingImageCatalogRemovals)
+        if self._image_title_is_smart_pianosoft_catalog_backed(image_path) and not catalog_removed:
             self._stage_smart_pianosoft_catalog_title(image_path, new_title)
             self._image_info_for_path(image_path)["title"] = new_title
             return "smart_pianosoft_catalog"
@@ -23643,6 +23888,9 @@ class MidiTitleWindow(SelfUpdateMixin, PendingChangesMixin, CatalogActionsMixin,
         row_items[3].setText(directory_name)
         row_items[3].setToolTip(self._lt("Directory file for Yamaha E-SEQ disks."))
         row_items[4].setText(self._lt(title_text))
+        title_font = row_items[4].font()
+        title_font.setItalic(True)
+        row_items[4].setFont(title_font)
         if is_missing and refresh_on_save:
             row_items[4].setToolTip(self._lt("{filename} will be generated automatically on save.", filename=directory_name))
         elif is_missing:
@@ -25137,6 +25385,22 @@ class MidiTitleWindow(SelfUpdateMixin, PendingChangesMixin, CatalogActionsMixin,
             retries=read_retries,
             capture_output_ext=save_image_ext,
         )
+        if archival_quality:
+            # Publish the acquired flux before any decoding or recovery. Both
+            # operations can then be retried without another physical read.
+            return {
+                "load_kind": "floppy_gw_capture_only",
+                "source": {"gw_source": source, "recover_after_capture": recover},
+                "recover": False,
+                "source_label": f"Greaseweazle floppy ({disk_format.label})",
+                "progress_title": "Reading Floppy via Greaseweazle (Raw SCP)",
+                "progress_total": 2,
+                "final_message": "Greaseweazle SCP capture ready to save...",
+                "offer_greaseweazle_capture": False,
+                "convert_to_midi": convert_to_midi,
+                "long_filenames": long_filenames,
+                "trim_titles": trim_titles,
+            }
         if recover:
             return {
                 "load_kind": "floppy_gw",
@@ -25150,19 +25414,13 @@ class MidiTitleWindow(SelfUpdateMixin, PendingChangesMixin, CatalogActionsMixin,
                 "long_filenames": long_filenames,
                 "trim_titles": trim_titles,
             }
-        progress_title = (
-            "Reading Floppy via Greaseweazle (Raw SCP)"
-            if source.archival_quality
-            else "Reading Floppy via Greaseweazle"
-        )
-        progress_total = 5 if source.archival_quality else 4
         return {
             "load_kind": "floppy_gw",
             "source": source,
             "recover": False,
             "source_label": f"Greaseweazle floppy ({disk_format.label})",
-            "progress_title": progress_title,
-            "progress_total": progress_total,
+            "progress_title": "Reading Floppy via Greaseweazle",
+            "progress_total": 4,
             "offer_greaseweazle_capture": bool(save_image_ext),
             "convert_to_midi": convert_to_midi,
             "long_filenames": long_filenames,
@@ -26057,6 +26315,10 @@ class MidiTitleWindow(SelfUpdateMixin, PendingChangesMixin, CatalogActionsMixin,
             and capture_path
             and os.path.isfile(capture_path)
         )
+        if is_archival_scp and self.image_session.gw_source.capture_save_path:
+            # Capture-only reads already saved the verified SCP before opening
+            # this session. Conversion success must not offer to save it again.
+            return
         preferred_ext = str(
             getattr(self.image_session.gw_source, "capture_output_ext", "") or ""
         ).lower().lstrip(".")
@@ -26081,33 +26343,19 @@ class MidiTitleWindow(SelfUpdateMixin, PendingChangesMixin, CatalogActionsMixin,
             default_stem = self._catalog_filename_stem(self.loadedImagePianodirMetadata)
             if not default_stem:
                 default_stem = f"gw_drive_{drive_name}_raw"
-            default_path = capture_save_path(self.settings, f"{default_stem}.scp")
-            output_path, _ = QFileDialog.getSaveFileName(
-                self,
-                self._lt("Save Raw SCP Capture"),
-                default_path,
-                f"{self._lt('SCP flux capture')} (*.scp *.SCP)",
+            output_path = self._save_greaseweazle_capture_with_retry(
+                capture_path,
+                filename=f"{default_stem}.scp",
+                temp_dir=self.image_session.temp_dir,
             )
             if not output_path:
                 return
-            if image_extension(output_path) != "scp":
-                output_path = f"{output_path}.scp"
-            try:
-                from .floppy_image import _save_greaseweazle_capture_copy
-                _save_greaseweazle_capture_copy(capture_path, output_path)
-                remember_capture_directory(self.settings, output_path)
-                self._fill_blank_image_catalog_from_source(output_path)
-                QMessageBox.information(
-                    self,
-                    "SCP Capture Saved",
-                    self._lt("Raw SCP capture saved as {filename}.", filename=os.path.basename(output_path)),
-                )
-            except Exception as exc:
-                self._show_operation_error(
-                    "SCP Save Failed",
-                    self._lt("Could not save the raw Greaseweazle capture to {filename}", filename=os.path.basename(output_path)),
-                    exc,
-                )
+            self._fill_blank_image_catalog_from_source(output_path)
+            QMessageBox.information(
+                self,
+                "SCP Capture Saved",
+                self._lt("Raw SCP capture saved as {filename}.", filename=os.path.basename(output_path)),
+            )
             return
         self._save_greaseweazle_read_image_now(preferred_ext)
 
@@ -26130,6 +26378,7 @@ class MidiTitleWindow(SelfUpdateMixin, PendingChangesMixin, CatalogActionsMixin,
             self._lt("Save As Image"),
             default_path,
             filters,
+            options=QFileDialog.DontConfirmOverwrite,
         )
         if not output_path:
             return
@@ -26143,6 +26392,19 @@ class MidiTitleWindow(SelfUpdateMixin, PendingChangesMixin, CatalogActionsMixin,
             selected_output_path,
             output_path,
         )
+
+        # The album subfolder and inferred extension can change the path chosen
+        # in the dialog. Obtain consent for the complete destination only.
+        replace_existing = False
+        if os.path.lexists(output_path):
+            replace_existing = QMessageBox.question(
+                self, self._t("save_as.overwrite.title"),
+                self._t("save_as.overwrite.prompt", count=1,
+                        folder=os.path.dirname(output_path), files=os.path.basename(output_path)),
+                QMessageBox.Yes | QMessageBox.No, QMessageBox.No,
+            ) == QMessageBox.Yes
+            if not replace_existing:
+                return
 
         progressDialog = QProgressDialog("Exporting floppy image...", None, 0, 5, self)
         self._prepare_progress_dialog(progressDialog)
@@ -26164,6 +26426,7 @@ class MidiTitleWindow(SelfUpdateMixin, PendingChangesMixin, CatalogActionsMixin,
                 selected_ext,
                 progress_callback=progress_callback,
                 verify_entire_image=True,
+                replace_existing=replace_existing,
             )
             progress_callback(5, 5, "Finalizing floppy export...")
             progressDialog.close()
@@ -27165,7 +27428,8 @@ class MidiTitleWindow(SelfUpdateMixin, PendingChangesMixin, CatalogActionsMixin,
         return self._image_path_is_midi(image_path)
 
     def _kind_for_image_file(self, image_path):
-        if self._is_special_pianodir_path(image_path) or is_eseq_directory_path(image_path):
+        if (self._is_special_pianodir_path(image_path) or is_eseq_directory_path(image_path)
+                or os.path.basename(image_path).upper() in CATALOG_NAMES):
             return "DIR"
         ext = os.path.splitext(image_path)[1].lower().lstrip(".")
         if ext in {"mid", "midi"}:
@@ -27235,6 +27499,8 @@ class MidiTitleWindow(SelfUpdateMixin, PendingChangesMixin, CatalogActionsMixin,
         kind_item.setFlags(Qt.ItemIsSelectable | Qt.ItemIsEnabled)
         kind_item.setToolTip(self._type_column_tooltip(kind_item.text(), image_mode=True, is_midi=is_midi))
         self.table.setItem(row, 6, kind_item)
+        if is_yamaha_catalog_row(self, row):
+            style_yamaha_catalog_row(self, row)
 
     def _unique_backup_path(self, desired_path, *, reserved_paths=()):
         reserved = list(reserved_paths)
@@ -27396,7 +27662,7 @@ class MidiTitleWindow(SelfUpdateMixin, PendingChangesMixin, CatalogActionsMixin,
             return
         updates = []
         for row in range(self.table.rowCount()):
-            if self._is_special_pianodir_row(row):
+            if self._is_special_pianodir_row(row) or is_yamaha_catalog_row(self, row):
                 continue
             path_item = self.table.item(row, 1)
             filename_item = self.table.item(row, 3)
@@ -27425,6 +27691,8 @@ class MidiTitleWindow(SelfUpdateMixin, PendingChangesMixin, CatalogActionsMixin,
             return
         updates = []
         for row in self._regular_file_rows():
+            if is_yamaha_catalog_row(self, row):
+                continue
             full_path_item = self.table.item(row, 1)
             filename_item = self.table.item(row, 3)
             title_item = self.table.item(row, 4)
@@ -27485,6 +27753,12 @@ class MidiTitleWindow(SelfUpdateMixin, PendingChangesMixin, CatalogActionsMixin,
         return len(title) > self.TITLE_COMPAT_LIMIT
 
     def _update_compat_indicator(self, row, title):
+        if is_yamaha_catalog_row(self, row):
+            indicator = QTableWidgetItem("")
+            indicator.setFlags(Qt.ItemIsSelectable | Qt.ItemIsEnabled)
+            indicator.setToolTip(self._lt("Not applicable."))
+            self.table.setItem(row, 5, indicator)
+            return
         indicator = QTableWidgetItem(self._lt("Long").upper() if self._is_title_too_long(title) else "")
         indicator.setTextAlignment(Qt.AlignCenter)
         indicator.setFlags(Qt.ItemIsSelectable | Qt.ItemIsEnabled)
@@ -27505,7 +27779,7 @@ class MidiTitleWindow(SelfUpdateMixin, PendingChangesMixin, CatalogActionsMixin,
             self._update_compat_indicator(row, self._row_raw_title(row))
 
     def _type_column_tooltip(self, midi_type, *, image_mode=False, is_midi=True):
-        if midi_type == "MNG":
+        if midi_type in {"MNG", "DIR"}:
             return self._lt("MNG catalog")
         if midi_type and midi_type.startswith(("FIL", "ESQ", "MDA")):
             tooltip = "Yamaha E-SEQ type and arrangement information."
@@ -27529,7 +27803,7 @@ class MidiTitleWindow(SelfUpdateMixin, PendingChangesMixin, CatalogActionsMixin,
 
     def refresh_midi_type_indicators(self):
         for row in range(self.table.rowCount()):
-            if self._is_special_pianodir_row(row):
+            if self._is_special_pianodir_row(row) or is_yamaha_catalog_row(self, row):
                 continue
             full_path_item = self.table.item(row, 1)
             if full_path_item is None:
@@ -27775,6 +28049,90 @@ class MidiTitleWindow(SelfUpdateMixin, PendingChangesMixin, CatalogActionsMixin,
             self._lt('Pending filename. Use Save to rename the original file, or Save As to write a renamed copy.')
         )
 
+    def _confirm_catalog_removal_for_long_names(self, source_paths, *, target_names=None):
+        """Stage catalog removal only with explicit consent; Save commits it."""
+        image_mode = self.is_image_mode()
+        if image_mode:
+            directories = {os.path.dirname(self._final_image_path(path)) for path in source_paths}
+            paths = sorted(path for path in set(self.imageEntriesByPath) | set(self.pendingImageAdditions)
+                           if os.path.basename(path).upper() in CATALOG_NAMES
+                           and path not in self.pendingImageDeletes
+                           and os.path.dirname(self._final_image_path(path)) in directories)
+            hashes = {}
+        else:
+            directories = {os.path.dirname(os.path.abspath(path)) for path in source_paths}
+            try:
+                paths = sorted(os.path.join(directory, name) for directory in directories
+                               for name in os.listdir(directory) if name.upper() in CATALOG_NAMES
+                               and os.path.join(directory, name) not in self.pendingRegularCatalogDeletes)
+                hashes = {path: hashlib.sha256(Path(path).read_bytes()).hexdigest() for path in paths}
+            except OSError as exc:
+                self._show_operation_error(
+                    "Descriptive Filenames Could Not Be Staged",
+                    "Could not read the Yamaha catalogs", exc,
+                )
+                return False
+        generating = catalog_generation_enabled(self)
+        if not paths and not generating:
+            return True
+        if image_mode and target_names:
+            # Reject conflicts before asking to remove any catalog rows.
+            for row in range(self.table.rowCount()):
+                item = self.table.item(row, 1)
+                if item is None or item.text() not in target_names:
+                    continue
+                source = item.text()
+                target = self._join_image_path(os.path.dirname(self._final_image_path(source)),
+                                               target_names[source])
+                used = self._active_image_paths(exclude_row=row)
+                if self._is_file_output_import():
+                    for other_row in range(self.table.rowCount()):
+                        other = self.table.item(other_row, 1)
+                        if other_row == row or other is None:
+                            continue
+                        if source in self.pendingImageAdditions:
+                            used.add(dos_filename_key(other.text()))
+                        used.add(dos_filename_key(self._image_folder_export_path(
+                            other.text(), self._final_image_path(other.text()),
+                        )))
+                if dos_filename_key(target) in used:
+                    QMessageBox.warning(self, self._lt("Name Already Exists"), target_names[source])
+                    return False
+        message = self._lt(
+            "Long filenames cannot be used with Yamaha PDISK.MNG / PSONG.MNG catalogs.\n\n"
+            "Remove these catalogs from the prepared files? Save deletes them from the source; "
+            "Save As leaves the originals unchanged. Catalog song titles will remain available for naming."
+        )
+        if paths:
+            message += "\n\n" + "\n".join(paths)
+        if generating:
+            message += "\n\n" + self._lt("Create Missing Yamaha Catalogs will also be turned off.")
+        if QMessageBox.question(self, self._lt("Remove Yamaha Catalogs?"), message,
+                                QMessageBox.Yes | QMessageBox.No, QMessageBox.No) != QMessageBox.Yes:
+            return False
+        self.settings.setValue(SETTING_GENERATE_YAMAHA_CATALOGS, False)
+        if image_mode:
+            for path in paths:
+                self.pendingImageCatalogRemovals[path] = self.pendingImageAdditions.pop(path, "")
+                self.pendingImageDeletes.add(path)
+            for path, title in self.pendingSmartPianoSoftTitleEdits.items():
+                if os.path.dirname(self._final_image_path(path)) in directories:
+                    self.pendingImageTitleEdits.setdefault(path, title)
+        else:
+            self.pendingRegularCatalogDeletes.update(hashes)
+            for path in paths:
+                self.pendingYamahaCatalogPayloads.pop(path, None)
+        for row in reversed(range(self.table.rowCount())):
+            item = self.table.item(row, 1)
+            if item is not None and item.text() in paths:
+                if image_mode:
+                    self.table.removeRow(row)
+                else:
+                    self._remove_regular_row_for_path(item.text())
+        self._refresh_yamaha_catalog_action()
+        return True
+
+    @staged_batch
     def create_long_midi_filenames(self):
         if not self.choose_button.isEnabled() and show_busy_operation(self):
             return
@@ -27797,6 +28155,15 @@ class MidiTitleWindow(SelfUpdateMixin, PendingChangesMixin, CatalogActionsMixin,
                 QMessageBox.information(self, "No MIDI Files", "No MIDI files are currently listed.")
                 return
 
+            source_paths = [self.table.item(row, 1).text() for row in midi_rows]
+            if not self._preparation_requires_dos83_filenames():
+                target_names = {path: self._long_midi_filename_for_row(row, number, len(midi_rows))
+                                for number, (row, path) in enumerate(zip(midi_rows, source_paths), start=1)}
+                if not self._confirm_catalog_removal_for_long_names(source_paths, target_names=target_names):
+                    return
+                midi_rows = [row for row in range(self.table.rowCount())
+                             if self.table.item(row, 1) is not None
+                             and self.table.item(row, 1).text() in source_paths]
             use_dos83 = self._dos83_filenames_enabled()
             staged_internal_count = 0
             for track_number, row in enumerate(midi_rows, start=1):
@@ -27877,21 +28244,21 @@ class MidiTitleWindow(SelfUpdateMixin, PendingChangesMixin, CatalogActionsMixin,
             )
             return
 
-        reply = QMessageBox.question(
-            self,
-            "Name MIDI Files from Song Titles",
-            (
-                self._lt(
-                    "Name MIDI files by track number and song title? Files: {count}.\n\n"
-                    "Example: 01 - Moon River.mid\n\n"
-                    "Save renames the originals. Save As writes renamed copies.", count=len(midi_rows),
-                )
+        if not self._question_with_optional_confirm_skip(
+            setting_key=self.SETTING_SKIP_LONG_FILENAME_PROMPT,
+            title="Name MIDI Files from Song Titles",
+            message=self._lt(
+                "Name MIDI files by track number and song title? Files: {count}.\n\n"
+                "Example: 01 - Moon River.mid\n\n"
+                "Save renames the originals. Save As writes renamed copies.", count=len(midi_rows),
             ),
-            QMessageBox.Yes | QMessageBox.No,
-            QMessageBox.Yes,
-        )
-        if reply != QMessageBox.Yes:
+            checkbox_text="Do not show this dialog again",
+        ):
             return
+        if not self._confirm_catalog_removal_for_long_names([path for _row, path in midi_rows]):
+            return
+        # Removing catalog rows can change the song row indexes.
+        midi_rows = [(self._find_regular_row_for_path(path), path) for _row, path in midi_rows]
 
         sorting_enabled = self.table.isSortingEnabled()
         header = self.table.horizontalHeader()
@@ -29401,6 +29768,9 @@ class MidiTitleWindow(SelfUpdateMixin, PendingChangesMixin, CatalogActionsMixin,
 
         converted = []
         errors = []
+        song_rows = [row for row, _path, kind, _name in self._preparation_song_rows()
+                     if kind in {"midi", "eseq"}]
+        song_numbers = {row: number for number, row in enumerate(song_rows, start=1)}
         for index, row in enumerate(conversion_rows):
             if progressDialog.wasCanceled():
                 break
@@ -29408,8 +29778,8 @@ class MidiTitleWindow(SelfUpdateMixin, PendingChangesMixin, CatalogActionsMixin,
                 export_filename = (
                     self._long_midi_filename_for_row(
                         row,
-                        index + 1,
-                        len(conversion_rows),
+                        song_numbers[row],
+                        len(song_rows),
                     )
                     if use_long_filenames
                     else ""
@@ -29446,6 +29816,11 @@ class MidiTitleWindow(SelfUpdateMixin, PendingChangesMixin, CatalogActionsMixin,
         if not has_eseq_remaining:
             self.pendingDeletePianodir = self.imageHasPianodir
         self._refresh_pianodir_row()
+        if use_long_filenames:
+            # Existing MIDI and converted E-SEQ songs share one filename
+            # sequence, even when no preparation profile owns conversion.
+            self.pendingFloppyReadLongFilenames = True
+            self._apply_pending_floppy_read_long_filenames()
 
         status_parts = [self._lt('Read the floppy and queued {count} file(s) for E-SEQ -> MIDI conversion.', count=len(converted))]
         if use_long_filenames and converted:
@@ -30087,6 +30462,8 @@ class MidiTitleWindow(SelfUpdateMixin, PendingChangesMixin, CatalogActionsMixin,
 
             # Column 6: MIDI type from file header bytes
             self._update_midi_type_indicator(row, midi_type)
+            if is_yamaha_catalog_row(self, row):
+                style_yamaha_catalog_row(self, row)
         finally:
             if sorting_enabled:
                 self.table.setSortingEnabled(True)
@@ -30096,6 +30473,11 @@ class MidiTitleWindow(SelfUpdateMixin, PendingChangesMixin, CatalogActionsMixin,
         self._refresh_regular_mode_action_state()
 
     def handle_cell_clicked(self, row, column):
+        if column == 0 and is_yamaha_catalog_row(self, row):
+            self.remove_yamaha_catalog_row(row)
+            return
+        if is_catalog_preview_row(self, row) or (column == 4 and is_yamaha_catalog_row(self, row)):
+            return
         if self.is_image_mode():
             self.handle_image_cell_clicked(row, column)
             return
@@ -30131,6 +30513,11 @@ class MidiTitleWindow(SelfUpdateMixin, PendingChangesMixin, CatalogActionsMixin,
             self.edit_via_dialog(row)
 
     def handle_cell_double_clicked(self, row, column):
+        if is_catalog_preview_row(self, row):
+            return
+        if column in {3, 4} and is_yamaha_catalog_row(self, row):
+            self.show_file_inspection_tool(selected_row=row)
+            return
         if self.is_image_mode():
             self.handle_image_cell_double_clicked(row, column)
             return
@@ -30149,6 +30536,11 @@ class MidiTitleWindow(SelfUpdateMixin, PendingChangesMixin, CatalogActionsMixin,
             self.show_file_inspection_tool(selected_row=row)
 
     def handle_image_cell_clicked(self, row, column):
+        if column == 0 and is_yamaha_catalog_row(self, row):
+            self.remove_yamaha_catalog_row(row)
+            return
+        if is_catalog_preview_row(self, row) or (column == 4 and is_yamaha_catalog_row(self, row)):
+            return
         if self._is_special_pianodir_row(row):
             self._handle_pianodir_row_clicked()
             return
@@ -30166,6 +30558,11 @@ class MidiTitleWindow(SelfUpdateMixin, PendingChangesMixin, CatalogActionsMixin,
             self.edit_image_title(row)
 
     def handle_image_cell_double_clicked(self, row, column):
+        if is_catalog_preview_row(self, row):
+            return
+        if column in {3, 4} and is_yamaha_catalog_row(self, row):
+            self.show_file_inspection_tool(selected_row=row)
+            return
         if self._is_special_pianodir_row(row):
             self._handle_pianodir_row_clicked()
             return
@@ -30771,6 +31168,10 @@ class MidiTitleWindow(SelfUpdateMixin, PendingChangesMixin, CatalogActionsMixin,
             QMessageBox.warning(self, self._lt("Name Already Exists"), str(exc))
             return
 
+        if self._validate_image_filename(new_name, enforce_dos83=True) is not None:
+            if not self._confirm_catalog_removal_for_long_names([source_path]):
+                return
+            row = self._find_regular_row_for_path(source_path)
         self._stage_regular_row_pending_rename(row, source_path, new_name)
         self.status_label.setText(
             self._lt("Pending filename change: '{filename}' will become '{new_name}' on Save. Save As writes a renamed copy instead.", filename=os.path.basename(source_path), new_name=new_name)
@@ -30883,7 +31284,7 @@ class MidiTitleWindow(SelfUpdateMixin, PendingChangesMixin, CatalogActionsMixin,
             dialog_title="Rename File" if MidiTitleWindow._is_file_output_import(self) else "Rename Image File",
             force_dos83=force_dos83,
         )
-        if not ok:
+        if not ok or new_name == current_name:
             return
 
         validation_error = self._validate_image_filename(
@@ -30898,12 +31299,56 @@ class MidiTitleWindow(SelfUpdateMixin, PendingChangesMixin, CatalogActionsMixin,
             )
             return
 
+        if self._validate_image_filename(new_name, enforce_dos83=True) is not None:
+            if not self._confirm_catalog_removal_for_long_names([source_path], target_names={source_path: new_name}):
+                return
+            row = next(index for index in range(self.table.rowCount())
+                       if self.table.item(index, 1) is not None
+                       and self.table.item(index, 1).text() == source_path)
         if not self._stage_image_filename_change(row, new_name):
             return
 
         if self.table.selectionModel() is not None:
             self.table.selectionModel().clearSelection()
             self.table.setCurrentItem(None)
+
+    @staged_batch
+    def remove_yamaha_catalog_row(self, row):
+        """Remember an optional catalog removal without rediscovering it on refresh."""
+        if not is_yamaha_catalog_row(self, row) or not catalog_rows_removable(self):
+            return
+        preview = is_catalog_preview_row(self, row)
+        path = (self.table.item(row, 3).data(CATALOG_PREVIEW_ROLE) if preview
+                else self.table.item(row, 1).text())
+        if self.is_image_mode():
+            if not preview:
+                addition = self.pendingImageAdditions.get(path, "")
+                self.remove_image_row(row)
+                if any(self.table.item(index, 1) is not None
+                       and self.table.item(index, 1).text() == path
+                       for index in range(self.table.rowCount())):
+                    return  # The user declined the existing image-removal prompt.
+                self.pendingImageCatalogRemovals[path] = addition
+                if os.path.basename(path).upper() == "PSONG.MNG":
+                    for song_row, song, _kind, _name in self._preparation_song_rows():
+                        if (os.path.dirname(song).casefold() == os.path.dirname(path).casefold()
+                                and self._image_title_is_smart_pianosoft_catalog_backed(song)):
+                            self.pendingImageTitleEdits.setdefault(song, self._row_raw_title(song_row))
+            else:
+                self.table.removeRow(row)
+            self.pendingImageCatalogOmissions.add(path)
+            self._refresh_image_mode_action_state()
+        else:
+            self.pendingRegularCatalogOmissions.add(path)
+            self.pendingYamahaCatalogPayloads.pop(path, None)
+            if preview:
+                self.table.removeRow(row)
+            else:
+                self._remove_regular_row_for_path(path)
+            self._refresh_regular_mode_action_state()
+        if preview or not self.is_image_mode():
+            self.status_label.setText(self._lt("File removed from the list."))
+        self._schedule_catalog_table_refresh()
 
     @staged_batch
     def remove_image_row(self, row):
@@ -31994,7 +32439,8 @@ class MidiTitleWindow(SelfUpdateMixin, PendingChangesMixin, CatalogActionsMixin,
 
     def _collect_image_operations(self):
         additions = dict(self.pendingImageAdditions)
-        replacements = dict(self.pendingImageReplacements)
+        replacements = {path: host for path, host in self.pendingImageReplacements.items()
+                        if path not in self.pendingImageDeletes}
         stage_image_catalogs(self, additions, replacements)
         return (
             dict(self.pendingImageRenames),
@@ -32021,14 +32467,22 @@ class MidiTitleWindow(SelfUpdateMixin, PendingChangesMixin, CatalogActionsMixin,
                 return False
         return True
 
-    def _reload_image_table_after_commit(self):
+    def _reload_image_table_after_commit(self, listing=None):
         if self.image_session is None:
             return
-        listing = self.image_session.list_entries()
+        album_metadata = self._current_album_metadata_for_preservation()
+        if listing is None:
+            listing = self.image_session.list_entries()
         self.imageEntriesByPath = {entry.path: entry for entry in listing.entries}
         self.table.setSortingEnabled(False)
         self.table.setRowCount(0)
         self._load_image_rows(listing.entries)
+        self._restore_album_metadata_if_needed(album_metadata)
+        metadata = self._current_image_pianodir_metadata()
+        self.loadedImagePianodirMetadata = PianodirMetadata(
+            catalog_number=metadata.catalog_number, disk_title=metadata.disk_title,
+            raw_label_bytes=self.loadedImagePianodirMetadata.raw_label_bytes,
+        )
 
     def _confirm_image_save_deletions(self):
         delete_count = len(self.pendingImageDeletes) + (1 if self.pendingDeletePianodir else 0)
@@ -32266,6 +32720,7 @@ class MidiTitleWindow(SelfUpdateMixin, PendingChangesMixin, CatalogActionsMixin,
         self.pendingImageRenames.clear()
         self.pendingImageTitleEdits.clear()
         self.pendingImageDeletes.clear()
+        self.pendingImageCatalogRemovals.clear()
         self.pendingImageAdditions.clear()
         self.pendingImageReplacements.clear()
         self.pendingSmartPianoSoftTitleEdits.clear()
@@ -32278,10 +32733,7 @@ class MidiTitleWindow(SelfUpdateMixin, PendingChangesMixin, CatalogActionsMixin,
             self.diskCommitProgressDialog.close()
             self.diskCommitProgressDialog = None
         self._clear_pending_image_changes_after_commit()
-        self.imageEntriesByPath = {entry.path: entry for entry in listing.entries}
-        self.table.setSortingEnabled(False)
-        self.table.setRowCount(0)
-        self._load_image_rows(listing.entries)
+        self._reload_image_table_after_commit(listing)
         self._show_greaseweazle_sector_reports(
             getattr(self.image_session, "latest_gw_sector_reports", ())
         )
@@ -33153,7 +33605,7 @@ class MidiTitleWindow(SelfUpdateMixin, PendingChangesMixin, CatalogActionsMixin,
                 QMessageBox.information(
                     self,
                     "No Update Available",
-                    self._lt("{app} v{version} is up to date.", app=APP_NAME, version=APP_VERSION),
+                    self._lt("{app} v{version} is up to date.", app=APP_NAME, version=APP_DISPLAY_VERSION),
                 )
             return
         if self.updateCheckManual:
@@ -33177,8 +33629,8 @@ class MidiTitleWindow(SelfUpdateMixin, PendingChangesMixin, CatalogActionsMixin,
         release_notes_url = str(data.get("release_notes_url") or "").strip()
 
         lines = [
-            self._t("update.available.message", version=latest_version),
-            self._t("update.current_version", version=APP_VERSION),
+            self._t("update.available.message", version=display_version(latest_version)),
+            self._t("update.current_version", version=APP_DISPLAY_VERSION),
         ]
         if release_notes_url:
             lines.extend(["", self._t("update.release_notes", url=release_notes_url)])
@@ -33371,7 +33823,14 @@ class MidiTitleWindow(SelfUpdateMixin, PendingChangesMixin, CatalogActionsMixin,
             listing = session.list_entries()
             progress_callback(9, 9, "Finalizing floppy export...")
             progressDialog.close()
-            self._activate_disk_session(session, listing, prepare_destination=False)
+            album_metadata = self._current_album_metadata_for_preservation()
+            self._activate_saved_disk_session(session, listing)
+            self._restore_album_metadata_if_needed(album_metadata)
+            metadata = self._current_image_pianodir_metadata()
+            self.loadedImagePianodirMetadata = PianodirMetadata(
+                catalog_number=metadata.catalog_number, disk_title=metadata.disk_title,
+                raw_label_bytes=self.loadedImagePianodirMetadata.raw_label_bytes,
+            )
             self._remember_save_as_location(selected_output_path)
             self._show_greaseweazle_sector_reports(export_sector_reports)
             if not for_floppy:
@@ -33818,7 +34277,14 @@ class MidiTitleWindow(SelfUpdateMixin, PendingChangesMixin, CatalogActionsMixin,
                 listing = session.list_entries()
                 progress_callback(4, 4, "Finalizing floppy export...")
                 progressDialog.close()
-                self._activate_disk_session(session, listing, prepare_destination=False)
+                album_metadata = self._current_album_metadata_for_preservation()
+                self._activate_saved_disk_session(session, listing)
+                self._restore_album_metadata_if_needed(album_metadata)
+                metadata = self._current_image_pianodir_metadata()
+                self.loadedImagePianodirMetadata = PianodirMetadata(
+                    catalog_number=metadata.catalog_number, disk_title=metadata.disk_title,
+                    raw_label_bytes=self.loadedImagePianodirMetadata.raw_label_bytes,
+                )
                 self._remember_save_as_location(selected_output_path)
                 self._show_greaseweazle_sector_reports(sector_reports)
                 if not for_floppy:
@@ -33840,20 +34306,17 @@ class MidiTitleWindow(SelfUpdateMixin, PendingChangesMixin, CatalogActionsMixin,
             progressDialog.close()
             self._remember_save_as_location(selected_output_path)
             try:
-                _, context_paths = self._materialize_export_context_files(file_specs, output_path)
+                context_dir, context_paths = self._materialize_export_context_files(file_specs, output_path)
             except Exception as exc:
                 # The complete image set is already published. Keep the loaded
                 # sources and edits intact so Save As can recover prepared files
                 # elsewhere without rebuilding or overwriting those images.
                 self._show_export_context_failure(output_paths, exc)
                 return tuple(output_paths)
-            self._load_regular_files(
-                context_paths,
-                (
-                    f"Created {len(output_paths)} sequential {disk_format.label} {output_ext.upper()} images.\n"
-                    "Current context moved to the new exported source files."
-                ),
-                prepare_destination=False,
+            self._load_saved_folder_output(context_paths, context_dir)
+            self.status_label.setText(
+                f"Created {len(output_paths)} sequential {disk_format.label} {output_ext.upper()} images.\n"
+                "Current context moved to the new exported source files."
             )
             preview = "\n".join(os.path.basename(path) for path in output_paths[:10])
             if len(output_paths) > 10:
@@ -33956,10 +34419,22 @@ class MidiTitleWindow(SelfUpdateMixin, PendingChangesMixin, CatalogActionsMixin,
 
     def _save_pending_regular_renames(self, *, skip_backup_paths=None):
         plan = self._pending_regular_rename_plan()
-        errors, old_to_new, backup_count = self._apply_regular_rename_plan(
-            plan,
-            skip_backup_paths=skip_backup_paths,
-        )
+        if self.pendingRegularCatalogDeletes:
+            try:
+                old_to_new = publish_catalog_free_renames(self, plan, skip_backup_paths=skip_backup_paths)
+            except Exception as exc:
+                return [str(exc)], 0, 0
+            backup_count = 0
+            self.pendingRegularCatalogDeletes.clear()
+            self._apply_path_remap(old_to_new)
+            self._update_table_paths(old_to_new)
+            self._invalidate_staged_undo()
+            errors = []
+        else:
+            errors, old_to_new, backup_count = self._apply_regular_rename_plan(
+                plan,
+                skip_backup_paths=skip_backup_paths,
+            )
         if errors:
             return errors, 0, backup_count
         self._commit_preparation_paths(set(old_to_new.values()))
@@ -34031,7 +34506,8 @@ class MidiTitleWindow(SelfUpdateMixin, PendingChangesMixin, CatalogActionsMixin,
         except Exception as exc:
             self._show_error_list("Save Failed", "Some pending changes could not be saved", [str(exc)])
             return
-        if not any((file_updates, self.pendingRegularRenames, yamaha_payloads, should_write_local_pianodir,
+        if not any((file_updates, self.pendingRegularRenames, self.pendingRegularCatalogDeletes,
+                    yamaha_payloads, should_write_local_pianodir,
                     should_write_tag_sidecars, should_write_metadata_summary)):
             QMessageBox.information(self, "No Changes", "There are no pending changes to save.")
             return
@@ -34125,7 +34601,7 @@ class MidiTitleWindow(SelfUpdateMixin, PendingChangesMixin, CatalogActionsMixin,
                     filename_item.setToolTip("")
 
         renamed_count = 0
-        if not errors and not cancelled and self.pendingRegularRenames:
+        if not errors and not cancelled and (self.pendingRegularRenames or self.pendingRegularCatalogDeletes):
             rename_errors, renamed_count, _backup_count = self._save_pending_regular_renames(
                 skip_backup_paths=backup_created_for,
             )
@@ -34379,6 +34855,8 @@ class MidiTitleWindow(SelfUpdateMixin, PendingChangesMixin, CatalogActionsMixin,
                 raise InterruptedError()
 
         try:
+            if self.pendingRegularCatalogDeletes:
+                validate_catalog_free_export_directories([export_dir])
             with tempfile.TemporaryDirectory(prefix="aps_save_as_") as staging_dir:
                 errors, staged_outputs, _path_map, summary_path = self._export_regular_files_to_folder(
                     staging_dir, progress_callback=prepare_progress,
@@ -34476,7 +34954,7 @@ class MidiTitleWindow(SelfUpdateMixin, PendingChangesMixin, CatalogActionsMixin,
         finally:
             progress.close()
 
-        self._load_regular_files(output_paths, f'Current context moved to: "{export_dir}"', prepare_destination=False)
+        self._load_saved_folder_output(output_paths, export_dir)
         message = self._lt("Files have been saved to the new folder.")
         if album_subfolder_note:
             message += f"\n\n{album_subfolder_note}"
@@ -34530,30 +35008,22 @@ class MidiTitleWindow(SelfUpdateMixin, PendingChangesMixin, CatalogActionsMixin,
             QApplication.processEvents()
 
             try:
-                output_paths = self._export_image_session_files_to_folder(export_dir, progress_callback=progress_callback)
-                progressDialog.close()
-                album_metadata = self._current_album_metadata_for_preservation()
-                self._cleanup_midi_scratch_dir()
-                self._reset_image_state()
-                self._load_regular_files(
-                    output_paths,
-                    f"Current context moved to: \"{export_dir}\"",
-                    prepare_destination=False,
+                output_paths = self._export_image_session_files_to_folder(
+                    export_dir, progress_callback=progress_callback, confirm_overwrite=True, include_summary=True,
                 )
-                self._restore_album_metadata_if_needed(album_metadata)
-                summary_errors, summary_path = self._write_metadata_summary_for_regular_rows(base_dir=export_dir)
+                progressDialog.close()
+                if output_paths is None:
+                    return
+                self._load_saved_folder_output(output_paths, export_dir)
+                summary_path = (self._metadata_summary_path_for_directory(export_dir)
+                                if self._metadata_summary_enabled() and any(is_midi_file(path) for path in output_paths)
+                                else "")
                 message = self._lt("Files have been saved to the new folder.")
                 if album_subfolder_note:
                     message += f"\n\n{album_subfolder_note}"
                 if summary_path:
                     message += "\n\n" + self._lt("Metadata summary written to {filename}.").format(
                         filename=os.path.basename(summary_path)
-                    )
-                if summary_errors:
-                    self._show_error_list(
-                        "Metadata Summary Failed",
-                        "Files were saved, but the metadata summary could not be written",
-                        summary_errors,
                     )
                 self._remember_save_as_location(dest_dir)
                 QMessageBox.information(self, self._lt("Save As Complete"), message)
@@ -34566,11 +35036,26 @@ class MidiTitleWindow(SelfUpdateMixin, PendingChangesMixin, CatalogActionsMixin,
                 )
             except Exception as exc:
                 progressDialog.close()
+                guidance = self._t("save_as.retry")
+                if isinstance(exc, FileBatchWriteError):
+                    if exc.rollback_errors:
+                        guidance += "\n\n" + self._t(
+                            "save_as.overwrite.restore_failed", folder=exc.recovery_directory,
+                        )
+                    if exc.recovery_directory:
+                        guidance += "\n\n" + self._lt(
+                            "Recovery copies and a manifest have been retained in:\n{folder}",
+                            folder=exc.recovery_directory,
+                        )
+                    if exc.retained_paths:
+                        guidance += "\n\n" + self._lt(
+                            "Files retained for recovery:\n{files}", files="\n".join(exc.retained_paths),
+                        )
                 self._show_operation_error(
                     "Save As Failed",
                     self._lt("Could not save files to {folder}", folder=export_dir),
                     exc,
-                    guidance="Check that the destination folder is writable and try again",
+                    guidance=guidance,
                 )
             return
 
@@ -34711,11 +35196,7 @@ class MidiTitleWindow(SelfUpdateMixin, PendingChangesMixin, CatalogActionsMixin,
                 guidance="The original files were not modified; fix the listed files and try Save As again",
             )
         else:
-            self._load_regular_files(
-                output_paths,
-                f"Current context moved to: \"{export_dir}\"",
-                prepare_destination=False,
-            )
+            self._load_saved_folder_output(output_paths, export_dir)
             message = self._lt("Files have been saved to the new folder.")
             if album_subfolder_note:
                 message += f"\n\n{album_subfolder_note}"

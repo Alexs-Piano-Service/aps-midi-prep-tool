@@ -4,7 +4,12 @@ import traceback
 
 from PySide6.QtCore import QThread, Signal
 
-from .yamaha_consent import YamahaConsentRequest, session_requires_yamaha_consent
+from .yamaha_consent import (
+    YamahaConsentRequest,
+    listing_confirms_yamaha_pianosoft,
+    session_has_possible_yamaha_protection,
+    session_requires_yamaha_consent,
+)
 
 from .bulk_extraction import bulk_extract_images
 from .emulator_image_builder import build_emulator_disk_images
@@ -29,6 +34,8 @@ from .floppy_image import (
 class _CancellableDiskWorker(QThread):
     progressChanged = Signal(int, int, str)
     readPhaseChanged = Signal(str)
+    yamahaProtectionDetected = Signal()
+    yamahaPianoSoftConfirmed = Signal(str)
     yamahaConsentRequested = Signal(object)
     operationCancelled = Signal(str)
     CANCELLED_MESSAGE = "Operation cancelled."
@@ -39,6 +46,9 @@ class _CancellableDiskWorker(QThread):
         self.yamaha_consent_required = False
         self._yamaha_consent_accepted = False
         self._yamaha_consent_request = None
+        self._yamaha_protection_detected = False
+        self._yamaha_pianosoft_confirmed = False
+        self._yamaha_pianosoft_album_title = ""
 
     def cancel(self):
         self._cancel_was_requested = True
@@ -66,6 +76,13 @@ class _CancellableDiskWorker(QThread):
             self._yamaha_consent_request = None
 
     def _confirm_yamaha_session(self, session, listing):
+        if listing_confirms_yamaha_pianosoft(listing):
+            self._confirm_yamaha_pianosoft()
+            title = self._read_yamaha_pianosoft_album_title(session, listing)
+            if title:
+                self._confirm_yamaha_pianosoft(title)
+        if session_has_possible_yamaha_protection(session, listing):
+            self._note_yamaha_protection()
         if self.yamaha_consent_required and session_requires_yamaha_consent(session, listing):
             self._request_yamaha_consent()
         session._yamaha_consent_granted = not self.yamaha_consent_required or self._yamaha_consent_accepted
@@ -73,10 +90,11 @@ class _CancellableDiskWorker(QThread):
     def _confirm_yamaha_capture(self, path, sector_map):
         """Pause before publishing known protected or Smart captured media."""
         self._raise_if_cancelled()
-        if not self.yamaha_consent_required or self._yamaha_consent_accepted:
-            return
         if (sector_map or {}).get("expected_yamaha_protection", 0):
+            self._note_yamaha_protection()
             self._request_yamaha_consent()
+            return
+        if not self.yamaha_consent_required or self._yamaha_consent_accepted:
             return
         # Raw bytes are already acquired; inspect only a disposable working
         # copy. Unknown flux containers need their decoded sector map instead
@@ -108,13 +126,63 @@ class _CancellableDiskWorker(QThread):
         if self._cancel_requested():
             raise FloppyOperationCancelled(self.CANCELLED_MESSAGE)
 
+    def _note_yamaha_protection(self):
+        if not self._yamaha_protection_detected:
+            self._yamaha_protection_detected = True
+            self.yamahaProtectionDetected.emit()
+
+    def _confirm_yamaha_pianosoft(self, album_title=""):
+        title = str(album_title or "").strip()
+        if self._yamaha_pianosoft_confirmed and (
+            not title or title == self._yamaha_pianosoft_album_title
+        ):
+            return
+        self._yamaha_pianosoft_confirmed = True
+        self._yamaha_pianosoft_album_title = title
+        self.yamahaPianoSoftConfirmed.emit(title)
+
+    def _read_yamaha_pianosoft_album_title(self, session, listing):
+        """Read optional album metadata from the acquired working copy only."""
+        from .smart_pianosoft import parse_smart_pianosoft_disk_title
+        from .yamaha_catalogs import yamaha_metadata_from_pianodir_bytes
+
+        entries = {entry.path.casefold(): entry.path for entry in listing.entries
+                   if not entry.is_directory and not entry.directory}
+        for name in ("pdisk.mng", "pianodir.fil"):
+            path = entries.get(name)
+            if path is None:
+                continue
+            self._raise_if_cancelled()
+            try:
+                with open(session.extract_file(path), "rb") as source:
+                    payload = source.read(1024 * 1024 + 1)
+                if len(payload) > 1024 * 1024:
+                    continue
+                title = (parse_smart_pianosoft_disk_title(payload) if name == "pdisk.mng"
+                         else yamaha_metadata_from_pianodir_bytes(payload).disk_title)
+                if title.strip():
+                    return title.strip()
+            except FloppyOperationCancelled:
+                raise
+            except (FloppyImageError, OSError, ValueError):
+                # Album labels are optional; malformed or inaccessible metadata
+                # must not prevent the already-acquired disk from opening.
+                continue
+        return ""
+
     def _emit_progress(self, step, total, message):
         self._raise_if_cancelled()
         phase = getattr(message, "read_phase", None)
         if phase is not None:
             self.readPhaseChanged.emit(phase)
-        if "yamaha copy protection?" in str(message).casefold():
+        if getattr(message, "yamaha_pianosoft_confirmed", False):
+            self._confirm_yamaha_pianosoft()
+        status = str(message).casefold()
+        if "yamaha copy protection?" in status:
+            self._note_yamaha_protection()
             self._request_yamaha_consent()
+        elif "possible yamaha-protected disk recognized;" in status:
+            self._note_yamaha_protection()
         self.progressChanged.emit(int(step or 0), int(total or 0), str(message or ""))
         self._raise_if_cancelled()
 

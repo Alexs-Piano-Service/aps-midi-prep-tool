@@ -30,7 +30,7 @@ BOOLEAN_SETTINGS = frozenset({
     "show_compat_warning", "store_backups", "use_dos83_filenames", "hide_status",
     "hide_quick_panel", "hide_album_metadata", "show_save_destination",
     "show_preparation_row", "skip_first_time_dialog", "skip_type0_warning",
-    "skip_piano_overlap_dialog",
+    "skip_piano_overlap_dialog", "skip_long_filename_prompt",
     "skip_image_remove_warning", "skip_image_delete_on_save_warning",
     "skip_floppy_write_warning", "hide_recovery_complete_dialog",
     "hide_save_as_image_complete_dialog", "skip_eseq_to_midi_conversion_prompt",

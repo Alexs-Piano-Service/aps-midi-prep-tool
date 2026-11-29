@@ -3,6 +3,8 @@
 import builtins
 import errno
 import os
+import sys
+from types import SimpleNamespace
 
 import pytest
 
@@ -236,3 +238,142 @@ def test_partial_copy_reports_retained_output_when_parent_disappears(
     assert staged.read_bytes() == b"prepared output"
     if recreate_parent:
         assert (parent / "unrelated.txt").read_bytes() == b"another directory"
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="Linux renameat2 fallback")
+def test_atomic_exclusive_rename_publishes_without_hardlinks(tmp_path, unsupported_links):
+    staged, destination = tmp_path / "staged.MNG", tmp_path / "PDISK.MNG"
+    staged.write_bytes(b"original catalog")
+    publications = []
+
+    atomic_file.publish_new_file(
+        staged, destination, allow_copy=False, consume_staged=True,
+        published_callback=publications.append,
+    )
+
+    assert not staged.exists()
+    assert destination.read_bytes() == b"original catalog"
+    assert len(publications) == 1
+    assert publications[0].check_unchanged()
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="Linux renameat2 fallback")
+@pytest.mark.parametrize("occupant", ["file", "directory", "symlink"])
+def test_exclusive_rename_never_replaces_a_competing_entry(
+    tmp_path, unsupported_links, occupant,
+):
+    staged, destination = tmp_path / "staged.MNG", tmp_path / "PDISK.MNG"
+    staged.write_bytes(b"original catalog")
+    if occupant == "file":
+        destination.write_bytes(b"another application's catalog")
+    elif occupant == "directory":
+        destination.mkdir()
+    else:
+        destination.symlink_to(tmp_path / "missing-target")
+    original = destination.lstat()
+    publications = []
+
+    with pytest.raises(FileExistsError):
+        atomic_file.publish_new_file(
+            staged, destination, allow_copy=False, consume_staged=True,
+            published_callback=publications.append,
+        )
+
+    assert destination.lstat().st_ino == original.st_ino
+    assert staged.read_bytes() == b"original catalog"
+    assert publications == []
+    if occupant == "file":
+        assert destination.read_bytes() == b"another application's catalog"
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="Linux renameat2 fallback")
+def test_exclusive_rename_reports_publication_before_final_cancellation(
+    tmp_path, unsupported_links,
+):
+    staged, destination = tmp_path / "staged.MNG", tmp_path / "PDISK.MNG"
+    staged.write_bytes(b"original catalog")
+    publications = []
+
+    def cancel_when_published():
+        if destination.exists():
+            raise InterruptedError("cancel after publication")
+
+    with pytest.raises(InterruptedError):
+        atomic_file.publish_new_file(
+            staged, destination, allow_copy=False, consume_staged=True,
+            published_callback=publications.append, check_cancel=cancel_when_published,
+        )
+
+    assert len(publications) == 1
+    assert publications[0].check_unchanged()
+    assert destination.read_bytes() == b"original catalog"
+
+
+def test_atomic_publication_without_consuming_stage_does_not_rename(
+    tmp_path, unsupported_links, monkeypatch,
+):
+    staged, destination = tmp_path / "staged.MNG", tmp_path / "PDISK.MNG"
+    staged.write_bytes(b"original catalog")
+
+    def unexpected_rename(*_args):
+        pytest.fail("The caller did not permit moving its stage")
+
+    monkeypatch.setattr(atomic_file, "_rename_noreplace", unexpected_rename)
+    with pytest.raises(OSError, match="Atomic exclusive publication is unavailable"):
+        atomic_file.publish_new_file(staged, destination, allow_copy=False)
+    assert staged.read_bytes() == b"original catalog"
+    assert not destination.exists()
+
+
+@pytest.mark.parametrize("code", [errno.ENOSYS, errno.EINVAL, errno.EOPNOTSUPP,
+                                  errno.EXDEV, errno.EACCES, errno.EIO, errno.ENOSPC])
+def test_failed_rename_never_uses_ordinary_rename_or_streaming_copy(
+    tmp_path, unsupported_links, monkeypatch, code,
+):
+    staged, destination = tmp_path / "staged.MNG", tmp_path / "PDISK.MNG"
+    staged.write_bytes(b"original catalog")
+
+    class UnavailableRename:
+        def __call__(self, olddirfd, source, newdirfd, target, flags):
+            assert (olddirfd, newdirfd, flags) == (-100, -100, 1)
+            assert (source, target) == (os.fsencode(staged), os.fsencode(destination))
+            atomic_file.ctypes.set_errno(code)
+            return -1
+
+    monkeypatch.setattr(atomic_file.sys, "platform", "linux")
+    monkeypatch.setattr(atomic_file.ctypes, "CDLL", lambda *args, **kwargs:
+                        SimpleNamespace(renameat2=UnavailableRename()))
+
+    def unsafe_fallback(*_args, **_kwargs):
+        pytest.fail("A failed exclusive rename must not fall back to ordinary rename or copy")
+
+    monkeypatch.setattr(atomic_file, "os", SimpleNamespace(**(vars(os) | {
+        "rename": unsafe_fallback, "replace": unsafe_fallback,
+    })))
+    original_open = builtins.open
+
+    def no_streaming_output(path, mode="r", *args, **kwargs):
+        if mode == "xb":
+            unsafe_fallback()
+        return original_open(path, mode, *args, **kwargs)
+
+    monkeypatch.setattr(atomic_file, "open", no_streaming_output, raising=False)
+    with pytest.raises(OSError) as caught:
+        atomic_file.publish_new_file(staged, destination, allow_copy=False, consume_staged=True)
+    error = caught.value.__cause__ or caught.value
+    assert error.errno == code
+    assert staged.read_bytes() == b"original catalog"
+    assert not destination.exists()
+
+
+def test_missing_libc_renameat2_leaves_stage_available(tmp_path, unsupported_links, monkeypatch):
+    staged, destination = tmp_path / "staged.MNG", tmp_path / "PDISK.MNG"
+    staged.write_bytes(b"original catalog")
+    monkeypatch.setattr(atomic_file.sys, "platform", "linux")
+    monkeypatch.setattr(atomic_file.ctypes, "CDLL", lambda *args, **kwargs: SimpleNamespace())
+
+    with pytest.raises(OSError, match="Atomic exclusive publication is unavailable") as caught:
+        atomic_file.publish_new_file(staged, destination, allow_copy=False, consume_staged=True)
+    assert caught.value.__cause__.errno == errno.ENOSYS
+    assert staged.read_bytes() == b"original catalog"
+    assert not destination.exists()

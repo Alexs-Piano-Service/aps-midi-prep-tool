@@ -85,10 +85,18 @@ class BootSectorRepairDialog(QDialog):
             self.target_combo.addItem(label, extension)
         form.addRow(self._lt("Target format:"), self.target_combo)
         layout.addLayout(form)
-        self.backup_check = QCheckBox(self._lt("Create a backup before repairing"), self)
+        self.backup_check = QCheckBox(self._lt("Create backups for raw images"), self)
         self.backup_check.setObjectName("bootRepairBackup")
         self.backup_check.setChecked(False)
         layout.addWidget(self.backup_check)
+        hfe_note = QLabel(self._lt(
+            "HFE repairs always save a byte-for-byte backup of the original image. "
+            "Verification checks logical sectors; reconstructed tracks may differ. "
+            "Keep the backup to preserve the original track information."
+        ), self)
+        hfe_note.setObjectName("bootRepairHfeBackupNote")
+        hfe_note.setWordWrap(True)
+        layout.addWidget(hfe_note)
         self.recursive_check = QCheckBox(self._lt("Include subfolders"), self)
         self.recursive_check.setObjectName("bootRepairRecursive")
         self.recursive_check.setEnabled(False)

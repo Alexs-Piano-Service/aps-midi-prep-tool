@@ -251,7 +251,7 @@ def test_e3_exports_midi_without_source_mng_catalogs(window, tmp_path, image_sou
         assert {path: path.read_bytes() for path in originals} == originals
 
 
-@pytest.mark.parametrize('profile', ['enspire', 'e3_850'])
+@pytest.mark.parametrize('profile', ['enspire', 'e3_850', 'custom', 'midi_export'])
 def test_catalog_free_export_rejects_stale_destination_catalogs_before_writing(window, tmp_path, profile):
     _load_nested_catalog_image(window, tmp_path)
     _apply(window, profile, 'usb')
@@ -267,6 +267,24 @@ def test_catalog_free_export_rejects_stale_destination_catalogs_before_writing(w
 
     assert stale.read_bytes() == b'existing destination metadata'
     assert [path for path in output.rglob('*') if path.is_file()] == [stale]
+
+
+@pytest.mark.parametrize('profile', ['custom', 'midi_export'])
+def test_long_names_omit_incompatible_source_catalogs_without_catalog_management(window, tmp_path, profile):
+    image, original = _load_nested_catalog_image(window, tmp_path)
+    _apply(window, profile, 'usb')
+    window.settings.setValue('generate_yamaha_catalogs', False)
+    window.pendingImageExportFilenames['A/SONG.MID'] = '01 - Catalog A.mid'
+    output = tmp_path / 'export'
+
+    window._export_image_session_files_to_folder(str(output))
+
+    assert not list((output / 'A').glob('*.MNG'))
+    assert main_window.extract_first_title_from_midi(output / 'A' / '01 - Catalog A.mid') == 'Catalog A'
+    songs, _title = _read(output / 'B')
+    assert (output / 'B' / songs[0].filename).is_file()
+    assert songs[0].title == 'Catalog B'
+    assert image.read_bytes() == original
 
 
 @pytest.mark.parametrize('source_catalog', [False, True])

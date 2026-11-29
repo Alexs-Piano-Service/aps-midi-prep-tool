@@ -11,6 +11,9 @@
 AppId={{B73C26E6-CC35-4F1C-AC44-5FC3F7A8E8C1}
 AppName=APS MIDI Prep Tool
 AppVersion={#AppVersion}
+#if Pos("0.9.", AppVersion) == 1
+AppVerName=APS MIDI Prep Tool {#AppVersion} (Ankylosaurus)
+#endif
 AppPublisher=Alex's Piano Service LLC
 AppPublisherURL=https://www.alexanderpeppe.com/
 DefaultDirName={autopf}\APS MIDI Prep Tool

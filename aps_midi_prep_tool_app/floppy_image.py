@@ -20,7 +20,7 @@ from bisect import bisect_right
 from contextlib import contextmanager
 from dataclasses import asdict, dataclass
 
-from .read_progress import ReadProgressMessage
+from .read_progress import ReadProgressMessage, YAMAHA_PIANOSOFT_CATALOG_NAMES
 
 from .eseq_pianodir import (
     ESEQ_VARIANT_CLAVINOVA,
@@ -1347,11 +1347,14 @@ def _unsupported_image_type_message(output_ext, *, for_output=False):
     return f"Unsupported image type '{label}'. The app cannot {action} that format. {_supported_image_type_hint()}"
 
 
-def _notify_progress(progress_callback, step, total, message, *, allow_cancel=True, read_phase=None):
+def _notify_progress(progress_callback, step, total, message, *, allow_cancel=True, read_phase=None,
+                     yamaha_pianosoft_confirmed=False):
     if progress_callback is not None:
         try:
-            if read_phase is not None:
-                message = ReadProgressMessage(message, read_phase)
+            if read_phase is not None or yamaha_pianosoft_confirmed:
+                message = ReadProgressMessage(
+                    message, read_phase, yamaha_pianosoft_confirmed=yamaha_pianosoft_confirmed,
+                )
             progress_callback(step, total, message)
         except FloppyOperationCancelled:
             # Completion notices must not interrupt bookkeeping after the
@@ -8639,8 +8642,15 @@ def _read_floppy_device_fast_image(device_path, output_path, size_bytes, progres
                         True,
                         boot_sector_repaired=repair_result.boot_sector_repaired,
                     )
-            if not repair_result.changed:
-                _notify_progress(progress_callback, 10, 100, "Reading floppy file map...")
+            yamaha_pianosoft_confirmed = any(
+                entry["name"].casefold() in YAMAHA_PIANOSOFT_CATALOG_NAMES
+                for entry in _iter_root_file_entries(root_dir) if not entry["attr"] & 0x10
+            )
+            if not repair_result.changed or yamaha_pianosoft_confirmed:
+                _notify_progress(
+                    progress_callback, 10, 100, "Reading floppy file map...",
+                    yamaha_pianosoft_confirmed=yamaha_pianosoft_confirmed,
+                )
 
             total_size = geometry.total_size
             image = bytearray(total_size)
@@ -13268,7 +13278,7 @@ class FloppyImageSession(_WindowsFileSaveMixin):
 
     def write_image(
         self, source_img, output_path, output_ext, progress_callback=None, cancel_callback=None,
-        *, verify_entire_image=False,
+        *, verify_entire_image=False, replace_existing=True,
     ):
         output_path = os.path.abspath(output_path)
         validate_output_path = lambda path: FloppyImageSession._assert_export_destination_unchanged(self, path)
@@ -13296,7 +13306,11 @@ class FloppyImageSession(_WindowsFileSaveMixin):
                     temp_output, source_img, self.disk_format, cancel_callback=cancel_callback,
                 )
                 _raise_if_cancelled(cancel_callback)
-            _finish_temp_output(temp_output, output_path, before_replace=validate_output_path)
+            _finish_temp_output(
+                temp_output, output_path, before_replace=validate_output_path,
+                replace_existing=replace_existing,
+                check_cancel=lambda: _raise_if_cancelled(cancel_callback),
+            )
             self.latest_gw_sector_reports = _gw_sector_reports(report)
         finally:
             if os.path.exists(temp_output):

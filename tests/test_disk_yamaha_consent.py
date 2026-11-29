@@ -3,6 +3,7 @@
 import time
 from types import SimpleNamespace
 
+import mido
 import pytest
 from PySide6.QtWidgets import QApplication
 
@@ -57,6 +58,18 @@ def _worker(monkeypatch, kind, read):
     worker.operationCancelled.connect(record.cancellations.append)
     worker.progressChanged.connect(lambda step, total, message: record.progress.append((step, total, message)))
     return worker, record
+
+
+def _add_independent_midi_port(path):
+    midi = mido.MidiFile(path)
+    midi.type = 1
+    midi.tracks.append(mido.MidiTrack([
+        mido.MetaMessage("midi_port", port=1),
+        mido.Message("program_change", program=40),
+        mido.Message("note_on", note=60, velocity=80, time=960),
+        mido.Message("note_off", note=60, time=480),
+    ]))
+    midi.save(path)
 
 
 @pytest.mark.parametrize("kind", ["load", "recover"])
@@ -127,8 +140,13 @@ def test_pending_protection_consent_can_abort_without_delivering_or_leaking_sess
 
 
 @pytest.mark.parametrize("kind", ["load", "recover"])
-def test_smart_fingerprints_require_agreement_before_session_delivery(qt_application, tmp_path, monkeypatch, kind):
+@pytest.mark.parametrize("multiple_ports", [False, True])
+def test_smart_fingerprints_require_agreement_before_session_delivery(
+    qt_application, tmp_path, monkeypatch, kind, multiple_ports,
+):
     session, listing, cleaned = _session(tmp_path, smart=True)
+    if multiple_ports:
+        _add_independent_midi_port(tmp_path / "SONG.MID")
     worker, record = _worker(monkeypatch, kind, lambda *_a, **_k: session)
     worker.start()
     try:
@@ -145,6 +163,36 @@ def test_smart_fingerprints_require_agreement_before_session_delivery(qt_applica
     finally:
         worker.cancel()
         worker.wait(2000)
+
+
+@pytest.mark.parametrize("smart", [False, True])
+def test_fingerprint_consent_is_independent_of_delivery_routing(tmp_path, smart):
+    from aps_midi_prep_tool_app.markiv_backup.playback import _read_midi
+    from aps_midi_prep_tool_app.smart_pianosoft_midi import parse_sps_midi, validate_sps_fingerprints
+    from aps_midi_prep_tool_app.smart_pianosoft_workflow import (
+        ListedAlbumTrack, LoadedAlbumSource, is_smart_pianosoft_source,
+    )
+
+    session, listing, _cleaned = _session(tmp_path, smart=smart)
+    path = tmp_path / "SONG.MID"
+    _add_independent_midi_port(path)
+    original = path.read_bytes()
+
+    assert session_requires_yamaha_consent(session, listing) is smart
+    if smart:
+        assert validate_sps_fingerprints(path) is None
+    else:
+        with pytest.raises(ValueError, match="lacks the two Smart PianoSoft"):
+            validate_sps_fingerprints(path)
+    for parser in (parse_sps_midi, _read_midi):
+        with pytest.raises(ValueError, match="multiple MIDI ports"):
+            parser(path)
+    source = LoadedAlbumSource(
+        "Loaded disk", tmp_path, (tmp_path / "PSONG.MNG").read_bytes(), b"",
+        (ListedAlbumTrack("SONG.MID", "SONG.MID", "Synthetic song", original),),
+    )
+    assert is_smart_pianosoft_source(source) is False
+    assert path.read_bytes() == original
 
 
 @pytest.mark.parametrize("kind", ["load", "recover"])

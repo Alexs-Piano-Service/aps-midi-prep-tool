@@ -290,7 +290,7 @@ def test_open_descriptor_edits_after_rollback_remain_in_reported_quarantine(
         assert (recovery / record["original_file"]).read_bytes() == b"original first"
 
 
-def test_restoration_without_hardlinks_retains_recovery_and_never_streams_over_output(
+def test_restoration_without_atomic_publication_retains_recovery_and_never_streams_over_output(
     tmp_path, monkeypatch, recovery_locations,
 ):
     first = _file(tmp_path, "DISK001.HFE", b"original first")
@@ -303,6 +303,9 @@ def test_restoration_without_hardlinks_retains_recovery_and_never_streams_over_o
     def no_hardlinks(source, destination, *args, **kwargs):
         attempted_links.append((source, destination))
         raise OSError(errno.EOPNOTSUPP, "Hard links are unavailable")
+
+    def no_exclusive_rename(*_args):
+        raise OSError(errno.ENOSYS, "Atomic exclusive rename is unavailable")
 
     def observe_copy(path, mode="r", *args, **kwargs):
         if _is_destination(path, first) and mode == "xb":
@@ -318,6 +321,7 @@ def test_restoration_without_hardlinks_retains_recovery_and_never_streams_over_o
         "name": "posix", "link": no_hardlinks,
     })))
     monkeypatch.setattr(atomic_file, "open", observe_copy, raising=False)
+    monkeypatch.setattr(atomic_file, "_rename_noreplace", no_exclusive_rename)
     monkeypatch.setattr(file_batch, "atomic_write_bytes", publish_or_fail)
     with pytest.raises(file_batch.FileBatchWriteError, match="Second image publication failed") as caught:
         file_batch.publish_file_batch([(prepared, first), (prepared, second)])

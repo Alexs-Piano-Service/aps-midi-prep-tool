@@ -24,6 +24,18 @@ Menu names in these guides use English. Change the app's language under
 **Settings → Language**. To see the introduction again, choose
 **Help → Show Welcome Screen**.
 
+## Choose your piano first
+
+For most tasks, start with **Preparing for...** above the song list. Select your
+piano under **Preparing for** and how you will deliver the songs under
+**Delivery**, then choose **Apply**. The app sets the song format and preparation
+defaults; songs you open afterward follow that choice automatically.
+
+If you do not know the controller, choose **I'm not sure**. You can change the
+destination after loading songs, too. **Details** shows the settings that will
+apply. See [Preparing for your piano](preparation-profiles.md) for controller
+choices and delivery methods.
+
 ## Open your songs
 
 MIDI and Yamaha E-SEQ are song formats. IMG and HFE are disk-image formats,
@@ -31,18 +43,15 @@ which hold a disk's songs and catalog together.
 
 | What you have | What to choose |
 | --- | --- |
-| A folder of MIDI or Yamaha E-SEQ songs | **Open MIDI Folder**. Despite its name, it also reads supported E-SEQ songs. |
+| A physical floppy | Click the **Read Floppy** button at the top of the main window, select your drive, and choose **Read**. |
+| A floppy image such as IMG or HFE | Click **Open Image**, choose the image with **Browse...**, then choose **Open**. |
+| A folder of MIDI or Yamaha E-SEQ songs | Click **Open MIDI Folder** and select the folder. Despite its name, it also reads supported E-SEQ songs. |
 | Individual songs | Drag the files into the main window. |
-| A floppy image such as IMG or HFE | **Open Image**. A disk image is one file holding the contents of a floppy. |
-| A physical floppy | **Disk → Read Floppy...**. For an irreplaceable disk, first make a copy with **Disk → Create Image from Floppy...**. |
 | A ZIP containing songs | Drag the ZIP into the main window; APS extracts supported files, including songs in subfolders. |
 
-**Open Image** opens an options dialog. Choose the image with **Browse...**, then
-review the same song-processing choices offered by **Read Floppy**: convert
-E-SEQ to MIDI, name MIDI files by track number and song title, and trim title
-spaces. Both dialogs remember your choices and apply the selected **Preparing
-for** requirements. Drive and recovery controls appear only in **Read Floppy**.
-Choose **Open** to load the image with those options.
+**Read Floppy** and **Open Image** apply your **Preparing for** choice. Their
+options let you adjust descriptive filenames and title spacing where the chosen
+piano allows it. Drive and recovery controls appear only in **Read Floppy**.
 
 Open one disk image at a time, separately from loose song files. A ZIP containing
 multiple images, or an image alongside songs, is rejected without importing
@@ -57,29 +66,26 @@ If a floppy drive is missing, connect it, insert a disk, and choose **Refresh**.
 If the selected drive disappears, explicitly select a drive again before
 continuing. See [floppy and image recovery](disk-recovery.md) for damaged media.
 
-## Choose your piano and review edits
+## Review your songs
 
-1. Choose **Preparing for...** above the song list, or **Settings → Preparing
-   for...**. Select the controller and delivery method.
-2. Review **Current → Proposed**, then choose **Apply and Prepare**. The app
-   stages the required conversions and uses that destination for future imports.
-3. Double-click a song's **Title** or **Filename** to edit it. Use the **Edit**
-   menu for title cleanup, filename tools, and conversions.
-4. Open **Edit → Review Changes...** to compare original and proposed titles,
-   filenames, formats, and playback order. Review conversion details before
-   saving.
+Check the song list after preparation. Click a song's **Title** or double-click
+its **Filename** to edit it. **Edit → Review Changes...** compares original and
+proposed titles, filenames, formats, and playback order, with conversion details
+available for review.
 
-If you do not know the controller, choose **I'm not sure** in the preparation
-dialog. For manual preparation, the destination row's **Custom** button turns
+For manual preparation, the destination row's **Custom** button turns
 off automatic preparation while keeping your preferences and staged changes.
-See [Preparing for your piano](preparation-profiles.md) for controller choices,
-short filenames, title limits, and disabled options.
+Use the **Edit** menu for individual title, filename, and conversion tools.
 
 **Edit → Undo** (**Ctrl+Z**) reverses the latest staged action. **Edit → Undo All**
 discards staged changes since the current files were loaded or last saved.
 These commands do not reverse changes already written to disk.
 
 ## Choose how to save
+
+Use **Save As** below the song list to export copies to a new folder, or
+**Save As Image** to create an IMG/HFE image. These are the simplest choices for
+keeping your original files separate from the prepared songs.
 
 | Command | Result |
 | --- | --- |
@@ -101,7 +107,8 @@ they are not complete archival copies of every file in the source image.
 
 Main-list edits and conversions wait until you save. Standalone disk repair,
 formatting, and writing act through their own dialogs; review the destination
-there before starting. Boot-sector repair changes the selected image in place.
+there before starting. Boot-sector repair changes the selected image in place
+and always backs up an HFE before rebuilding it. Backups for raw images are optional.
 
 After saving, check the result and play it on the intended controller. A verified
 file copy does not establish playback compatibility. If a folder save fails or

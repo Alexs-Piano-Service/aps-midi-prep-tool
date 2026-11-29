@@ -149,7 +149,8 @@ def merge_midi_channels_to_channel0_bytes(midi_bytes, *, overlap_mode="off", ove
             }
         )
 
-    if _is_canonical_channel_merge(format_type, tracks):
+    canonical = _is_canonical_channel_merge(format_type, tracks)
+    if canonical and overlap_mode == "off" and overlap_handler is None:
         return midi_bytes, False
 
     if format_type == 2:
@@ -158,6 +159,10 @@ def merge_midi_channels_to_channel0_bytes(midi_bytes, *, overlap_mode="off", ove
         end_tick = max((track["end_tick"] for track in tracks), default=0)
         groups = [(_merge_track_event_groups(tracks), (end_tick, 0, 0, b""), True)]
     timelines = resolve_note_overlaps(groups, overlap_mode, overlap_handler)
+    # Channel routing can already be canonical while same-key overlaps remain
+    # from an earlier merge-only operation. Honor a newly requested repair.
+    if canonical and all(timeline == group[0] for timeline, group in zip(timelines, groups)):
+        return midi_bytes, False
 
     if format_type == 2:
         # Type 2 tracks are independent sequences, each with its own channels.

@@ -11,6 +11,7 @@ from PySide6.QtWidgets import (
 )
 
 from aps_midi_prep_tool_app.eseq_converter import convert_midi_bytes_to_eseq_bytes
+from aps_midi_prep_tool_app.eseq_converter import convert_eseq_bytes_to_midi_bytes
 from aps_midi_prep_tool_app.message_catalog import SUPPORTED_LANGUAGES, translate_text
 from test_inspection_staging import window, _item, _open_image
 from test_piano_overlap import song, intervals
@@ -98,6 +99,31 @@ def test_remembered_choice_applies_to_later_files_persists_and_reset_shows_again
     seen = _dialog_choice(monkeypatch, window, mode, remember=False)
     window.show_channel_merging_utility()
     assert len(seen) == 3
+
+
+@pytest.mark.parametrize("native", [False, True])
+@pytest.mark.parametrize("mode", ["smart", "retrigger"])
+def test_remembered_repair_applies_to_previously_staged_merge_only(window, tmp_path, monkeypatch, native, mode):
+    source = _source(tmp_path, native=native)
+    original = source.read_bytes()
+    window._load_regular_files([str(source)], "Overlap test", prepare_destination=False)
+    window.settings.setValue(window.SETTING_SKIP_PIANO_OVERLAP_DIALOG, True)
+    window.settings.setValue(window.SETTING_PIANO_OVERLAP_MODE, "off")
+    monkeypatch.setattr(window, "_channel_merging_options_dialog", lambda _: -1)
+    monkeypatch.setattr(window, "_exec_child_dialog", lambda *_a, **_k: pytest.fail("Remembered behavior should not prompt"))
+    window.show_channel_merging_utility()
+    merged = Path(_item(window, source)["path"]).read_bytes()
+    assert merged != original
+
+    window.settings.setValue(window.SETTING_PIANO_OVERLAP_MODE, mode)
+    window.show_channel_merging_utility()
+
+    repaired = Path(_item(window, source)["path"]).read_bytes()
+    assert repaired != merged
+    assert intervals(convert_eseq_bytes_to_midi_bytes(repaired) if native else repaired)
+    assert source.read_bytes() == original
+    window.undo_last_staged_batch()
+    assert Path(_item(window, source)["path"]).read_bytes() == merged
 
 
 @pytest.mark.parametrize("inspector", [False, True])

@@ -104,6 +104,7 @@ class SaveWindow:
         self.pendingEdits = {path: f"Title {index}" for index, path in enumerate(paths, start=1)}
         self.pendingRegularConversions = {}
         self.pendingRegularRenames = {}
+        self.pendingRegularCatalogDeletes = {}
         self.pendingRegularOrderKeyEdits = {}
         self.pendingGeneratePianodir = outputs and eseq
         self.listedFileInfo = {

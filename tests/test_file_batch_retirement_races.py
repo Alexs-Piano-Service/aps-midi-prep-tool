@@ -31,6 +31,8 @@ def test_replacement_after_final_check_survives_retirement(
             contender.symlink_to(external)
         except OSError:
             pytest.skip("Symbolic links are unavailable")
+        if not contender.is_symlink():
+            pytest.skip("This environment did not create the requested symbolic link")
     external_info = contender.lstat()
     injected = False
 

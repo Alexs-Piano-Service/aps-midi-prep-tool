@@ -10,6 +10,10 @@ import xml.etree.ElementTree as ET
 
 
 ROOT = Path(__file__).resolve().parents[1]
+CHANGELOG_HEADING_RE = re.compile(
+    r"^## \[(?P<version>[^\]\n]+)\](?: \((?P<name>[^()\n]+)\))?(?: - (?P<status>.+))?$",
+    re.MULTILINE,
+)
 
 
 class ReleaseMetadataError(ValueError):
@@ -46,14 +50,15 @@ def validate_release_metadata(root=ROOT, *, tag=None, require_ready=False):
         if date.fromisoformat(appstream_date) > date.today():
             raise ReleaseMetadataError("AppStream build date cannot be in the future.")
         label = "Current" if ready else "Development"
-        if not re.search(rf"^{label} version: `{re.escape(version)}`$", readme, re.MULTILINE):
+        if not re.search(rf"^{label} version: `{re.escape(version)}`(?: \([^()\n]+\))?$", readme, re.MULTILINE):
             raise ReleaseMetadataError("README version/status does not match release metadata.")
         if ready and re.search(
             rf"Development version:|changes planned for {re.escape(version)}(?!\d|\.\d)",
             readme,
         ):
             raise ReleaseMetadataError("Remove development wording from the released README.")
-        headings = re.findall(r"^## \[([^]]+)\](?: - (.+))?$", changelog, re.MULTILINE)
+        headings = [(match["version"], match["status"])
+                    for match in CHANGELOG_HEADING_RE.finditer(changelog)]
         expected = (version, release_date if ready else "Unreleased")
         if not headings or headings[0] != expected or sum(v == version for v, _ in headings) != 1:
             raise ReleaseMetadataError("Consolidate the current changelog under its matching version and date/status.")

@@ -162,14 +162,18 @@ def merge_eseq_channels_to_channel0_bytes(eseq_bytes, filename="", *, overlap_mo
         (tick, index, raw) for tick, index, _order, raw in merge_events
         if index not in pedal_reset_indexes
     ]
-    if _is_canonical_channel_merge(0, [{"original_events": canonical_events}]):
+    canonical = _is_canonical_channel_merge(0, [{"original_events": canonical_events}])
+    if canonical and overlap_mode == "off" and overlap_handler is None:
         return eseq_bytes, False
 
     end_index = len(tokens) - 1 if tokens and tokens[-1] == b"\xF2" else len(tokens)
-    merge_events, = resolve_note_overlaps(
+    repaired_events, = resolve_note_overlaps(
         [(merge_events, (end_tick, end_index, 0, b""), False)],
         overlap_mode, overlap_handler,
     )
+    if canonical and repaired_events == merge_events:
+        return eseq_bytes, False
+    merge_events = repaired_events
     merged, _changed, has_notes = _merge_track_events(merge_events)
     replacements = defaultdict(bytearray)
     prefixes = defaultdict(bytearray)

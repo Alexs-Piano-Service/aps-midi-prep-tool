@@ -36,12 +36,12 @@ class WrappedProgressLabel(QLabel):
 
 
 class FixedProgressLabel(QLabel):
-    """Reserve four readable status lines without changing dialog geometry."""
+    """Reserve readable status lines without changing dialog geometry."""
 
-    def __init__(self, dialog, text_width):
+    def __init__(self, dialog, text_width, *, line_count=4):
         super().__init__(dialog)
         self._text_width = text_width
-        self._line_count = 4
+        self._line_count = line_count
         self.setTextFormat(Qt.PlainText)
         self.setAlignment(Qt.AlignLeft | Qt.AlignVCenter)
         self.setFixedHeight(self.fontMetrics().lineSpacing() * self._line_count)

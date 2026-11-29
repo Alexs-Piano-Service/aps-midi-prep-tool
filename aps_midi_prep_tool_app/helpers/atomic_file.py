@@ -1,11 +1,13 @@
 """Write a complete, checked file before replacing its destination."""
 
+import ctypes
 import errno
 import hashlib
 import json
 import os
 import shutil
 import stat
+import sys
 import tempfile
 from dataclasses import dataclass, replace
 
@@ -157,19 +159,46 @@ class FilePublicationCleanupError(OSError):
         )
 
 
+def _rename_noreplace(source, destination):
+    """Move a private stage atomically, refusing any existing destination.
+
+    Plain POSIX rename replaces an existing name and is never a safe fallback
+    here. A missing libc entry point, older kernel, or unsupported filesystem
+    must leave recovery to the caller instead.
+    """
+    if sys.platform != "linux":
+        raise OSError(errno.ENOSYS, "Atomic exclusive rename is unavailable")
+    try:
+        renameat2 = ctypes.CDLL(None, use_errno=True).renameat2
+    except AttributeError:
+        raise OSError(errno.ENOSYS, "Atomic exclusive rename is unavailable") from None
+    renameat2.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_int,
+                         ctypes.c_char_p, ctypes.c_uint]
+    renameat2.restype = ctypes.c_int
+    # AT_FDCWD = -100; RENAME_NOREPLACE = 1. Using libc avoids architecture-
+    # specific syscall numbers, and never retries without the no-replace flag.
+    if renameat2(-100, os.fsencode(source), -100, os.fsencode(destination), 1):
+        code = ctypes.get_errno()
+        raise OSError(code, os.strerror(code), os.fsdecode(source), None,
+                      os.fsdecode(destination))
+
+
 def publish_new_file(staged_path, destination, *, check_cancel=None, published_callback=None,
-                     allow_copy=True):
+                     allow_copy=True, consume_staged=False):
     """Publish an already-verified file without replacing an existing path.
 
     A hard link publishes atomically where supported. FAT/exFAT and other
     filesystems without links use an exclusive streaming copy and readback
     verification. Failure removes only the partial file created by this call;
-    the staged source always remains available to its caller. ``check_cancel``
+    the staged source remains available to its caller. ``check_cancel``
     takes no arguments and may raise the caller's cancellation exception.
     ``published_callback`` receives a ``PublishedFile`` receipt before the
     final cancellation check, allowing a caller to roll back a larger set.
     ``allow_copy=False`` requires atomic publication and refuses a streaming
     fallback, which is necessary when restoring files during rollback.
+    In that mode, ``consume_staged=True`` also permits Linux's atomic exclusive
+    rename when links are unavailable. Only private, disposable stages may
+    opt in: a successful rename consumes the staged path.
     """
     def check():
         if check_cancel is not None:
@@ -179,8 +208,8 @@ def publish_new_file(staged_path, destination, *, check_cancel=None, published_c
     parent_identity = _parent_identity(destination)
     receipt = None
     if published_callback is not None:
-        # For hard links the stage is the created inode. Fingerprint it before
-        # linking so a later edit/replacement cannot be adopted as our output.
+        # For links and renames the stage is the created inode. Fingerprint it
+        # first so a later edit/replacement cannot be adopted as our output.
         with open(staged_path, "rb") as source:
             source_stat = os.fstat(source.fileno())
             digest = hashlib.sha256()
@@ -206,6 +235,20 @@ def publish_new_file(staged_path, destination, *, check_cancel=None, published_c
         if exc.errno not in unsupported:
             raise
         if not allow_copy:
+            if consume_staged:
+                check()
+                _check_parent(destination, parent_identity)
+                try:
+                    _rename_noreplace(staged_path, destination)
+                except OSError as rename_error:
+                    if rename_error.errno not in unsupported | {errno.EINVAL}:
+                        raise
+                    exc = rename_error
+                else:
+                    if published_callback is not None:
+                        published_callback(receipt)
+                        check()
+                    return
             raise OSError("Atomic exclusive publication is unavailable; recovery files were kept.") from exc
     else:
         if published_callback is not None:
@@ -376,7 +419,7 @@ def atomic_write_bytes(dest_path, payload, *, validate=None, replace_existing=Tr
                 published_callback(receipt)
         else:
             publish_new_file(temp_path, dest_path, published_callback=published_callback,
-                             allow_copy=allow_copy)
+                             allow_copy=allow_copy, consume_staged=True)
     finally:
         try:
             os.unlink(temp_path)

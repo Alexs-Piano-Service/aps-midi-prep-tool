@@ -89,6 +89,7 @@ def _assert_row(window, language, image_mode, state, state_tooltip):
     assert cells[3].text() == "PIANODIR.FIL"
     assert cells[6].text() == "DIR"
     assert cells[4].text() == translate_text(state, language)
+    assert cells[4].font().italic()
     expected_tooltips = {
         0: "{filename} is maintained automatically.",
         2: "{filename} is maintained automatically.",

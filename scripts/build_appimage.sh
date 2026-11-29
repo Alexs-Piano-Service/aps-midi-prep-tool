@@ -422,7 +422,7 @@ import sys
 artifact, report_path, evidence_path = map(Path, sys.argv[1:4])
 report = json.loads(report_path.read_text(encoding="utf-8"))
 identity = json.loads(Path(sys.argv[5]).read_text(encoding="utf-8"))
-required = {"ui", "img", "image_source_changes", "hfe", "mp3", "smart_pianosoft"}
+required = {"ui", "img", "disk_loading", "image_source_changes", "hfe", "mp3", "smart_pianosoft"}
 if (report.get("status") != "passed" or report.get("frozen") is not True
         or report.get("schema_version") != 1 or report.get("platform") != "linux"
         or report.get("app_version") != sys.argv[4]

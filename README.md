@@ -21,13 +21,14 @@
   · <a href="CHANGELOG.md">Changelog</a>
 </p>
 
-Development version: `0.9.0`
+Development version: `0.9.1` (Ankylosaurus)
 
-The 0.9.x branch is unreleased development focused exclusively on bug fixes,
-reliability, and polish in preparation for a stable 1.0 release. No major feature
-additions are planned for this branch, and 1.0 has no scheduled release date.
+This checkout is the 0.9.1 (Ankylosaurus) release candidate. The 0.9.x (Ankylosaurus)
+branch focuses on bug fixes, reliability, and polish in preparation for a stable
+1.0 release. No major feature additions are planned for this branch, and 1.0 has no
+scheduled release date.
 
-See the [v0.8.9 release notes](https://github.com/Alexs-Piano-Service/aps-midi-prep-tool/releases/tag/v0.8.9)
+See the [v0.9.0 (Ankylosaurus) release notes](https://github.com/Alexs-Piano-Service/aps-midi-prep-tool/releases/tag/v0.9.0)
 for downloads and shipped features.
 
 APS MIDI Prep Tool is a desktop app for Yamaha Disklavier and other legacy
@@ -41,19 +42,20 @@ holds the contents of a floppy disk.
    for Windows or Linux and open the app. Packaged releases do not require Python.
    See [installation and first use](docs/getting-started.md) for help choosing and
    opening a package.
-2. Choose **Open MIDI Folder** for MIDI or E-SEQ songs, **Open Image** for a disk
-   image, or **Disk → Read Floppy...** for a physical disk.
-3. Choose **Preparing for...**, select your piano and delivery method, review the
-   proposed settings, then choose **Apply and Prepare**.
+2. Start with **Preparing for...** above the song list. Select your piano and
+   delivery method, then choose **Apply**. The app sets the format and preparation
+   defaults for the songs you open.
+3. Use the **Read Floppy** button for a physical disk, **Open Image** for an
+   IMG/HFE image, or **Open MIDI Folder** for a folder of songs. You can also drag
+   individual songs into the list.
 4. Review titles, filenames, and conversions with **Edit → Review Changes...**.
    Use **Edit → Undo** (**Ctrl+Z**) to reverse the latest staged change.
-5. Choose **Save As** and a new folder to export copies, or **Save As Image** to
-   create an IMG/HFE image. Check the result on your player.
+5. Use the **Save As** button to export copies to a new folder, or **Save As Image**
+   to create an IMG/HFE image. Check the result on your player.
 
 Edits in the song list wait until you save. **Save** updates the current source
 where supported; **Save As** exports copies. For a first attempt, choose a new
-output folder. Before editing an irreplaceable floppy, make a copy with
-**Disk → Create Image from Floppy...**.
+output folder.
 
 ## Find the right guide
 
@@ -81,7 +83,8 @@ remaining space, then export songs to a folder or ZIP.
 
 For damaged disks, image repair, partial captures, and bulk extraction, follow
 the [recovery guide](docs/disk-recovery.md). Boot-sector repair changes the
-selected image in place; enable its backup option to keep the original.
+selected image in place. HFE repairs always keep the original container in a
+backup; enable the backup option to retain original raw images too.
 
 ## Convert and organize your music
 

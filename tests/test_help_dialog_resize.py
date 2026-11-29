@@ -192,7 +192,10 @@ def test_bug_report_main_form_labels_wrap_with_wide_native_metrics(
             _resize(dialog, size)
             assert caption.wordWrap()
             assert caption.height() >= caption.heightForWidth(caption.width())
-        assert caption.height() >= 2 * caption.fontMetrics().height()
+        # Native fonts can have line spacing smaller than their height (for
+        # example, two correctly laid-out Windows lines occupy 51, not 52 px).
+        assert caption.fontMetrics().horizontalAdvance(caption.text()) > caption.width()
+        assert caption.heightForWidth(caption.width()) > caption.heightForWidth(2000)
 
     _run_dialog(window, monkeypatch, "show_bug_report_dialog", exercise)
 
@@ -222,7 +225,8 @@ def test_bug_report_questions_use_available_width_and_wrap_with_wide_metrics(
             assert question.width() == field.width()
             assert question.geometry().bottom() < field.geometry().top()
             assert question.fontMetrics().horizontalAdvance(question.text()) > question.width()
-            assert question.height() >= 2 * question.fontMetrics().height()
+            assert question.height() >= question.heightForWidth(question.width())
+            assert question.heightForWidth(question.width()) > question.heightForWidth(4000)
 
     _run_dialog(window, monkeypatch, "show_bug_report_dialog", exercise)
 

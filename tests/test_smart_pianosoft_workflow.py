@@ -458,6 +458,63 @@ def test_cd_track_order_is_only_a_hint_and_ambiguous_fallback_is_rejected(tmp_pa
 
 
 @pytest.mark.parametrize("output_format", ["encoded_wav", "midi_mp3"])
+@pytest.mark.parametrize("ambiguous_number", [1, 2])
+def test_unresolved_cd_candidate_blocks_otherwise_unique_match(
+        tmp_path, album_files, monkeypatch, output_format, ambiguous_number):
+    from aps_midi_prep_tool_app import smart_pianosoft_sync as sync
+
+    if output_format == "midi_mp3" and not audio_tools.find_lame_command():
+        pytest.skip("LAME is unavailable")
+    source, audio, pcm = album_files
+    album = _scan(tmp_path, source)
+    metadata = album.tracks[0].metadata
+    repeated = pcm.copy()
+    repeated[4 * 44100:8 * 44100] = pcm[:4 * 44100]
+    ambiguous = tmp_path / "repeated-intro.wav"
+    _wav(ambiguous, repeated)
+    # Keep both original anchors, but add a competing intro inside the head
+    # search window. This is a plausible recording, not a fingerprint mismatch.
+    with wave.open(str(ambiguous), "rb") as recording:
+        for fingerprint in (metadata.head, metadata.tail):
+            _position, score = sync._match(recording, fingerprint, .25, None)
+            assert score > .9999
+    with pytest.raises(sync.SynchronizationError, match="ambiguous") as ambiguity:
+        sync.synchronize(metadata, ambiguous)
+    assert not isinstance(ambiguity.value, sync.FingerprintMismatch)
+    assert sync.synchronize(metadata, audio).confidence > .9999
+
+    toc = (media.CDTrack(1, 0, 1050), media.CDTrack(2, 1050, 1050))
+    monkeypatch.setattr(media, "read_cd_toc", lambda *_a, **_kw: toc)
+    monkeypatch.setattr(media, "rip_cd_track", lambda device, track, path, **kw:
+                        shutil.copyfile(ambiguous if track.number == ambiguous_number else audio, path))
+    updates = []
+    with pytest.raises(AlbumBuildError, match="Pair the correct WAV or MP3") as caught:
+        prepare_album(album, tmp_path, cd_device="fake-cd", output_format=output_format,
+                      progress=updates.append)
+
+    folder = caught.value.output_directory
+    report = json.loads((folder / "manifest.json").read_text())
+    assert report["status"] == "failed"
+    assert "ambiguous" in report["error"]
+    assert f"CD{ambiguous_number:02d}.wav" in report["error"]
+    assert not report["tracks"]
+    delivery = folder / ("Disklavier" if output_format == "encoded_wav" else "ENSPIRE")
+    assert not list(delivery.iterdir())
+    assert not any(update["phase"] in {"encode", "export_pairs", "complete"} for update in updates)
+    for number in (1, 2):
+        original = ambiguous if number == ambiguous_number else audio
+        assert (folder / f"WAV/CD{number:02d}.wav").read_bytes() == original.read_bytes()
+
+    # An explicit, verified pairing resolves the competing recording without
+    # changing fingerprints or weakening the synchronization requirements.
+    result = prepare_album(album, tmp_path, cd_device="fake-cd", audio_paths={1: audio},
+                           output_format=output_format)
+    resolved = json.loads((result / "manifest.json").read_text())
+    assert resolved["status"] == "complete"
+    assert resolved["tracks"][0]["audio"] == "WAV/Paired01.wav"
+
+
+@pytest.mark.parametrize("output_format", ["encoded_wav", "midi_mp3"])
 @pytest.mark.parametrize("cd_reference", [False, True])
 def test_missing_middle_cd_song_does_not_shift_later_floppy_pairings(tmp_path, monkeypatch, output_format, cd_reference):
     """Four floppy performances match CD 1, 3, 4, 5 using real fingerprints."""
@@ -573,7 +630,7 @@ def test_cd_progress_counts_audio_bytes_across_unequal_nonconsecutive_tracks(
 
     def match(metadata, path, **kwargs):
         if path.name == "CD01.wav":
-            raise sync.SynchronizationError("Not this recording")
+            raise sync.FingerprintMismatch("Not this recording")
         return sync.Alignment(0, 1, .99, .99, .99)
 
     monkeypatch.setattr(media, "rip_cd_track", rip)
@@ -843,7 +900,7 @@ def test_used_cd_track_does_not_hide_an_ambiguous_later_song(tmp_path, album_fil
         # The first MIDI uniquely matches CD01. The second matches both CD01
         # and its catalog-number hint, CD02. Using CD01 cannot erase ambiguity.
         if note == 60 and Path(path).name == "CD02.wav":
-            raise sync.SynchronizationError("Not this recording")
+            raise sync.FingerprintMismatch("Not this recording")
         return sync.Alignment(0, 1, 1, 1, 1)
 
     monkeypatch.setattr(sync, "synchronize", match)

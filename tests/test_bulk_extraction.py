@@ -43,7 +43,9 @@ class FakeImageSession:
         return ImageListing(entries=entries, free_space=0, cluster_size=1024)
 
     def extract_file(self, image_path):
-        output_path = self.temp_directory / image_path.replace("/", "_")
+        # Real extraction prefixes scratch names, so disk entries such as
+        # CON.MID never become reserved device filenames on the host.
+        output_path = self.temp_directory / ("extracted_" + image_path.replace("/", "_"))
         output_path.write_bytes(self.files[image_path])
         return os.fspath(output_path)
 
@@ -690,6 +692,8 @@ def test_resume_does_not_follow_output_symlinks(tmp_path):
         actual.symlink_to(outside)
     except OSError:
         pytest.skip("Creating symlinks is unsupported")
+    if not actual.is_symlink():
+        pytest.skip("The filesystem did not create a symlink (for example, Wine without symlink support)")
 
     result = bulk_extract_images(source, output, job_record_path=checkpoint, resume=True, session_loader=loader)
 

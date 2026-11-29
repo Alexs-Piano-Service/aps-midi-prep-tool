@@ -12,6 +12,7 @@ from PySide6.QtCore import QEvent, QObject, Qt
 from PySide6.QtWidgets import QLabel, QTableWidgetItem
 
 from .localized_dialogs import QMessageBox
+from .catalog_table import is_yamaha_catalog_row
 from .message_catalog import tr
 from .pending_changes_dialog import PendingChangesDialog
 from .preparation_profiles import PREPARATION_SETTING_KEYS
@@ -24,11 +25,12 @@ from .smart_pianosoft import smart_pianosoft_catalog_from_session
 
 _STATE_FIELDS = (
     "pendingEdits", "pendingRegularConversions", "pendingRegularRenames",
-    "pendingRegularOrderKeyEdits", "pendingYamahaCatalogPayloads", "listedFileInfo", "regularEseqMode",
+    "pendingRegularOrderKeyEdits", "pendingYamahaCatalogPayloads", "pendingRegularCatalogDeletes", "listedFileInfo", "regularEseqMode",
+    "pendingRegularCatalogOmissions", "pendingImageCatalogOmissions",
     "regularEseqVariant", "regularHasPianodir", "regularPianodirPopulated",
     "regularPianodirSourcePath", "loadedRegularEseqPaths", "loadedRegularPianodirMetadata",
     "regularTitlesLikelyCentered",
-    "pendingImageRenames", "pendingImageTitleEdits", "pendingImageDeletes",
+    "pendingImageRenames", "pendingImageTitleEdits", "pendingImageDeletes", "pendingImageCatalogRemovals",
     "pendingImageAdditions", "pendingImageReplacements", "pendingImageExportFilenames",
     "pendingSmartPianoSoftTitleEdits", "pendingSmartPianoSoftCatalogReplacement",
     "imageFileInfo", "imageEseqMode", "imageEseqVariant", "imageHasPianodir",
@@ -216,6 +218,7 @@ class PendingChangesMixin:
             or current_metadata != metadata
             or getattr(self, "pendingSmartPianoSoftCatalogReplacement", "")
             or getattr(self, "pendingYamahaCatalogPayloads", {})
+            or getattr(self, "pendingRegularCatalogDeletes", {})
         )
 
     def _can_undo_all_staged_changes(self):
@@ -225,10 +228,13 @@ class PendingChangesMixin:
 
     def _staged_signature(self):
         state = {key: copy.deepcopy(getattr(self, key)) for key in _STATE_FIELDS if hasattr(self, key)}
+        # Catalog additions/removals live in state above. Their derived status
+        # text and position under title sorting are presentation, not edits.
         rows = tuple(
             tuple(self.table.item(row, col).text() if self.table.item(row, col) else ""
                   for col in (1, 3, 4, 6))
             for row in range(self.table.rowCount())
+            if not is_yamaha_catalog_row(self, row)
         )
         settings = {key: (self.settings.contains(key), self.settings.value(key))
                     for key in PREPARATION_SETTING_KEYS}
@@ -246,6 +252,7 @@ class PendingChangesMixin:
         copies = {}
         material_paths = list(getattr(self, "pendingImageAdditions", {}).values())
         material_paths += list(getattr(self, "pendingImageReplacements", {}).values())
+        material_paths += list(getattr(self, "pendingImageCatalogRemovals", {}).values())
         material_paths += [item.get("temp_path") for item in getattr(self, "pendingRegularConversions", {}).values()]
         material_paths.append(getattr(self, "pendingSmartPianoSoftCatalogReplacement", ""))
         try:
@@ -257,6 +264,10 @@ class PendingChangesMixin:
         except Exception:
             assets.cleanup()
             raise
+        row_identities = {
+            row: self.table.item(row, 1).data(PREPARATION_ID_ROLE)
+            for row in range(self.table.rowCount()) if self.table.item(row, 1) is not None
+        }
         return {
             "signature": signature, "state": signature[0], "assets": assets, "copies": copies,
             "settings": signature[4],
@@ -270,6 +281,12 @@ class PendingChangesMixin:
             "rows": [[QTableWidgetItem(self.table.item(row, col)) if self.table.item(row, col) is not None else None
                       for col in range(self.table.columnCount())]
                      for row in range(self.table.rowCount())],
+            "table_selection": [(row_identities.get(item.row()), item.column())
+                                for item in self.table.selectedItems()],
+            "table_current_cell": (row_identities.get(self.table.currentRow()), self.table.currentColumn()),
+            "table_sort": (self.table.isSortingEnabled(),
+                           self.table.horizontalHeader().sortIndicatorSection(),
+                           self.table.horizontalHeader().sortIndicatorOrder()),
             "album": self.imagePianodirTitleEdit.text(),
             "catalog": self.imagePianodirCatalogEdit.text(),
             "preparation_layer": getattr(self, "_preparation_layer", None) if include_preparation_layer else None,
@@ -471,7 +488,7 @@ class PendingChangesMixin:
         previous_depth = getattr(self, "_staging_depth", 0)
         state = copy.deepcopy(snapshot["state"])
         copies = snapshot["copies"]
-        for field in ("pendingImageAdditions", "pendingImageReplacements"):
+        for field in ("pendingImageAdditions", "pendingImageReplacements", "pendingImageCatalogRemovals"):
             if field in state:
                 state[field] = {key: copies.get(path, path) for key, path in state[field].items()}
         for item in state.get("pendingRegularConversions", {}).values():
@@ -499,6 +516,22 @@ class PendingChangesMixin:
             self.imagePianodirCatalogEdit.setText(snapshot["catalog"])
             self._restored_staging_assets.append(snapshot["assets"])
             self._refresh_after_pending_restore()
+            if "table_current_cell" in snapshot:
+                rows_by_identity = {
+                    self.table.item(row, 1).data(PREPARATION_ID_ROLE): row
+                    for row in range(self.table.rowCount()) if self.table.item(row, 1) is not None
+                }
+                identity, column = snapshot["table_current_cell"]
+                self.table.setCurrentCell(rows_by_identity.get(identity, -1), column)
+                self.table.clearSelection()
+                for identity, column in snapshot.get("table_selection", ()):
+                    item = self.table.item(rows_by_identity.get(identity, -1), column)
+                    if item is not None:
+                        item.setSelected(True)
+            if "table_sort" in snapshot:
+                enabled, column, order = snapshot["table_sort"]
+                self.table.horizontalHeader().setSortIndicator(column, order)
+                self.table.setSortingEnabled(enabled)
         finally:
             self._staging_depth = previous_depth
         self._refresh_pending_changes_ui()
@@ -547,9 +580,14 @@ class PendingChangesMixin:
             refresh_overlap()
         if not getattr(self, "_pending_review_initialized", False):
             return
+        schedule_catalogs = getattr(self, "_schedule_catalog_table_refresh", None)
+        if callable(schedule_catalogs):
+            schedule_catalogs()
         count = len(self._pending_song_paths())
         label = self._pending_text("count", count=count) if count else self._pending_text("none")
-        if getattr(self, "pendingGeneratePianodir", False) or getattr(self, "pendingDeletePianodir", False):
+        if (getattr(self, "pendingGeneratePianodir", False) or getattr(self, "pendingDeletePianodir", False)
+                or getattr(self, "pendingRegularCatalogDeletes", {})
+                or getattr(self, "pendingImageCatalogRemovals", {})):
             label += " — " + self._pending_text("catalog")
         can_undo = self._can_undo_staged_changes()
         busy = (bool(getattr(self, "_staging_depth", 0)) or

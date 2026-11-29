@@ -123,7 +123,10 @@ def export_midi_mp3(events, audio_path, output_stem, *, midi_offset_seconds=0.0,
     """Apply the shared timing map and publish a complete MIDI/MP3 pair.
 
     ``events`` are ordered (absolute seconds, complete MIDI bytes) tuples or
-    objects with ``time_seconds`` and ``data``. Every musical event receives
+    objects with ``time_seconds`` and ``data``, for one MIDI destination.
+    Source MIDI parsers must validate track-local port routing before reducing
+    it to these wire events; this Disklavier delivery format cannot preserve
+    independent MIDI ports. Every musical event receives
     the same affine timing map. A sample-aligned shared lead-in protects
     negative mapped events without dropping or clamping notes/controllers.
     Live clock, transport and active-sensing messages are omitted and counted;

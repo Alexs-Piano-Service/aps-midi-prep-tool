@@ -45,27 +45,34 @@ ONBOARDING_PAGES = (
     ("Save Safely", "safe"),
 )
 
-# @ prefixes identify catalog message IDs; other items are translated labels.
+# @ prefixes identify catalog message IDs; other items are translated control
+# labels. Prefer main-window buttons; use menu paths for tools without one.
 ONBOARDING_MENU_PATHS = {
     "next": ("Next",),
-    "read": ("Disk", "Read Floppy..."),
-    "open_image": ("File", "Open", "Open Image..."),
-    "save": ("File", "Save"),
-    "save_as": ("File", "Save As..."),
-    "save_image": ("File", "Save As Image..."),
+    "preparing": ("Preparing for...",),
+    "apply": ("Apply",),
+    "read": ("Read Floppy",),
+    "open_image": ("Open Image",),
+    "open_folder": ("Open MIDI Folder",),
+    "save": ("Save",),
+    "save_as": ("Save As",),
+    "save_image": ("Save As Image",),
     "bulk": ("Utilities", "@bulk.action"),
     "builder": ("Utilities", "@emulator.action"),
+    "build": ("@emulator.create",),
+    "build_reviewed": ("Build Reviewed Output",),
     "folders": ("One album per folder",),
     "fill": ("Fill disks automatically",),
     "song_lists": ("@emulator.include_song_lists",),
     "format": ("Disk", "Format Floppy Disk..."),
-    "write_image": ("Disk", "Write Current Image to Floppy..."),
-    "eseq_midi": ("Utilities", "Convert", "Convert All E-SEQ to MIDI"),
-    "midi_eseq": ("Utilities", "Convert", "Convert All MIDI to E-SEQ"),
+    "floppy_delivery": ("Original floppy drive",),
+    "nalbantov_delivery": ("Nalbantov",),
+    "midi_export": ("Standard MIDI export / modern playback",),
+    "custom": ("Custom",),
     "title_column": ("Title",),
-    "smf": ("Utilities", "Convert", "Convert All SMF1 to SMF0"),
-    "write_protect": ("File", "Write Protection", "Write-Protect Original"),
-    "backups": ("File", "Save Options", "Back up before Saving"),
+    "smf": ("SMF1 -> SMF0",),
+    "write_protect": ("File", "Write-Protect Original"),
+    "backups": ("Back up before saving",),
 }
 
 
@@ -75,7 +82,7 @@ def onboarding_text(message_id, language_code, **fields):
 
 
 def build_onboarding_pages(language_code):
-    """Render translated prose with the same menu labels shown in the app."""
+    """Render translated prose with the same control labels shown in the app."""
     language_code = normalize_language_code(language_code)
     menu_fields = {}
     for name, labels in ONBOARDING_MENU_PATHS.items():
@@ -137,6 +144,32 @@ def _workflow_page(body_html, body_font_stack, notice_text=""):
     return page
 
 
+class _WorkflowStack(QStackedWidget):
+    """Fit wrapped instructions to their actual width after layout."""
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.currentChanged.connect(self._fit_current_page)
+
+    def _fit_current_page(self, *_):
+        page = self.currentWidget()
+        if page is None or not self.isVisible():
+            return
+        height = page.heightForWidth(self.contentsRect().width())
+        if height < 0:
+            height = page.sizeHint().height()
+        if self.minimumHeight() != height or self.maximumHeight() != height:
+            self.setFixedHeight(height)
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        self._fit_current_page()
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        self._fit_current_page()
+
+
 def show_first_time_dialog(app_icon: QIcon | None = None, parent=None, *, force_show=False):
     settings = QSettings(SETTINGS_ORG, SETTINGS_APP)
     language_code = _settings_language_code(settings)
@@ -182,7 +215,7 @@ def show_first_time_dialog(app_icon: QIcon | None = None, parent=None, *, force_
         selector_layout.addWidget(workflow_selector, stretch=1)
         layout.addLayout(selector_layout)
 
-        page_stack = QStackedWidget(dialog)
+        page_stack = _WorkflowStack(dialog)
         page_stack.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
         for _, page_html in pages:
             page_stack.addWidget(
@@ -198,9 +231,9 @@ def show_first_time_dialog(app_icon: QIcon | None = None, parent=None, *, force_
         # block the existing file pickers or preparation dialog.
         launch_layout = QHBoxLayout()
         launch_actions = (
-            ("Read Floppy...", "load_floppy_drive"),
             ("Preparing for...", "choose_preparation_profile"),
-            ("Edit Titles", "browse_directory"),
+            ("Read Floppy", "load_floppy_drive"),
+            ("Open MIDI Folder", "browse_directory"),
         )
         for label, method_name in launch_actions:
             callback = getattr(parent, method_name, None)
@@ -236,9 +269,6 @@ def show_first_time_dialog(app_icon: QIcon | None = None, parent=None, *, force_
         def set_page(index):
             index = max(0, min(index, len(pages) - 1))
             page_stack.setCurrentIndex(index)
-            current_page = page_stack.currentWidget()
-            if current_page is not None:
-                page_stack.setFixedHeight(current_page.sizeHint().height())
             if workflow_selector.currentIndex() != index:
                 workflow_selector.setCurrentIndex(index)
             back_button.setEnabled(index > 0)

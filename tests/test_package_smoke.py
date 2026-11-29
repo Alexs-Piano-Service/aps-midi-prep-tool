@@ -33,6 +33,73 @@ def _invoke(tmp_path, *args, code=None):
     )
 
 
+@pytest.fixture
+def appimage_acceptance_report(tmp_path):
+    artifact = tmp_path / "APSMidiPrepTool-1.2.3-x86_64.AppImage"
+    artifact.write_bytes(b"packaged application")
+    identity = {"commit": "a" * 40, "dirty": False,
+                "package_kind": "linux-appimage", "architecture": "x86_64"}
+    binary_directory = tmp_path / "AppDir" / "usr" / "bin"
+    report = {
+        "status": "passed", "frozen": True, "schema_version": 1,
+        "platform": "linux", "app_version": "1.2.3", "build_identity": identity,
+        "executable": str(binary_directory / "APSMidiPrepTool"),
+        "cases": {name: {"status": "passed"} for name in package_smoke.CASE_NAMES},
+    }
+    for case, tool in (("image_source_changes", "mcopy"), ("hfe", "greaseweazle"),
+                       ("mp3", "lame")):
+        report["cases"][case][tool] = str(binary_directory / tool)
+    return artifact, identity, report
+
+
+def _validate_appimage_acceptance(tmp_path, artifact, identity, report):
+    # Execute the real build's report validator without rebuilding an AppImage.
+    # This catches an older binary reporting success without every current case.
+    script = (ROOT / "scripts/build_appimage.sh").read_text(encoding="utf-8")
+    validator = script.split('python3 - "$APPIMAGE_PATH" "$SMOKE_RESULTS/package-smoke.json"', 1)[1]
+    validator = validator.split("<<'PY'\n", 1)[1].split("\nPY\n", 1)[0]
+    report_path = tmp_path / "package-smoke.json"
+    report_path.write_text(json.dumps(report), encoding="utf-8")
+    identity_path = tmp_path / "build-info.json"
+    identity_path.write_text(json.dumps(identity), encoding="utf-8")
+    evidence_path = tmp_path / "appimage-acceptance.json"
+    completed = subprocess.run(
+        [sys.executable, "-c", validator, str(artifact), str(report_path),
+         str(evidence_path), "1.2.3", str(identity_path)],
+        capture_output=True, text=True, timeout=15,
+    )
+    return completed, evidence_path
+
+
+def test_appimage_build_accepts_complete_report_and_records_artifact_hash(tmp_path, appimage_acceptance_report):
+    artifact, identity, report = appimage_acceptance_report
+
+    completed, evidence_path = _validate_appimage_acceptance(tmp_path, artifact, identity, report)
+
+    assert completed.returncode == 0, completed.stderr
+    evidence = json.loads(evidence_path.read_text(encoding="utf-8"))
+    assert evidence["sha256"] == hashlib.sha256(artifact.read_bytes()).hexdigest()
+    assert evidence["checks"] == report["cases"]
+    assert evidence["build_identity"] == identity
+    assert evidence["clean_machine"] is False
+
+
+@pytest.mark.parametrize("case", package_smoke.CASE_NAMES)
+@pytest.mark.parametrize("status", (None, "failed", "skipped"))
+def test_appimage_build_rejects_incomplete_case_evidence(tmp_path, appimage_acceptance_report, case, status):
+    artifact, identity, report = appimage_acceptance_report
+    if status is None:
+        del report["cases"][case]
+    else:
+        report["cases"][case]["status"] = status
+
+    completed, evidence_path = _validate_appimage_acceptance(tmp_path, artifact, identity, report)
+
+    assert completed.returncode != 0
+    assert "AppImage acceptance report is incomplete or failed" in completed.stderr
+    assert not evidence_path.exists()
+
+
 def test_real_app_smoke_exercises_all_released_workflows(tmp_path):
     _require_tools((*IMAGE_TOOLS, "lame", "gw"))
     results = tmp_path / "new results é"

@@ -269,27 +269,31 @@ def test_success_waits_for_worker_cleanup_even_when_report_runs_nested_loop(
     assert offers == [(session, None, True)]
 
 
-@pytest.mark.parametrize("capture_ext", ["hfe", "scp"])
-@pytest.mark.parametrize("finish_stage,outcome", [
-    ("report", "saved"),
-    ("question", "saved"),
-    ("picker", "saved"),
-    ("export", "saved"),
-    ("complete", "saved"),
-    ("after", "saved"),
-    ("question", "declined"),
-    ("after", "declined"),
-    ("question", "cancelled"),
-    ("picker", "cancelled"),
-    ("export", "failed"),
-    ("error", "failed"),
-])
+@pytest.mark.parametrize("capture_ext,finish_stage,outcome", [
+    (capture_ext, finish_stage, outcome)
+    for capture_ext in ("hfe", "scp")
+    for finish_stage, outcome in (
+        ("report", "saved"),
+        ("question", "saved"),
+        ("picker", "saved"),
+        ("export", "saved"),
+        ("complete", "saved"),
+        ("after", "saved"),
+        ("question", "declined"),
+        ("after", "declined"),
+        ("question", "cancelled"),
+        ("picker", "cancelled"),
+        ("export", "failed"),
+        ("error", "failed"),
+    )
+] + [("scp", "retry", "retried"), ("scp", "discard", "cancelled")])
 def test_capture_save_finishes_before_smart_pianosoft_offer(
     window, tmp_path, monkeypatch, capture_ext, finish_stage, outcome,
 ):
     _payloads, session = _load_local_snapshot(window, tmp_path, monkeypatch, source_kind="floppy_gw")
     listing = session.list_entries()
-    session.gw_source = SimpleNamespace(
+    session.gw_source = main_window.GreaseweazleFloppySource(
+        device_path="mock-device", disk_format=session.disk_format,
         drive="A", archival_quality=capture_ext == "scp", capture_output_ext=capture_ext,
     )
     capture_path = tmp_path / f"capture.{capture_ext}"
@@ -319,19 +323,26 @@ def test_capture_save_finishes_before_smart_pianosoft_offer(
         if title == "Save Greaseweazle Capture":
             stage("question")
             return QMessageBox.No if outcome == "declined" else QMessageBox.Yes
+        if title == window._lt("Discard capture?"):
+            stage("discard")
+            assert capture_path.read_bytes() == b"captured disk"
+            return QMessageBox.Yes
         assert title == window._t("sps.detected_title")
         calls.append("smart question")
         assert window.diskLoadWorker is None
         assert window.choose_button.isEnabled()
         return QMessageBox.Yes
 
-    def choose_path(*_args):
-        stage("picker")
-        return ("" if outcome == "cancelled" else str(tmp_path / f"saved.{capture_ext}")), ""
+    def choose_path(*_args, **kwargs):
+        assert kwargs["options"] == main_window.QFileDialog.DontConfirmOverwrite
+        retry = "error" in calls
+        stage("retry" if retry else "picker")
+        cancel = outcome == "cancelled" or (outcome == "failed" and retry)
+        return ("" if cancel else str(tmp_path / f"saved.{capture_ext}")), ""
 
     def export(*_args, **_kwargs):
         stage("export")
-        if outcome == "failed":
+        if outcome == "failed" or (outcome == "retried" and calls.count("export") == 1):
             raise OSError("Destination is unavailable")
 
     monkeypatch.setattr(window, "_show_greaseweazle_sector_reports", lambda reports: stage("report"))
@@ -363,8 +374,15 @@ def test_capture_save_finishes_before_smart_pianosoft_offer(
     expected = ["report", "question"]
     if outcome != "declined":
         expected.append("picker")
-    if outcome in {"saved", "failed"}:
+    if outcome in {"saved", "failed", "retried"}:
         expected.extend(["export", "complete" if outcome == "saved" else "error"])
+    if capture_ext == "scp":
+        if outcome == "failed":
+            expected.extend(["retry", "discard"])
+        elif outcome == "cancelled":
+            expected.append("discard")
+        elif outcome == "retried":
+            expected.extend(["retry", "export", "complete"])
     assert calls == expected + ["smart question", "smart dialog"]
     assert getattr(window, "_pending_yamaha_media_session", None) is None
 

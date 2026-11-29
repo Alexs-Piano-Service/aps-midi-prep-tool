@@ -153,7 +153,7 @@ continue to cover catalog reconstruction, retained recovery diagnostics, GUI
 shutdown decisions, and conversion logic. No automated test touches a physical
 drive. CI publishes the portable kit and separate JUnit results as artifacts.
 
-## 0.9.0 rerelease regression checks
+## 0.9.1 (Ankylosaurus) release regression checks
 
 Run these against both the final signed standalone EXE and the installed
 application as a standard user, with the installed shortcut starting in
@@ -170,11 +170,91 @@ Program Files. Retain asset hashes and package-smoke reports.
   bytes must remain available, an existing destination must stay intact, and
   selecting another folder must save without another physical read. Cancelling
   the file dialog must require explicit confirmation before discarding data.
+- Start an archival SCP read from **Read Floppy**, including recovery mode.
+  Saving the acquired SCP must happen before decoding. An unsupported or
+  undecodable capture must remain at the verified save location. Repeat with
+  an existing SCP destination and explicitly approve replacement; the new
+  capture must save successfully without rereading the disk.
+- Enable **Create Album Subfolder for Save As Image** and place an earlier
+  capture in that album folder. For a post-read Greaseweazle image save, choose
+  its absent filename in the parent folder. APS must confirm replacement of
+  the final file in the album folder; declining must preserve the earlier
+  capture. Repeat with an extension added automatically.
+- For automatic Smart PianoSoft matching, supply one confident recording and
+  a competing recording with ambiguous fingerprint matches. Preparation must
+  stop without publishing playback files or marking the album complete, name
+  the unresolved candidate, and allow retry with explicit pairing.
 - Check partial-image, image-capture, and SCP dialogs before any successful
   save, after a successful save, and after the remembered folder becomes
   unavailable. Defaults must be absolute writable user paths: remembered
   directory, Documents, then another user directory. Failed saves must not
   update the preference.
+- Open an image through **Open Image** and verify that conversion, descriptive
+  filenames, and title-space cleanup match the saved **Read Floppy** preferences
+  and preparation-profile locks. Drive and recovery controls must be absent.
+  E3 and ENSPIRE must allow descriptive filenames; Mark IV and earlier targets
+  that require short names must keep that option disabled.
+- Repeatedly open, cancel, and reopen the image browser and **Save As** folder
+  picker, including switching between them. They must remain usable without a
+  deleted-window error or unexpected changes to the main window's position.
+- Open a disposable image containing both MIDI and E-SEQ songs with the same
+  title. Enable conversion and descriptive filenames in Custom preparation,
+  then export with **Save As**. Every song must have a distinct filename and
+  retain its own musical content; no song may overwrite another. Repeat with
+  E3 and ENSPIRE. Verify catalog-backed titles survive in the MIDI files,
+  E3 output omits MNG catalogs, and any exported MNG records name actual files.
+  Long filenames that cannot fit MNG records must not leave incompatible
+  catalogs in the output; a destination containing stale catalogs must be
+  rejected before any files are written.
+- Read a disposable MIDI or E-SEQ floppy for ENSPIRE / DKC-900 with descriptive
+  filenames enabled. Before saving, switch to Mark IV or an earlier model.
+  Filenames must use the original disk stems with the required MIDI or FIL
+  extension. Undo must restore the descriptive names. Repeat after explicitly
+  renaming a song; that chosen name must be retained when compatible.
+- With MIDI songs and valid PDISK/PSONG catalogs loaded, select ENSPIRE and
+  **Name MIDI Files from Song Titles**. Verify the naming prompt's **Do not
+  show this dialog again** choice persists only after Yes and is restored by
+  **Reset Hidden Dialogs**. Catalog removal must always ask separately.
+  Decline removal and check nothing changes; accept, Undo, then repeat and
+  Save. Long names and catalog removal must be committed together. Save As
+  must retain the source album. Repeat with an opened image and with a manual
+  long filename edit, including a title edit after catalog removal is staged.
+- Open folders and images with Yamaha catalogs. Verify `PDISK.MNG` and
+  `PSONG.MNG` keep those filenames, show Type `DIR`, and have italic status
+  titles. `PIANODIR.FIL` status titles must also be italic. Enable missing
+  catalog generation, edit song/album titles, and Undo: status rows must
+  follow the save plan without changing the song count or creating files
+  before Save.
+- Start with a disposable E-SEQ album containing an album title and catalog
+  number, prepare it for Mark III, convert to MIDI, and save. Both values must
+  remain visible in the current APS session. Close and reopen the MIDI output;
+  its album title must match `PDISK.MNG`, and `PSONG.MNG` must preserve song
+  titles, order, and references to the exported files. A fresh MIDI-only reopen
+  is not expected to recover the catalog number: no catalog-number field has
+  been validated in `PDISK.MNG`.
+- Export an image with **Save As** and **Save Prepared** into a folder with an
+  existing song, catalog, and enabled metadata summary. Decline replacement
+  and verify all files and pending edits remain unchanged. Approve replacement
+  with backups enabled and verify the backups contain the previous bytes.
+  Repeat with a full disposable destination; failed publication must preserve
+  previous files or clearly identify retained recovery copies.
+- Edit a song's title and filename, then drop a colliding malformed MIDI file
+  and accept replacement. Failed conversion must retain the latest edits,
+  conversion, row order, selection, and album information. A successful
+  replacement must be reversible with one Undo action.
+- Apply sustain softening to a Type 1 song with pedal presses and releases on
+  different tracks sharing a port/channel, and with a press after Reset All
+  Controllers. Verify every original pedal threshold transition remains at
+  its original tick. Repeat cleanup with two ports sharing a channel; both
+  destinations must retain their pedal events and final releases.
+- Bulk-extract an image containing two album folders with separate PSONG
+  catalogs and repeated song filenames. With descriptive names enabled and
+  catalog generation disabled, verify each album's filenames use its own
+  titles and track order.
+- Merge overlapping notes with repair disabled, then repeat with remembered
+  **Smart** or **Keep attacks** repair. Verify the remaining overlaps are
+  repaired for both MIDI and E-SEQ, and Undo restores the previous staged
+  performance.
 
 Use read-only source floppies and disposable output destinations for these
 checks. Keep Wine results labelled separately from native Windows acceptance.

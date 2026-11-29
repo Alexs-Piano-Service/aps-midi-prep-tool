@@ -1,4 +1,4 @@
-"""Repair floppy boot sectors and file visibility without rebuilding file data."""
+"""Repair floppy boot sectors and visibility, retaining original HFE captures."""
 
 import os
 import shutil
@@ -205,6 +205,7 @@ def _read_container(path):
 
 
 def _decode_source(source_path, original, temporary_dir, cancel_callback):
+    """Inspect logical sectors; HFE track formatting is not retained in the plan."""
     extension = image_extension(source_path)
     if extension in RAW_IMAGE_EXTENSIONS:
         return _inspect_boot_sector_bytes(source_path, original)
@@ -255,6 +256,7 @@ def _decode_source(source_path, original, temporary_dir, cancel_callback):
 
 
 def _encode_verified(raw_path, raw_bytes, output_path, cancel_callback):
+    """Verify logical sector bytes, not preservation of an HFE track capture."""
     extension = image_extension(output_path)
     if extension in RAW_IMAGE_EXTENSIONS:
         shutil.copyfile(raw_path, output_path)
@@ -313,10 +315,14 @@ def _save_backup(source_path, original, mode):
 def apply_boot_sector_repair(source_path, *, target_format="", backup=False, cancel_callback=None):
     """Repair the selected file in place and optionally create a converted sibling.
 
-    All outputs are verified before publication. The original is retained when
-    changing format, and a failed conversion leaves it untouched. Hidden/system
-    directory flags are cleared; file contents, directory structure, and pending
-    song edits are not changed.
+    All outputs are verified at the logical sector level before publication.
+    HFE reconstruction can change track formatting and sector positioning, so a
+    verified byte-for-byte backup is mandatory before replacing an HFE source,
+    regardless of ``backup``. That option controls backups of raw images only.
+    Changing format keeps the repaired source beside the converted output; a
+    failed conversion leaves the source untouched. Hidden/system directory flags
+    are cleared; file contents, directory structure, and pending song edits are
+    not changed.
     """
     source_path = os.path.abspath(os.fsdecode(source_path))
     source_ext = image_extension(source_path)
@@ -361,13 +367,19 @@ def apply_boot_sector_repair(source_path, *, target_format="", backup=False, can
                 raise FloppyImageError("The source image changed. Select it again before repairing.")
 
         check_source()
-        backup_path = _save_backup(source_path, original, metadata.st_mode) if backup and repair.changed else ""
+        # Sector verification cannot establish preservation of the original
+        # HFE track representation. Keep that exact container before any source
+        # replacement, including repairs that also create a converted sibling.
+        backup_required = repair.changed and (backup or source_ext == "hfe")
+        backup_path = _save_backup(source_path, original, metadata.st_mode) if backup_required else ""
         published_conversion = False
         try:
+            _raise_if_cancelled(cancel_callback)
             if converted:
                 _write_exclusive(output_path, converted_bytes, metadata.st_mode)
                 published_conversion = True
             check_source()
+            _raise_if_cancelled(cancel_callback)
             if repair.changed:
                 os.replace(staged_source, source_path)
         except BaseException:

@@ -200,15 +200,21 @@ def test_dirty_checkout_stops_before_any_release_mutation(fake_publication):
     assert calls == []
 
 
-def test_staging_only_creates_a_draft_and_uploads_files(fake_publication, tmp_path):
+@pytest.mark.parametrize("name", ("", " (Ankylosaurus)"))
+def test_staging_only_creates_a_draft_and_uploads_files(fake_publication, tmp_path, name):
     state, calls, _evidence = fake_publication
     state["releases"] = []
+    changelog = tmp_path / "CHANGELOG.md"
+    changelog.write_text(changelog.read_text(encoding="utf-8").replace(
+        "## [1.2.3]", f"## [1.2.3]{name}"), encoding="utf-8")
     package = tmp_path / ASSETS[0]
     package.write_bytes(b"Packaged application")
     release_assets.release_assets("stage", TAG, REPOSITORY, files=[package])
     assert [call[1] for call in calls] == ["list", "create", "upload"]
     assert "--draft" in calls[1]
     assert "--verify-tag" in calls[1]
+    assert calls[1][2] == TAG
+    assert calls[1][calls[1].index("--title") + 1] == TAG + name
     assert calls[1][calls[1].index("--notes") + 1] == "Current release changes."
     assert all("--draft=false" not in call for call in calls)
 

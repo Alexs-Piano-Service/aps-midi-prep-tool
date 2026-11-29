@@ -397,13 +397,78 @@ def test_capture_specific_export_retains_requested_archive_default(window, monke
     monkeypatch.setattr(window, "_catalog_filename_stem", lambda: "")
     seen = []
 
-    def cancel_name(_parent, _title, initial, _filters):
+    def cancel_name(_parent, _title, initial, _filters, **_kwargs):
         seen.append(initial)
         return "", ""
 
     monkeypatch.setattr(main_window.QFileDialog, "getSaveFileName", cancel_name)
     window._save_greaseweazle_read_image_now("scp")
     assert seen[0].endswith(".scp")
+
+
+@pytest.mark.parametrize("selected_suffix", ["", ".img"])
+@pytest.mark.parametrize("destination_state", ["decline", "replace", "new", "appears_during_write"])
+def test_capture_image_save_confirms_final_album_path_and_preserves_unapproved_files(
+    window, monkeypatch, tmp_path, selected_suffix, destination_state,
+):
+    image_path, _source = _open_image(window, tmp_path)
+    original_capture = image_path.read_bytes()
+    window.image_session.source_kind = "floppy_gw"
+    window.image_session.gw_source = SimpleNamespace(drive="A", archival_quality=False)
+    window.image_session.capture_path = str(image_path)
+    window.fileCreateImageAlbumSubfolderAction.setChecked(True)
+    window.imagePianodirTitleEdit.setText("Customer Album")
+    window.imagePianodirCatalogEdit.clear()
+    exports = tmp_path / "exports"
+    selected_path = exports / f"disk{selected_suffix}"
+    output = exports / "Customer Album" / "disk.img"
+    output.parent.mkdir(parents=True)
+    previous_capture = b"previous complete customer capture"
+    if destination_state in {"decline", "replace"}:
+        output.write_bytes(previous_capture)
+    assert not selected_path.exists()
+    dialogs, questions, errors, completed = [], [], [], []
+
+    def choose_path(*_args, **kwargs):
+        dialogs.append(kwargs)
+        return str(selected_path), "IMG image (*.img)"
+
+    def confirm(_parent, _title, prompt, _buttons, default_button):
+        questions.append(prompt)
+        assert default_button == main_window.QMessageBox.No
+        return (main_window.QMessageBox.Yes if destination_state == "replace"
+                else main_window.QMessageBox.No)
+
+    real_write = window.image_session._write_image_direct
+
+    def write_and_create_competing_capture(*args, **kwargs):
+        report = real_write(*args, **kwargs)
+        if destination_state == "appears_during_write":
+            output.write_bytes(previous_capture)
+        return report
+
+    monkeypatch.setattr(main_window.QFileDialog, "getSaveFileName", choose_path)
+    monkeypatch.setattr(main_window.QMessageBox, "question", confirm)
+    monkeypatch.setattr(window.image_session, "_write_image_direct", write_and_create_competing_capture)
+    monkeypatch.setattr(window, "_show_operation_error", lambda *args, **_kwargs: errors.append(args))
+    monkeypatch.setattr(window, "_show_save_as_image_complete", lambda *args, **_kwargs: completed.append(args))
+
+    window._save_greaseweazle_read_image_now("img")
+
+    expected = original_capture if destination_state in {"replace", "new"} else previous_capture
+    assert output.read_bytes() == expected
+    assert image_path.read_bytes() == original_capture
+    assert not selected_path.exists()
+    assert list(output.parent.iterdir()) == [output]
+    assert len(questions) == (1 if destination_state in {"decline", "replace"} else 0)
+    if questions:
+        assert str(output.parent) in questions[0]
+        assert output.name in questions[0]
+    assert bool(completed) == (destination_state in {"replace", "new"})
+    assert bool(errors) == (destination_state == "appears_during_write")
+    if errors:
+        assert isinstance(errors[0][2], FileExistsError)
+    assert dialogs[0]["options"] & main_window.QFileDialog.DontConfirmOverwrite
 
 
 def test_normal_save_keeps_original_img_container(window, monkeypatch, tmp_path):

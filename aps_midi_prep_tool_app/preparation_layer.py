@@ -47,7 +47,7 @@ def _clone_row(row):
 def _material_state(snapshot):
     state = copy.deepcopy(snapshot["state"])
     copies = snapshot.get("copies", {})
-    for field in ("pendingImageAdditions", "pendingImageReplacements"):
+    for field in ("pendingImageAdditions", "pendingImageReplacements", "pendingImageCatalogRemovals"):
         if field in state:
             state[field] = {key: copies.get(path, path) for key, path in state[field].items()}
     for item in state.get("pendingRegularConversions", {}).values():
@@ -99,7 +99,8 @@ def _remap_state(state, aliases):
     for field in _SONG_MAPS:
         if field in state:
             state[field] = {aliases.get(path, path): value for path, value in state[field].items()}
-    for field in ("pendingImageDeletes", "loadedRegularEseqPaths"):
+    for field in ("pendingImageDeletes", "loadedRegularEseqPaths",
+                  "pendingRegularCatalogOmissions", "pendingImageCatalogOmissions"):
         if field in state:
             state[field] = type(state[field])(aliases.get(path, path) for path in state[field])
     return state
@@ -203,9 +204,17 @@ class PreparationLayer:
                         title_field = "pendingSmartPianoSoftTitleEdits"
                     merged.setdefault(title_field, {})[path] = title
 
-                name = current_row[3].text() if current_row[3] is not None else os.path.basename(path)
-                auto_name = automatic[3].text() if automatic[3] is not None else name
-                original_name = original[3].text() if original[3] is not None else os.path.basename(path)
+                if image_mode:
+                    # The visible column may contain a folder-export alias
+                    # applied after preparation. Only an actual image rename
+                    # should carry a new disk filename onto the original song.
+                    name = os.path.basename(now.get("pendingImageRenames", {}).get(path, _path(current_row)))
+                    auto_name = os.path.basename(after.get("pendingImageRenames", {}).get(path, _path(automatic)))
+                    original_name = os.path.basename(baseline.get("pendingImageRenames", {}).get(path, _path(original)))
+                else:
+                    name = current_row[3].text() if current_row[3] is not None else os.path.basename(path)
+                    auto_name = automatic[3].text() if automatic[3] is not None else name
+                    original_name = original[3].text() if original[3] is not None else os.path.basename(path)
                 if name != auto_name:
                     # A renamed prepared .FIL becomes a renamed original .mid;
                     # the next destination will choose its own required suffix.
@@ -253,6 +262,14 @@ class PreparationLayer:
                 merged = _remap_state(merged, {path: target})
                 merged.get("pendingImageRenames", {}).pop(target, None)
                 row[1].setText(target)
+
+        if image_mode:
+            for row in result_rows:
+                path = _path(row)
+                name = (merged.get("pendingImageExportFilenames", {}).get(path)
+                        or os.path.basename(merged.get("pendingImageRenames", {}).get(path, path)))
+                if row[3] is not None:
+                    row[3].setText(name)
 
         result = dict(current)
         result.update(state=merged, rows=result_rows, copies={}, preparation_layer=None)

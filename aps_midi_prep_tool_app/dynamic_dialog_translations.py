@@ -1028,6 +1028,45 @@ _add_recovery_copy("Inspecting Disk", (
     "Schijf controleren", "Sprawdzanie dysku", "ディスクを確認中",
     "디스크 검사 중", "正在检查磁盘",
 ))
+_add_recovery_copy("Possible Yamaha PianoSoft Disk", (
+    "Posible disco Yamaha PianoSoft",
+    "Disque Yamaha PianoSoft possible",
+    "Mögliche Yamaha PianoSoft-Diskette",
+    "Possibile disco Yamaha PianoSoft",
+    "Possível disco Yamaha PianoSoft",
+    "Възможен диск Yamaha PianoSoft",
+    "Mogelijk een Yamaha PianoSoft-disk",
+    "Możliwy dysk Yamaha PianoSoft",
+    "Yamaha PianoSoft ディスクの可能性があります",
+    "Yamaha PianoSoft 디스크일 가능성 있음",
+    "疑似 Yamaha PianoSoft 磁盘",
+))
+_add_recovery_copy("Yamaha PianoSoft Disk", (
+    "Disco Yamaha PianoSoft",
+    "Disque Yamaha PianoSoft",
+    "Yamaha PianoSoft-Diskette",
+    "Disco Yamaha PianoSoft",
+    "Disco Yamaha PianoSoft",
+    "Диск Yamaha PianoSoft",
+    "Yamaha PianoSoft-disk",
+    "Dysk Yamaha PianoSoft",
+    "Yamaha PianoSoft ディスク",
+    "Yamaha PianoSoft 디스크",
+    "Yamaha PianoSoft 磁盘",
+))
+_add_recovery_copy("Yamaha PianoSoft Disk: {album}", (
+    "Disco Yamaha PianoSoft: {album}",
+    "Disque Yamaha PianoSoft : {album}",
+    "Yamaha PianoSoft-Diskette: {album}",
+    "Disco Yamaha PianoSoft: {album}",
+    "Disco Yamaha PianoSoft: {album}",
+    "Диск Yamaha PianoSoft: {album}",
+    "Yamaha PianoSoft-disk: {album}",
+    "Dysk Yamaha PianoSoft: {album}",
+    "Yamaha PianoSoft ディスク：{album}",
+    "Yamaha PianoSoft 디스크: {album}",
+    "Yamaha PianoSoft 磁盘：{album}",
+))
 _add_recovery_copy("Reading Disk", (
     "Leyendo el disco", "Lecture du disque", "Datenträger lesen",
     "Lettura del disco", "Lendo o disco", "Четене на диска",

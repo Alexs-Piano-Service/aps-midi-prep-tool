@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import os
 from dataclasses import replace
 from pathlib import Path
@@ -9,7 +10,7 @@ import tempfile
 import uuid
 
 from .helpers.file_batch import publish_file_batch
-from .dos83_renamer import is_dos83_filename
+from .dos83_renamer import is_dos83_filename, validate_midi_dos83_plan
 from .preparation_profiles import (
     SETTING_PROFILE, preserves_yamaha_midi_catalogs, generate_yamaha_catalogs_enabled,
 )
@@ -34,6 +35,22 @@ def catalog_generation_enabled(window):
     return generate_yamaha_catalogs_enabled(settings)
 
 
+def _catalog_path_key(path, *, image_mode=False):
+    path = str(path).replace("\\", "/")
+    if not image_mode:
+        path = os.path.abspath(path)
+    return os.path.normpath(path).replace("\\", "/").casefold()
+
+
+def _regular_catalog_names_for_source(window, directory, metadata=None):
+    names = (CATALOG_NAMES if catalog_generation_enabled(window) else
+             (metadata or yamaha_catalog_metadata_from_directory(directory)).source_catalog_names)
+    omitted = {_catalog_path_key(path)
+               for path in getattr(window, "pendingRegularCatalogOmissions", ())}
+    return {name for name in names & CATALOG_NAMES
+            if _catalog_path_key(os.path.join(directory, name)) not in omitted}
+
+
 def regular_catalog_source_directories(window, *, include_eseq=False):
     """Folders whose MIDI output should carry Yamaha metadata."""
     if not catalogs_enabled(window):
@@ -42,6 +59,8 @@ def regular_catalog_source_directories(window, *, include_eseq=False):
                    for row in window._regular_file_rows()
                    if window._listed_file_title_mode(window.table.item(row, 1).text())
                    in ({"midi", "eseq"} if include_eseq else {"midi"})}
+    directories.difference_update(os.path.dirname(os.path.abspath(path)) for path in
+                                  getattr(window, "pendingRegularCatalogDeletes", {}))
     if catalog_generation_enabled(window):
         return directories
     return {directory for directory in directories
@@ -52,11 +71,8 @@ def regular_catalog_names(window):
     directories = regular_catalog_source_directories(window)
     if not directories:
         return set()
-    if catalog_generation_enabled(window):
-        return CATALOG_NAMES.copy()
-    names = set().union(*(yamaha_catalog_metadata_from_directory(directory).source_catalog_names
-                          for directory in directories))
-    return names & CATALOG_NAMES
+    return set().union(*(_regular_catalog_names_for_source(window, directory)
+                         for directory in directories))
 
 
 def image_catalog_source_directories(window):
@@ -92,6 +108,31 @@ def catalog_output_path(directory, name):
         if matches:
             name = name if name in matches else matches[0]
     return os.path.join(directory, name)
+
+
+def publish_catalog_free_renames(window, plan, *, skip_backup_paths=()):
+    """Rename songs and retire approved catalogs in one rollback-capable batch."""
+    validate_midi_dos83_plan(plan)
+    remap = {source: target for source, target in plan if source != target}
+    destinations = {os.path.normcase(os.path.abspath(path)) for path in remap.values()}
+    retired = dict(window.pendingRegularCatalogDeletes)
+    # Catalog hashes were captured before the removal confirmation. Song
+    # sources are checked now, after any preceding Save title/conversion work.
+    for source in remap:
+        if os.path.normcase(os.path.abspath(source)) not in destinations:
+            retired[source] = hashlib.sha256(Path(source).read_bytes()).hexdigest()
+    expected = dict(retired)
+    for target in remap.values():
+        expected[target] = hashlib.sha256(Path(target).read_bytes()).hexdigest() if os.path.exists(target) else None
+    skipped = {os.path.normcase(os.path.abspath(path)) for path in (skip_backup_paths or ())}
+
+    def backup(path):
+        if os.path.normcase(os.path.abspath(path)) not in skipped:
+            return window._create_backup_if_enabled(path)
+
+    publish_file_batch(list(remap.items()), delete_files=retired,
+                       expected_hashes=expected, backup_callback=backup)
+    return remap
 
 
 def _midi_type(path):
@@ -132,6 +173,7 @@ def regular_catalog_payloads(window, *, path_remap=None, base_dir=None, retain_u
     }
     groups = {}
     metadata_by_dir = {}
+    catalog_names_by_dir = {}
     original_metadata_by_dir = {}
     pending_directories = {os.path.dirname(os.path.abspath(path)) for path in
                            getattr(window, "pendingYamahaCatalogPayloads", {})}
@@ -159,6 +201,7 @@ def regular_catalog_payloads(window, *, path_remap=None, base_dir=None, retain_u
                 metadata = replace(metadata, song_catalog=song_data, disk_catalog=disk_data,
                                    songs=parse_smart_pianosoft_song_catalog(song_data))
             metadata_by_dir[source_dir] = metadata
+            catalog_names_by_dir[source_dir] = _regular_catalog_names_for_source(window, source_dir, metadata)
         if path_remap is not None and source not in path_remap:
             continue
         source_name = os.path.basename(source).casefold()
@@ -188,7 +231,13 @@ def regular_catalog_payloads(window, *, path_remap=None, base_dir=None, retain_u
         )
         if image_record_sink is not None:
             image_record_sink[destination] = record
-        group = groups.setdefault(os.path.dirname(destination), {"metadata": metadata, "records": [], "by_source": {}})
+        group = groups.setdefault(os.path.dirname(destination), {
+            "metadata": metadata, "records": [], "by_source": {}, "catalog_names": set(),
+        })
+        # Save As can merge multiple source folders. A catalog is still needed
+        # when any contributing source retains it, while an omission follows
+        # its source folder even when the output is written somewhere else.
+        group["catalog_names"].update(catalog_names_by_dir[source_dir])
         if metadata.has_source_catalog and not group["metadata"].has_source_catalog:
             group["metadata"] = metadata
         elif metadata.has_source_catalog:
@@ -238,7 +287,8 @@ def regular_catalog_payloads(window, *, path_remap=None, base_dir=None, retain_u
         catalog_records = records[:999] if image_record_sink is not None else records
         for name, payload in _catalog_pair(metadata, catalog_records, title,
                                          generate_missing=catalog_generation_enabled(window)).items():
-            result[catalog_output_path(directory, name)] = payload
+            if name in group["catalog_names"]:
+                result[catalog_output_path(directory, name)] = payload
     return result
 
 
@@ -270,6 +320,19 @@ def validate_catalog_free_export_directories(directories):
                 )
 
 
+def image_catalog_incompatible_export_directories(window):
+    """Folders whose exported MIDI names cannot fit legacy catalog records."""
+    directories = set()
+    for _row, path, kind, _name in window._preparation_song_rows():
+        if kind != "midi" or path in window.pendingImageDeletes:
+            continue
+        final = window._final_image_path(path)
+        export_path = window._image_folder_export_path(path, final)
+        if not is_dos83_filename(os.path.basename(export_path)):
+            directories.add(os.path.dirname(final))
+    return directories
+
+
 def image_catalog_payloads(window, *, for_folder_export=False):
     """Build catalogs against the actual destination filenames.
 
@@ -279,17 +342,18 @@ def image_catalog_payloads(window, *, for_folder_export=False):
     """
     if not catalogs_enabled(window):
         return {}
+    omitted = {_catalog_path_key(path, image_mode=True)
+               for path in getattr(window, "pendingImageCatalogOmissions", ())}
     export_paths = {}
-    incompatible_directories = set()
+    incompatible_directories = image_catalog_incompatible_export_directories(window) if for_folder_export else set()
     if for_folder_export:
         for _row, path, kind, _name in window._preparation_song_rows():
             if kind != "midi" or path in window.pendingImageDeletes:
                 continue
             final = window._final_image_path(path)
             export_paths[path] = window._image_folder_export_path(path, final)
-            if not is_dos83_filename(os.path.basename(export_paths[path])):
-                incompatible_directories.add(os.path.dirname(final))
     templates = {}
+    template_songs = {}
     pianodir_metadata = {}
     catalog_paths = {}
     paths = set(window.imageEntriesByPath) | set(window.pendingImageAdditions)
@@ -310,7 +374,7 @@ def image_catalog_payloads(window, *, for_folder_export=False):
         payload = Path(window._pending_or_extracted_image_path(path)).read_bytes()
         # Invalid existing metadata is reported instead of silently discarded.
         if name == "PSONG.MNG":
-            parse_smart_pianosoft_song_catalog(payload)
+            template_songs[directory] = parse_smart_pianosoft_song_catalog(payload)
         else:
             parse_smart_pianosoft_disk_title(payload)
         templates.setdefault(directory, {})[name] = payload
@@ -329,8 +393,7 @@ def image_catalog_payloads(window, *, for_folder_export=False):
             continue
         if not catalog_generation_enabled(window) and directory not in templates and directory not in pianodir_metadata:
             continue
-        template = templates.get(directory, {})
-        songs = parse_smart_pianosoft_song_catalog(template["PSONG.MNG"]) if "PSONG.MNG" in template else ()
+        songs = template_songs.get(directory, ())
         song = next((song for song in songs if song.filename.casefold() == os.path.basename(path).casefold()), None)
         if song is None and directory in pianodir_metadata:
             song = next((song for song in pianodir_metadata[directory].songs
@@ -356,7 +419,9 @@ def image_catalog_payloads(window, *, for_folder_export=False):
         title = album if len(groups) == 1 or album_edited else source_album
         for name, payload in _catalog_pair(metadata, records, title,
                                          generate_missing=catalog_generation_enabled(window)).items():
-            result[catalog_paths.get((directory, name), os.path.join(directory, name).replace("\\", "/"))] = payload
+            path = catalog_paths.get((directory, name), os.path.join(directory, name).replace("\\", "/"))
+            if _catalog_path_key(path, image_mode=True) not in omitted:
+                result[path] = payload
     return result
 
 

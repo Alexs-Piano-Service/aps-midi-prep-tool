@@ -19,6 +19,7 @@ import unicodedata
 from . import APP_NAME, COMPANY_NAME, __version__
 from .library import BackupPlan, CancelledError, check_cancel, is_conversion_candidate
 from .paths import is_link
+from ..app_info import APP_DISPLAY_VERSION
 from ..eseq_converter import convert_eseq_bytes_to_midi_bytes
 from ..helpers.output_names import create_output_directory
 from ..helpers.portable_filename import is_windows_device_name
@@ -990,7 +991,7 @@ def run_backup(plan: BackupPlan, target: Path, progress=None, cancel=None, *,
         'Unconverted originals and files whose conversion failed are retained.\n'
     )
     (folder / 'README.txt').write_text(
-        f'{APP_NAME} {__version__}\nCreated by a tool from {COMPANY_NAME}.\n\n'
+        f'{APP_NAME} {APP_DISPLAY_VERSION}\nCreated by a tool from {COMPANY_NAME}.\n\n'
         f'Status: {status}\nVerified originals: {verified}/{len(records)}\n'
         f'Converted MIDI copies: {converted}\n'
         f'Playback format: {audio_output or (MIDI_MP3 if split_audio else "originals")}\n'

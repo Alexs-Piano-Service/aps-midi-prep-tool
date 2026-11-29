@@ -295,6 +295,12 @@ lead-in preserves events that would otherwise occur before the recording
 starts. The clean source's stereo channels are retained. CD synchronization
 and control messages are removed from the playback MIDI.
 
+Disklavier delivery uses one MIDI destination. Source MIDI that sends musical
+events to multiple MIDI ports is rejected before export, including Type 1 files
+whose tracks reuse the same channel on different ports. APS reports the routing
+conflict so you can prepare a source for one destination without silently mixing
+independent performances.
+
 The floppy can omit songs that are present on the CD. Yamaha's MIDI metadata
 can contain the CD's track-start table and the intended song's position in that
 table. This identifies the CD track independently of the floppy catalog order.

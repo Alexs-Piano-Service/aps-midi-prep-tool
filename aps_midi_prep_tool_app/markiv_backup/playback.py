@@ -23,6 +23,7 @@ import mido
 
 from .library import BackupPlan, CancelledError, PlannedFile, check_cancel
 from ..disklavier_audio import is_pianosmart_message
+from ..midi_routing import require_single_playback_port
 from ..smart_pianosoft_sync import FingerprintMismatch, parse_sps_midi, synchronize
 
 
@@ -91,6 +92,7 @@ def _read_midi(path, cancel=None):
     midi = mido.MidiFile(file=io.BytesIO(data))
     if midi.type not in (0, 1) or midi.ticks_per_beat <= 0:
         raise ValueError('Paired playback requires a type 0 or 1 MIDI with beat-based timing.')
+    require_single_playback_port(midi, data, check_cancel=lambda: check_cancel(cancel))
     elapsed, events, has_sync = 0.0, [], False
     for message in midi:
         check_cancel(cancel)

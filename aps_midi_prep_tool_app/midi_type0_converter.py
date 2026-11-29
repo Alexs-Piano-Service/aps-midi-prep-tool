@@ -562,23 +562,27 @@ def apply_pedal_controller_options_to_midi_events(
     previous_values = {}
     last_values = {}
     last_events = {}
-    for event in adjusted:
+    track_ports = {}
+    for event, port in _events_with_midi_ports(adjusted):
+        track_ports[event[1] if tuple_size == 4 else 0] = port
         raw = event[-1]
         if len(raw) >= 3 and (raw[0] & 0xF0) == 0xB0 and raw[1] == 121:
             # The receiver reset these pedals, so neither deduplication nor
             # final pedal-up synthesis may rely on their pre-reset values.
             channel = raw[0] & 0x0F
             for controller in DISKLAVIER_PEDAL_CONTROLLERS:
-                key = (channel, controller)
+                key = (port, channel, controller)
                 previous_values.pop(key, None)
                 last_values.pop(key, None)
                 last_events.pop(key, None)
         elif _is_midi_system_reset(raw):
-            previous_values.clear()
-            last_values.clear()
-            last_events.clear()
+            for key in list(previous_values):
+                if key[0] == port:
+                    previous_values.pop(key, None)
+                    last_values.pop(key, None)
+                    last_events.pop(key, None)
         if _is_pedal_controller(raw):
-            key = (raw[0] & 0x0F, raw[1])
+            key = (port, raw[0] & 0x0F, raw[1])
             value = raw[2]
             if previous_values.get(key) == value:
                 changed = True
@@ -594,12 +598,24 @@ def apply_pedal_controller_options_to_midi_events(
             int(end_tick or 0),
         )
         sequence = max((_event_sequence_value(event) for event in cleaned), default=-1) + 1
-        for channel, controller in sorted(last_values):
-            if last_values[(channel, controller)] <= 0:
+        for port, channel, controller in sorted(last_values):
+            key = (port, channel, controller)
+            if last_values[key] <= 0:
                 continue
+            reference = last_events[key]
+            track = reference[1] if tuple_size == 4 else 0
+            if track_ports[track] != port:
+                # The source track may have switched ports since this pedal
+                # press. Route the generated release to the original receiver.
+                cleaned.append(_make_synthetic_event_like(
+                    reference, close_tick, sequence,
+                    b"\xFF\x21\x01" + bytes([port]),
+                ))
+                sequence += 1
+                track_ports[track] = port
             cleaned.append(
                 _make_synthetic_event_like(
-                    last_events[(channel, controller)],
+                    reference,
                     close_tick,
                     sequence,
                     bytes([0xB0 | channel, controller, 0]),
@@ -817,7 +833,7 @@ def _pedal_softening_time_maps(format_type, division, track_event_groups):
 
 def _compact_pedal_values(events):
     values = []
-    for _tick, _order, raw in events:
+    for *_, raw in events:
         value = raw[2]
         if not values or values[-1] != value:
             values.append(value)
@@ -858,19 +874,20 @@ def _pedal_state_transitions(events):
     transitions = []
     state = 0
     for event in events:
-        next_state = 1 if event[-1][2] >= SUSTAIN_PEDAL_ON_THRESHOLD else 0
-        if next_state == state:
+        is_reset = not _is_sustain_controller(event[-1])
+        next_state = 0 if is_reset else int(event[-1][2] >= SUSTAIN_PEDAL_ON_THRESHOLD)
+        if next_state == state and not is_reset:
             continue
-        transitions.append({"event": event, "from": state, "to": next_state})
+        transitions.append({"event": event, "from": state, "to": next_state, "is_reset": is_reset})
         state = next_state
     return transitions
 
 
-def _classify_pedal_stream(events):
+def _classify_pedal_stream(events, timeline):
     compact_values = _compact_pedal_values(events)
     unique_values = sorted(set(compact_values))
-    transitions = _pedal_state_transitions(events)
-    if not transitions:
+    transitions = _pedal_state_transitions(timeline)
+    if not any(not transition["is_reset"] for transition in transitions):
         return "static", unique_values, transitions
 
     intermediate_values = [value for value in unique_values if 3 < value < 124]
@@ -886,30 +903,41 @@ def _classify_pedal_stream(events):
     )
 
 
-def _pedal_softening_streams(track_event_groups, time_maps):
-    streams = []
-    for track_index, track_info in enumerate(track_event_groups):
-        events_by_channel = {}
-        for event in track_info["events"]:
-            raw = event[-1]
-            if not _is_sustain_controller(raw):
-                continue
-            events_by_channel.setdefault(raw[0] & 0x0F, []).append(event)
+def _pedal_softening_streams(track_event_groups, time_maps, format_type):
+    # Type 0/1 tracks share receiver state. Type 2 tracks are independent songs.
+    routed = list(_events_with_midi_ports(_merge_track_event_groups(track_event_groups)))
+    events_by_destination = defaultdict(list)
+    for event, port in routed:
+        if _is_sustain_controller(event[-1]):
+            sequence = event[1] if format_type == 2 else 0
+            events_by_destination[(sequence, port, event[-1][0] & 0x0F)].append(event)
 
-        for channel, events in sorted(events_by_channel.items()):
-            events.sort(key=lambda item: (item[0], item[1]))
-            classification, unique_values, transitions = _classify_pedal_stream(events)
-            streams.append(
-                {
-                    "track_index": track_index,
-                    "channel": channel,
-                    "events": events,
-                    "classification": classification,
-                    "unique_values": unique_values,
-                    "transitions": transitions,
-                    "time_map": time_maps[track_index],
-                }
-            )
+    timelines = {key: list(events) for key, events in events_by_destination.items()}
+    for event, port in routed:
+        raw = event[-1]
+        sequence = event[1] if format_type == 2 else 0
+        if len(raw) >= 3 and raw[0] & 0xF0 == 0xB0 and raw[1] == 121:
+            key = (sequence, port, raw[0] & 0x0F)
+            if key in timelines:
+                timelines[key].append(event)
+        elif _is_midi_system_reset(raw):
+            for key in timelines:
+                if key[:2] == (sequence, port):
+                    timelines[key].append(event)
+
+    streams = []
+    for key, events in sorted(events_by_destination.items()):
+        timeline = sorted(timelines[key], key=lambda event: event[:-1])
+        classification, unique_values, transitions = _classify_pedal_stream(events, timeline)
+        streams.append({
+            "port": key[1],
+            "channel": key[2],
+            "events": events,
+            "classification": classification,
+            "unique_values": unique_values,
+            "transitions": transitions,
+            "time_map": time_maps[events[0][1]],
+        })
     return streams
 
 
@@ -931,7 +959,7 @@ def analyze_pedal_softening_midi_bytes(midi_bytes):
         division,
         track_event_groups,
     )
-    streams = _pedal_softening_streams(track_event_groups, time_maps)
+    streams = _pedal_softening_streams(track_event_groups, time_maps, format_type)
     counts = {
         kind: sum(stream["classification"] == kind for stream in streams)
         for kind in ("binary", "continuous", "static")
@@ -1034,6 +1062,7 @@ def _soften_pedal_stream_events(stream, *, down_ms, release_ms, step_ms):
             (
                 first_event[0],
                 first_event[1],
+                first_event[2],
                 bytes([0xB0 | stream["channel"], SUSTAIN_PEDAL_CONTROLLER, 0]),
                 stream["time_map"].tick_to_milliseconds(first_event[0]),
             )
@@ -1044,6 +1073,10 @@ def _soften_pedal_stream_events(stream, *, down_ms, release_ms, step_ms):
         for transition in transitions
     ]
     for index, transition in enumerate(transitions):
+        if transition["is_reset"]:
+            # Keep the original reset. Ramping a release around it could put
+            # an engaged pedal value back after the receiver has reset it.
+            continue
         center_ms = transition_times[index]
         duration = down_ms if transition["to"] == 1 else release_ms
         previous_center = transition_times[index - 1] if index > 0 else None
@@ -1052,11 +1085,19 @@ def _soften_pedal_stream_events(stream, *, down_ms, release_ms, step_ms):
             if index < len(transition_times) - 1
             else None
         )
-        left_limit = 0.0 if previous_center is None else (previous_center + center_ms) / 2.0
-        right_limit = float("inf") if next_center is None else (center_ms + next_center) / 2.0
+        previous_reset = index > 0 and transitions[index - 1]["is_reset"]
+        next_reset = index < len(transitions) - 1 and transitions[index + 1]["is_reset"]
+        left_limit = (
+            0.0 if previous_center is None else previous_center if previous_reset
+            else (previous_center + center_ms) / 2.0
+        )
+        right_limit = (
+            float("inf") if next_center is None else next_center if next_reset
+            else (center_ms + next_center) / 2.0
+        )
         start_ms = max(0.0, left_limit, center_ms - (duration / 2.0))
         end_ms = max(center_ms, min(right_limit, center_ms + (duration / 2.0)))
-        anchor_order = transition["event"][1]
+        anchor_order = transition["event"][2]
         threshold_event = (
             transition["event"][0],
             anchor_order,
@@ -1120,23 +1161,31 @@ def _soften_pedal_stream_events(stream, *, down_ms, release_ms, step_ms):
         if before_threshold:
             last_tick, _last_order, last_raw, last_ms = before_threshold[-1]
             before_threshold[-1] = (last_tick, anchor_order - 0.001, last_raw, last_ms)
-        generated.extend(before_threshold)
-        generated.append(threshold_event)
-        generated.extend(after_threshold)
+        track_index = transition["event"][1]
+        for tick, order, raw, point_ms in [*before_threshold, threshold_event, *after_threshold]:
+            key = (tick, track_index, order)
+            # Rounding and cross-track ordering must not move a ramp sample
+            # through any adjacent threshold transition or controller reset.
+            if index > 0 and key <= transitions[index - 1]["event"][:-1]:
+                continue
+            if index < len(transitions) - 1 and key >= transitions[index + 1]["event"][:-1]:
+                continue
+            generated.append((tick, track_index, order, raw, point_ms))
 
-    generated.sort(key=lambda item: (item[3], item[0], item[1]))
+    generated.sort(key=lambda item: (item[4], item[0], item[1], item[2]))
     cleaned = []
     for event in generated:
         if cleaned:
             previous = cleaned[-1]
             if (
                 previous[0] == event[0]
-                and previous[2] == event[2]
-                and abs(previous[1] - event[1]) < 0.00001
+                and previous[1] == event[1]
+                and previous[3] == event[3]
+                and abs(previous[2] - event[2]) < 0.00001
             ):
                 continue
         cleaned.append(event)
-    return [(tick, order, raw) for tick, order, raw, _point_ms in cleaned]
+    return [(tick, track, order, raw) for tick, track, order, raw, _point_ms in cleaned]
 
 
 def _soften_binary_sustain_pedal_streams(
@@ -1158,32 +1207,39 @@ def _soften_binary_sustain_pedal_streams(
         division,
         track_event_groups,
     )
-    streams = _pedal_softening_streams(track_event_groups, time_maps)
+    streams = _pedal_softening_streams(track_event_groups, time_maps, format_type)
     binary_streams = [
         stream for stream in streams if stream["classification"] == "binary"
     ]
     if not binary_streams:
         return False
 
+    removed = {event for stream in binary_streams for event in stream["events"]}
+    routed_tracks = [[] for _ in track_event_groups]
+    for event, port in _events_with_midi_ports(_merge_track_event_groups(track_event_groups)):
+        if event not in removed:
+            tick, track, order, raw = event
+            routed_tracks[track].append((tick, order, raw, port))
     for stream in binary_streams:
-        track_info = track_event_groups[stream["track_index"]]
-        track_info["events"] = [
-            event
-            for event in track_info["events"]
-            if not (
-                _is_sustain_controller(event[-1])
-                and (event[-1][0] & 0x0F) == stream["channel"]
-            )
-        ]
-        track_info["events"].extend(
-            _soften_pedal_stream_events(
-                stream,
-                down_ms=down_ms,
-                release_ms=release_ms,
-                step_ms=step_ms,
-            )
-        )
-        track_info["events"].sort(key=lambda item: (item[0], item[1]))
+        for tick, track, order, raw in _soften_pedal_stream_events(
+            stream, down_ms=down_ms, release_ms=release_ms, step_ms=step_ms,
+        ):
+            routed_tracks[track].append((tick, order, raw, stream["port"]))
+
+    for track_info, events in zip(track_event_groups, routed_tracks):
+        rebuilt = []
+        output_port = 0
+        for tick, _order, raw, port in sorted(events, key=lambda event: event[:2]):
+            explicit_port = _midi_port_number(raw)
+            if explicit_port is not None:
+                output_port = explicit_port
+            elif raw and raw[0] != 0xFF and output_port != port:
+                # Ramp points may extend across a track's port switch. Restore
+                # each original or generated message's receiver before writing.
+                rebuilt.append((tick, len(rebuilt), b"\xFF\x21\x01" + bytes([port])))
+                output_port = port
+            rebuilt.append((tick, len(rebuilt), raw))
+        track_info["events"] = rebuilt
     return True
 
 

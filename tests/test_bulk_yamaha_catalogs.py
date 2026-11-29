@@ -7,7 +7,7 @@ from pathlib import Path
 import mido
 import pytest
 
-from aps_midi_prep_tool_app import bulk_extraction_catalogs as catalogs
+from aps_midi_prep_tool_app import bulk_extraction_catalogs as catalogs, floppy_image
 from aps_midi_prep_tool_app.bulk_extraction import bulk_extract_images
 from aps_midi_prep_tool_app.bulk_extraction_job import read_extraction_job
 from aps_midi_prep_tool_app.dos83_renamer import is_dos83_filename
@@ -16,6 +16,7 @@ from aps_midi_prep_tool_app.eseq_pianodir import (
     _assemble_pianodir_records, build_dos83_name_bytes, build_pianodir_metadata_bytes,
 )
 from aps_midi_prep_tool_app.floppy_image import FloppyOperationCancelled
+from aps_midi_prep_tool_app.floppy_image import DISK_FORMAT_BY_KEY
 from aps_midi_prep_tool_app.midi_metadata import read_first_title_from_midi
 from aps_midi_prep_tool_app.smart_pianosoft import (
     build_smart_pianosoft_song_catalog, build_smart_pianosoft_song_record,
@@ -165,6 +166,53 @@ def test_subdirectories_receive_catalogs_and_long_midi_names_become_dos_names(tm
         assert is_dos83_filename(song.filename)
         assert song.title == title and (folder / song.filename).is_file()
         assert parse_smart_pianosoft_disk_title((folder / "PDISK.MNG").read_bytes()) == "disk"
+
+
+def test_descriptive_names_use_each_album_catalog_without_generating_catalogs(tmp_path):
+    source = tmp_path / "images"
+    source.mkdir()
+    inputs = tmp_path / "inputs"
+    inputs.mkdir()
+    files = []
+    originals = {}
+    for album, order in (("ALBUM_A", ("SONG", "OTHER")), ("ALBUM_B", ("OTHER", "SONG"))):
+        for song in ("SONG", "OTHER"):
+            path = inputs / f"{album}_{song}.mid"
+            originals[album, song] = _midi(f"Embedded {album} {song}")
+            path.write_bytes(originals[album, song])
+            files.append((str(path), f"{album}/{song}.MID"))
+        catalog = inputs / f"{album}.mng"
+        catalog.write_bytes(build_smart_pianosoft_song_catalog(b"", [
+            build_smart_pianosoft_song_record(f"{song}.MID", f"Catalog {album} {song}")
+            for song in order
+        ]))
+        files.append((str(catalog), f"{album}/PSONG.MNG"))
+    # An uncataloged folder must not inherit either neighboring album's title.
+    files.append((str(inputs / "ALBUM_A_SONG.mid"), "ALBUM_C/SONG.MID"))
+    image = source / "albums.img"
+    floppy_image.create_blank_floppy_image(image, DISK_FORMAT_BY_KEY["ibm.720"])
+    for album in ("ALBUM_A", "ALBUM_B", "ALBUM_C"):
+        floppy_image._run_command(
+            [floppy_image._require_command("mmd"), "-i", str(image), floppy_image.mtools_path(album)],
+            "Could not create test album directory",
+        )
+    for path, name in files:
+        floppy_image._copy_host_file_into_image(image, path, name)
+    original_image = image.read_bytes()
+
+    result = bulk_extract_images(source, tmp_path / "output", long_midi_filenames=True,
+                                 generate_yamaha_catalogs=False, preserve_yamaha_catalogs=False)
+
+    assert not result.errors
+    root = Path(result.output_directories[0])
+    for album, order in (("ALBUM_A", ("SONG", "OTHER")), ("ALBUM_B", ("OTHER", "SONG"))):
+        for number, song in enumerate(order, start=1):
+            output = root / album / f"{number:02d} - Catalog {album} {song}.mid"
+            assert output.read_bytes() == originals[album, song]
+    uncataloged, = (root / "ALBUM_C").glob("*.mid")
+    assert "Embedded ALBUM_A SONG" in uncataloged.name
+    assert uncataloged.read_bytes() == originals["ALBUM_A", "SONG"]
+    assert image.read_bytes() == original_image
 
 
 @pytest.mark.parametrize("alter_catalog", [False, True])

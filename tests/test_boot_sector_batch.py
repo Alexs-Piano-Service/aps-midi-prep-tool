@@ -3,6 +3,7 @@
 import os
 from pathlib import Path
 import stat
+import struct
 
 import pytest
 
@@ -123,6 +124,141 @@ def test_real_hfe_round_trip_keeps_both_formats_and_clears_visibility_flags(tmp_
     unchanged_hfe = hfe.read_bytes()
     assert not repair.apply_boot_sector_repair(hfe).repaired
     assert hfe.read_bytes() == unchanged_hfe
+
+
+def _hfe_track_positions(container, cylinder, head):
+    """Locate one HFE v1 track's bytes, interleaved in 256-byte head blocks."""
+    assert container[:8] == b"HXCPICFE"
+    table_offset = struct.unpack_from("<H", container, 18)[0] * 512
+    track_block, length = struct.unpack_from("<HH", container, table_offset + cylinder * 4)
+    return [track_block * 512 + (index // 256) * 512 + head * 256 + index % 256
+            for index in range(length // 2)]
+
+
+@pytest.mark.parametrize("target_format", ["", "img"])
+def test_hfe_reconstruction_always_preserves_original_nonstandard_track_container(tmp_path, target_format):
+    if not floppy_image._find_gw():
+        pytest.skip("Greaseweazle is required")
+    raw_source, data, geometry = song_image(tmp_path)
+    original_raw = protect(data, geometry, "blank")
+    raw_source.write_bytes(original_raw)
+    hfe = raw_source.with_suffix(".hfe")
+    disk_format = floppy_image.DISK_FORMAT_BY_SIZE[len(data)]
+    floppy_image._gw_convert(str(raw_source), str(hfe), disk_format.key)
+    container = bytearray(hfe.read_bytes())
+    positions = _hfe_track_positions(container, 1, 0)
+    standard_track = bytes(container[index] for index in positions)
+    # Move sector positions relative to the index on an otherwise unchanged
+    # track. Raw sector bytes cannot represent this original track information.
+    rotated_track = standard_track[257:] + standard_track[:257]
+    assert rotated_track != standard_track
+    for index, value in zip(positions, rotated_track):
+        container[index] = value
+    original_hfe = bytes(container)
+    hfe.write_bytes(original_hfe)
+    decoded = tmp_path / "decoded.img"
+    floppy_image._gw_convert(str(hfe), str(decoded), disk_format.key)
+    assert decoded.read_bytes() == original_raw
+    raw_source.unlink()
+    older_backup = tmp_path / "source.hfe.bak"
+    older_backup.write_bytes(b"Older archival capture")
+
+    result = repair.apply_boot_sector_repair(hfe, target_format=target_format, backup=False)
+
+    assert result.repaired and result.converted == bool(target_format)
+    assert result.backup_path == str(tmp_path / "source.hfe.bak.1")
+    assert Path(result.backup_path).read_bytes() == original_hfe
+    assert older_backup.read_bytes() == b"Older archival capture"
+    rebuilt = hfe.read_bytes()
+    rebuilt_track = bytes(rebuilt[index] for index in _hfe_track_positions(rebuilt, 1, 0))
+    assert rebuilt_track == standard_track
+    assert rebuilt_track != rotated_track
+    floppy_image._gw_convert(str(hfe), str(decoded), disk_format.key)
+    assert decoded.read_bytes()[512:] == visible_song_image(bytes(data), geometry)[512:]
+    assert floppy_image._geometry_from_boot_sector(decoded.read_bytes()[:512]) == geometry
+    if target_format:
+        assert raw_source.read_bytes() == decoded.read_bytes()
+
+    # A later no-op neither reconstructs the HFE nor creates another backup.
+    unchanged = repair.apply_boot_sector_repair(hfe, backup=False)
+    assert not unchanged.repaired and not unchanged.backup_path
+    assert hfe.read_bytes() == rebuilt
+    assert not (tmp_path / "source.hfe.bak.2").exists()
+
+
+@pytest.fixture
+def simulated_hfe_repair(tmp_path, monkeypatch):
+    raw_source, data, geometry = song_image(tmp_path)
+    original_raw = protect(data, geometry, "blank")
+    source = raw_source.with_suffix(".hfe")
+    original = b"Original HFE track information"
+    source.write_bytes(original)
+    raw_source.unlink()
+    monkeypatch.setattr(repair, "_decode_source", lambda *_args: repair._inspect_boot_sector_bytes(
+        str(source), original_raw,
+    ))
+
+    def encode(_raw_path, raw_bytes, output_path, _cancel_callback):
+        encoded = b"Reconstructed HFE" if str(output_path).endswith(".hfe") else raw_bytes
+        Path(output_path).write_bytes(encoded)
+        return encoded
+
+    monkeypatch.setattr(repair, "_encode_verified", encode)
+    return source, original
+
+
+@pytest.mark.parametrize("target_format", ["", "img"])
+def test_hfe_backup_failure_prevents_source_replacement_or_conversion(simulated_hfe_repair, monkeypatch,
+                                                                    target_format):
+    source, original = simulated_hfe_repair
+    real_fsync = repair.os.fsync
+
+    def fail_backup_write(fd):
+        if Path(str(source) + ".bak").exists():
+            raise OSError("Backup disk full")
+        real_fsync(fd)
+
+    monkeypatch.setattr(repair.os, "fsync", fail_backup_write)
+    with pytest.raises(OSError, match="Backup disk full"):
+        repair.apply_boot_sector_repair(source, target_format=target_format, backup=False)
+    assert source.read_bytes() == original
+    assert list(source.parent.iterdir()) == [source]
+
+
+def test_hfe_source_change_while_saving_backup_prevents_publication(simulated_hfe_repair, monkeypatch):
+    source, original = simulated_hfe_repair
+    real_backup = repair._save_backup
+
+    def save_then_change(*args):
+        path = real_backup(*args)
+        source.write_bytes(b"Another HFE capture")
+        return path
+
+    monkeypatch.setattr(repair, "_save_backup", save_then_change)
+    with pytest.raises(floppy_image.FloppyImageError, match="source image changed"):
+        repair.apply_boot_sector_repair(source, target_format="img", backup=False)
+    assert source.read_bytes() == b"Another HFE capture"
+    assert Path(str(source) + ".bak").read_bytes() == original
+    assert not source.with_suffix(".img").exists()
+
+
+def test_cancellation_after_mandatory_hfe_backup_keeps_original(simulated_hfe_repair, monkeypatch):
+    source, original = simulated_hfe_repair
+    real_backup = repair._save_backup
+    cancelled = []
+
+    def save_then_cancel(*args):
+        path = real_backup(*args)
+        cancelled.append(True)
+        return path
+
+    monkeypatch.setattr(repair, "_save_backup", save_then_cancel)
+    with pytest.raises(floppy_image.FloppyOperationCancelled):
+        repair.apply_boot_sector_repair(source, target_format="img", backup=False,
+                                       cancel_callback=lambda: bool(cancelled))
+    assert source.read_bytes() == original
+    assert Path(str(source) + ".bak").read_bytes() == original
+    assert not source.with_suffix(".img").exists()
 
 
 def test_existing_conversion_conflict_does_not_repair_source_or_overwrite_output(tmp_path):

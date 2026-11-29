@@ -27,10 +27,16 @@
   <url type="homepage">https://www.alexanderpeppe.com/</url>
   <content_rating type="oars-1.1"/>
   <releases>
-    <release version="0.9.0" type="development" date="2026-10-24">
+    <release version="0.9.1" type="development" date="2026-11-28">
       <description>
-        <p>Unreleased development focused on bug fixes, reliability, and polish
-        toward a stable 1.0 release, without major feature additions.</p>
+        <p>0.9.1 (Ankylosaurus) release candidate improving disk reading, capture retention, Windows
+        packaging, image-opening options, filename preparation, and dialog reliability.</p>
+      </description>
+    </release>
+    <release version="0.9.0" type="stable" date="2026-11-27">
+      <description>
+        <p>0.9.0 (Ankylosaurus) improves Smart PianoSoft preparation, Disklavier audio playback,
+        Mark IV backups, Yamaha catalog handling, and E-SEQ conversion.</p>
       </description>
     </release>
     <release version="0.8.9" type="stable" date="2026-10-19">

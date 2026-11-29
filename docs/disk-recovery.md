@@ -96,14 +96,15 @@ relying on the copy; the physical source is only read.
 A boot sector is the part of a disk image that describes its layout. Use
 **Disk → Repair Yamaha Boot Sector...** when an otherwise supported Yamaha
 image needs this repair or its files are hidden in an emulator disk browser.
-This utility changes the selected image **in place**; its backups are off by
-default.
+This utility changes the selected image **in place**. It always saves an original
+HFE backup before rebuilding that image. Backups for raw images are off by default.
 
 1. Choose **Image file**, then **Browse...** for an IMG, IMA, BIN, VFD, or HFE
    file. Choose **Entire folder** instead to process a directory, optionally
    including subfolders.
-2. Check **Create a backup before repairing** to keep the original as `.bak`
-   (or a numbered backup if one already exists).
+2. For raw images, check **Create backups for raw images** to keep the original
+   as `.bak` (or a numbered backup if one already exists). HFE repairs require
+   this backup regardless of the checkbox; a failed backup stops the repair.
 3. Leave **Keep current format** selected, or choose a target such as
    **HFE (Nalbantov) image** or **IMG (Gotek) raw sector image**. Changing format
    keeps both the repaired original and a converted file beside it.
@@ -117,8 +118,13 @@ It repairs the boot sector and clears hidden/system attributes on files and
 folders so Nalbantov/HxC Disk Browser can display them. File contents,
 read-only/archive attributes, FAT copies, and unused space are preserved.
 Directories are not rebuilt. If the first sector was omitted from a raw image,
-it adds one. HFE conversion requires Greaseweazle and verifies decoded sector
-data before saving. Images with valid boot sectors still have hidden/system
+it adds one. HFE conversion requires Greaseweazle and verifies decoded logical
+sector data before saving. Rebuilding HFE can change track formatting, sector
+positions, and other information that a raw sector image cannot represent.
+Logical verification does not establish preservation of the original tracks.
+The mandatory HFE backup preserves the original container byte-for-byte,
+including when repair also creates a converted sibling image.
+Images with valid boot sectors still have hidden/system
 flags removed; images that need neither change are left alone unless conversion
 is requested. Unrecognized layouts are rejected. Pending song edits are not applied.
 If the Yamaha catalog identifies an image whose file directory is also damaged,

@@ -146,6 +146,52 @@ def test_off_preserves_legacy_merge_and_cancel_leaves_destination_untouched(tmp_
     assert sorted(p.name for p in tmp_path.iterdir()) == ["output.mid", "song.mid"]
 
 
+@pytest.mark.parametrize("midi_type", [0, 1, 2])
+@pytest.mark.parametrize("mode", ["smart", "retrigger"])
+def test_requested_repair_applies_after_midi_channels_are_already_merged(midi_type, mode):
+    track = _track([(0, b"\x91\x3c\x50"), (20, b"\x92\x3c\x60"),
+                    (40, b"\x82\x3c\x00"), (120, b"\x81\x3c\x00")], end_tick=240)
+    source = _midi(*([track] if midi_type == 0 else [track, track]), format_type=midi_type)
+    merged, changed = merge_midi_channels_to_channel0_bytes(source)
+    assert changed
+    assert merge_midi_channels_to_channel0_bytes(merged) == (merged, False)
+    repaired, changed = merge_midi_channels_to_channel0_bytes(merged, overlap_mode=mode)
+    assert changed and repaired != merged
+    parsed = mido.MidiFile(file=io.BytesIO(repaired))
+    if midi_type == 2:
+        for track in parsed.tracks:
+            data = io.BytesIO()
+            mido.MidiFile(type=0, tracks=[track]).save(file=data)
+            assert intervals(data.getvalue())
+    else:
+        assert intervals(repaired)
+    assert merge_midi_channels_to_channel0_bytes(repaired, overlap_mode=mode) == (repaired, False)
+
+
+@pytest.mark.parametrize("variant", ["fil", "mda", "q11"])
+@pytest.mark.parametrize("mode", ["smart", "retrigger"])
+def test_requested_repair_applies_after_eseq_channels_are_already_merged(variant, mode):
+    source = _eseq(b"\xf1\x00\x91\x3c\x50\xf3\x14\x92\x3c\x60"
+                   b"\xf3\x14\x82\x3c\x00\xf3\x50\x81\x3c\x00\xf2", variant)
+    filename = "SONG.MDA" if variant == "mda" else "SONG.FIL"
+    merged, changed = merge_eseq_channels_to_channel0_bytes(source, filename=filename)
+    assert changed
+    assert merge_eseq_channels_to_channel0_bytes(merged, filename=filename) == (merged, False)
+    repaired, changed = merge_eseq_channels_to_channel0_bytes(merged, filename=filename, overlap_mode=mode)
+    assert changed and repaired != merged
+    held = False
+    for _tick, _order, raw in parse_eseq_bytes(repaired, filename=filename).events:
+        if raw[0] == 0x90 and raw[2]:
+            assert not held
+            held = True
+        elif raw[0] == 0x80:
+            assert held
+            held = False
+    assert not held
+    assert repaired.endswith(b"opaque trailing data")
+    assert merge_eseq_channels_to_channel0_bytes(repaired, filename=filename, overlap_mode=mode) == (repaired, False)
+
+
 @pytest.mark.parametrize("variant", ["fil", "mda", "q11"])
 @pytest.mark.parametrize("mode, starts", [("smart", [20, 60]), ("retrigger", [0, 20, 60])])
 def test_native_eseq_repairs_keep_delay_tempo_title_and_suffix(variant, mode, starts):

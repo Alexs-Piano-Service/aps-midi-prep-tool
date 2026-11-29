@@ -128,6 +128,8 @@ def test_hash_rejects_symlinks(tmp_path, monkeypatch, when):
         path.symlink_to(target)
     except OSError:
         pytest.skip("Symbolic links are unavailable")
+    if not path.is_symlink():
+        pytest.skip("This environment did not create the requested symbolic link")
     if when == "after_read":
         path.unlink()
         path.write_bytes(target.read_bytes())
@@ -296,6 +298,8 @@ def test_duplicate_resolved_destinations_fail_before_backups_or_writes(tmp_path,
             alias.symlink_to(destination)
         except OSError:
             pytest.skip("Symbolic links are unavailable")
+        if not alias.is_symlink():
+            pytest.skip("This environment did not create the requested symbolic link")
     backups = []
 
     with pytest.raises(file_batch.FileBatchWriteError, match="Duplicate output destination"):
@@ -338,6 +342,8 @@ def test_publication_preserves_destination_symlink_and_existing_permissions(tmp_
         alias.symlink_to(target)
     except OSError:
         pytest.skip("Symbolic links are unavailable")
+    if not alias.is_symlink():
+        pytest.skip("This environment did not create the requested symbolic link")
     target.chmod(stat.S_IREAD | stat.S_IWRITE)
     original_mode = stat.S_IMODE(target.stat().st_mode)
     staged = _file(tmp_path, "prepared", b"new")

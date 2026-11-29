@@ -2,6 +2,8 @@
 
 import threading
 
+from .read_progress import YAMAHA_PIANOSOFT_CATALOG_NAMES
+
 
 class YamahaConsentRequest:
     def __init__(self):
@@ -20,20 +22,37 @@ class YamahaConsentRequest:
         return self._ready.wait(timeout)
 
 
-def session_requires_yamaha_consent(session, listing):
-    """Recognize protection or complete Smart fingerprints before handing off a read."""
+def listing_confirms_yamaha_pianosoft(listing):
+    """Recognize actual Yamaha catalog files without reading their contents."""
+    return any(
+        entry.path.casefold() in YAMAHA_PIANOSOFT_CATALOG_NAMES
+        for entry in getattr(listing, "entries", ()) if not entry.is_directory and not entry.directory
+    )
+
+
+def session_has_possible_yamaha_protection(session, listing):
+    """Recognize physical protection evidence without reading song fingerprints."""
     if any((report.get("sector_map") or {}).get("expected_yamaha_protection", 0)
            for report in (getattr(session, "gw_sector_reports", ()) or ())):
         return True
+    if not getattr(session, "source_boot_sector_repaired", False):
+        return False
+    return any(
+        entry.path.rsplit("/", 1)[-1].casefold() in {"pianodir.fil", "psong.mng"}
+        for entry in listing.entries if not entry.is_directory and not entry.directory
+    )
+
+
+def session_requires_yamaha_consent(session, listing):
+    """Recognize protection or complete Smart fingerprints before handing off a read."""
+    if session_has_possible_yamaha_protection(session, listing):
+        return True
     entries = {entry.path.rsplit("/", 1)[-1].casefold(): entry.path
                for entry in listing.entries if not entry.is_directory and not entry.directory}
-    if (getattr(session, "source_boot_sector_repaired", False)
-            and {"pianodir.fil", "psong.mng"}.intersection(entries)):
-        return True
     if "psong.mng" not in entries:
         return False
     from .smart_pianosoft import parse_smart_pianosoft_song_catalog
-    from .smart_pianosoft_midi import parse_sps_midi
+    from .smart_pianosoft_midi import validate_sps_fingerprints
 
     try:
         with open(session.extract_file(entries["psong.mng"]), "rb") as source:
@@ -44,7 +63,7 @@ def session_requires_yamaha_consent(session, listing):
             path = entries.get(song.filename.casefold())
             if path is None:
                 return False
-            parse_sps_midi(session.extract_file(path))
+            validate_sps_fingerprints(session.extract_file(path))
     except ValueError:
         return False
     return True

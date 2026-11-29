@@ -127,6 +127,14 @@ class LongMidiFilenameTests(unittest.TestCase):
                 return True
 
             @staticmethod
+            def _preparation_requires_dos83_filenames():
+                return False
+
+            @staticmethod
+            def _confirm_catalog_removal_for_long_names(_paths, **_kwargs):
+                return True
+
+            @staticmethod
             def _final_image_path(path):
                 return path
 

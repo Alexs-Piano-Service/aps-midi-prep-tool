@@ -6,6 +6,9 @@ import pytest
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
+from PySide6.QtCore import QPoint, QRect
+from PySide6.QtGui import QFont
+from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication, QCheckBox, QComboBox, QDialog, QLabel, QStackedWidget, QPushButton, QWidget
 
 from aps_midi_prep_tool_app import onboarding_dialog
@@ -83,9 +86,9 @@ def test_onboarding_displays_localized_bodies_notice_menu_paths_and_pagination(m
         buttons = {button.text() for button in dialog.findChildren(QPushButton)}
         assert {translate_text(label, code) for label in ("Back", "Next", "Close")} <= buttons
         for label, method_name in (
-            ("Read Floppy...", "load_floppy_drive"),
             ("Preparing for...", "choose_preparation_profile"),
-            ("Edit Titles", "browse_directory"),
+            ("Read Floppy", "load_floppy_drive"),
+            ("Open MIDI Folder", "browse_directory"),
         ):
             button = dialog.findChild(QPushButton, "launch_" + method_name)
             assert button.text() == translate_text(label, code)
@@ -122,6 +125,72 @@ def test_onboarding_displays_localized_bodies_notice_menu_paths_and_pagination(m
     assert inspected == [True]
     parent.deleteLater()
     app.processEvents()
+
+
+@pytest.mark.parametrize("code", ["en", "de"])
+def test_onboarding_large_font_pages_fit_actual_width_without_moving_dialog(monkeypatch, code):
+    app = QApplication.instance() or QApplication([])
+    original_font = QFont(app.font())
+    large_font = QFont(original_font)
+    large_font.setPointSize(14)
+    app.setFont(large_font)
+    parent = QWidget()
+    for method_name in ("load_floppy_drive", "choose_preparation_profile", "browse_directory"):
+        setattr(parent, method_name, lambda: None)
+
+    class Settings:
+        def value(self, key, default=None, **_kwargs):
+            return code if key == "language" else default
+
+    monkeypatch.setattr(onboarding_dialog, "QSettings", lambda *_args: Settings())
+    inspected = []
+
+    def inspect_dialog(dialog):
+        try:
+            dialog.show()
+            QTest.qWait(10)
+            selector = dialog.findChild(QComboBox)
+            stack = dialog.findChild(QStackedWidget)
+
+            def assert_contents_fit():
+                body = stack.currentWidget().findChild(QLabel)
+                assert body.height() >= body.heightForWidth(body.width())
+                for control in (
+                    selector, dialog.findChild(QCheckBox), *dialog.findChildren(QPushButton),
+                ):
+                    assert control.isVisible()
+                    bounds = QRect(control.mapTo(dialog, QPoint()), control.size())
+                    assert dialog.rect().contains(bounds)
+
+            assert_contents_fit()
+            for requested_width in (560, 950, 700):
+                # Native translated controls can impose a larger minimum width.
+                width = max(requested_width, dialog.minimumSizeHint().width())
+                dialog.resize(width, dialog.height())
+                dialog.move(35, 45)
+                QTest.qWait(10)
+                assert dialog.width() == width
+                position = dialog.pos()
+                assert position == QPoint(35, 45)
+                for index in (0, 3, 7, 10, 0):
+                    selector.setCurrentIndex(index)
+                    QTest.qWait(10)
+                    assert_contents_fit()
+                    assert dialog.width() == width
+                    assert dialog.pos() == position
+            inspected.append(True)
+            return QDialog.Accepted
+        finally:
+            dialog.close()
+
+    monkeypatch.setattr(QDialog, "exec", inspect_dialog)
+    try:
+        onboarding_dialog.show_first_time_dialog(parent=parent, force_show=True)
+        assert inspected == [True]
+    finally:
+        parent.deleteLater()
+        app.setFont(original_font)
+        app.processEvents()
 
 
 @pytest.mark.parametrize("method_name", ["load_floppy_drive", "choose_preparation_profile", "browse_directory"])
