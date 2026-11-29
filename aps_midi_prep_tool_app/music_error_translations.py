@@ -142,6 +142,53 @@ _add("End of Track meta event must have zero length.",
      "トラック終端メタイベントの長さは 0 でなければなりません。",
      "트랙 종료 메타 이벤트의 길이는 0이어야 합니다.",
      "音轨结束元事件的长度必须为零。")
+_add("Unexpected MIDI data after End of Track.",
+     "Datos MIDI inesperados después del fin de pista.",
+     "Données MIDI inattendues après la fin de piste.",
+     "Unerwartete MIDI-Daten nach dem Spurende.",
+     "Dati MIDI inattesi dopo la fine della traccia.",
+     "Dados MIDI inesperados após o fim da faixa.",
+     "Неочаквани MIDI данни след края на пистата.",
+     "Onverwachte MIDI-gegevens na het einde van de track.",
+     "Nieoczekiwane dane MIDI po końcu ścieżki.",
+     "トラック終端の後に予期しない MIDI データがあります。",
+     "트랙 종료 뒤에 예기치 않은 MIDI 데이터가 있습니다.",
+     "音轨结束后出现了意外的 MIDI 数据。")
+_add("Invalid MIDI-port metadata: a port declaration must contain exactly one byte.",
+     "Metadatos de puerto MIDI no válidos: una declaración de puerto debe contener exactamente un byte.",
+     "Métadonnées de port MIDI invalides : une déclaration de port doit contenir exactement un octet.",
+     "Ungültige MIDI-Port-Metadaten: Eine Portangabe muss genau ein Byte enthalten.",
+     "Metadati della porta MIDI non validi: una dichiarazione di porta deve contenere esattamente un byte.",
+     "Metadados de porta MIDI inválidos: uma declaração de porta deve conter exatamente um byte.",
+     "Невалидни метаданни за MIDI порт: декларацията за порт трябва да съдържа точно един байт.",
+     "Ongeldige MIDI-poortmetadata: een poortdeclaratie moet precies één byte bevatten.",
+     "Nieprawidłowe metadane portu MIDI: deklaracja portu musi zawierać dokładnie jeden bajt.",
+     "MIDI ポートのメタデータが無効です。ポートの宣言には正確に 1 バイトが必要です。",
+     "MIDI 포트 메타데이터가 잘못되었습니다. 포트 선언은 정확히 1바이트여야 합니다.",
+     "MIDI 端口元数据无效：端口声明必须恰好包含一个字节。")
+_add("Paired playback does not support split SysEx or F7 escape packets. "
+     "Their original message boundaries and timing cannot be preserved.",
+     "La reproducción emparejada no admite paquetes SysEx divididos ni paquetes de escape F7. "
+     "No se pueden conservar los límites ni la temporización originales de los mensajes.",
+     "La lecture appariée ne prend pas en charge les paquets SysEx fractionnés ni les paquets d’échappement F7. "
+     "Les limites et la synchronisation d’origine des messages ne peuvent pas être préservées.",
+     "Die gekoppelte Wiedergabe unterstützt keine aufgeteilten SysEx- oder F7-Escape-Pakete. "
+     "Ihre ursprünglichen Nachrichtengrenzen und Zeitabläufe können nicht erhalten werden.",
+     "La riproduzione abbinata non supporta pacchetti SysEx suddivisi o pacchetti di escape F7. "
+     "Non è possibile preservare i limiti e la temporizzazione originali dei messaggi.",
+     "A reprodução pareada não oferece suporte a pacotes SysEx divididos nem a pacotes de escape F7. "
+     "Não é possível preservar os limites e a temporização originais das mensagens.",
+     "Сдвоеното възпроизвеждане не поддържа разделени SysEx пакети или F7 escape пакети. "
+     "Оригиналните граници и времеви характеристики на съобщенията не могат да бъдат запазени.",
+     "Gekoppelde weergave ondersteunt geen gesplitste SysEx-pakketten of F7-escapepakketten. "
+     "De oorspronkelijke berichtgrenzen en timing kunnen niet behouden blijven.",
+     "Odtwarzanie sparowane nie obsługuje podzielonych pakietów SysEx ani pakietów escape F7. "
+     "Nie można zachować oryginalnych granic ani czasów komunikatów.",
+     "ペア再生では、分割された SysEx パケットや F7 エスケープパケットはサポートされていません。"
+     "元のメッセージ境界とタイミングを保持できません。",
+     "페어 재생은 분할된 SysEx 패킷이나 F7 이스케이프 패킷을 지원하지 않습니다. "
+     "원래 메시지 경계와 타이밍을 보존할 수 없습니다.",
+     "配对播放不支持拆分的 SysEx 数据包或 F7 转义数据包。无法保留其原始消息边界和时序。")
 _add("SysEx event exceeds track bounds.",
      "El evento SysEx supera los límites de la pista.", "L’événement SysEx dépasse les limites de la piste.",
      "Das SysEx-Ereignis überschreitet die Spurgrenzen.", "L’evento SysEx supera i limiti della traccia.",

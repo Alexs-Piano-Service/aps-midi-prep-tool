@@ -9,6 +9,7 @@ import pytest
 from aps_midi_prep_tool_app.conversion_review import localize_music_error
 from aps_midi_prep_tool_app.eseq_converter import parse_eseq_bytes
 from aps_midi_prep_tool_app.message_catalog import SUPPORTED_LANGUAGES, translate_text
+from aps_midi_prep_tool_app.midi_playback_validation import validate_playback_smf
 from aps_midi_prep_tool_app.midi_type0_converter import _convert_midi_bytes_to_type0, _parse_track_events
 from aps_midi_prep_tool_app.music_error_translations import MUSIC_ERROR_TRANSLATIONS
 
@@ -42,6 +43,11 @@ def _legacy_eseq_with_ending(ending):
     return bytes(header) + b"\xF1\x00" + b"\xF6" * 2048 + ending
 
 
+def _validate_playback_track(track):
+    header = b"MThd\x00\x00\x00\x06\x00\x00\x00\x01\x00\x60MTrk"
+    validate_playback_smf(header + len(track).to_bytes(4, "big") + track)
+
+
 def test_parser_error_catalog_covers_every_language_and_preserves_parameters():
     for source, translations in MUSIC_ERROR_TRANSLATIONS.items():
         assert set(translations) == set(LANGUAGES) - {"en"}, source
@@ -53,7 +59,8 @@ def test_parser_error_catalog_covers_every_language_and_preserves_parameters():
 
 def test_every_static_music_parser_diagnostic_has_a_translation():
     root = Path(__file__).resolve().parents[1] / "aps_midi_prep_tool_app"
-    for module in ("midi_type0_converter", "eseq_converter", "eseq_legacy", "eseq_inspection", "conversion_review"):
+    for module in ("midi_type0_converter", "midi_playback_validation", "eseq_converter",
+                   "eseq_legacy", "eseq_inspection", "conversion_review"):
         for node in ast.walk(ast.parse((root / f"{module}.py").read_text(encoding="utf-8"))):
             if not (isinstance(node, ast.Raise) and isinstance(node.exc, ast.Call) and node.exc.args):
                 continue
@@ -74,12 +81,15 @@ def test_every_static_music_parser_diagnostic_has_a_translation():
     (_parse_track_events, b"\x00\xf5"),
     (_parse_track_events, b"\x81"),
     (_parse_track_events, b"\x00\xff\x2f\x01\x00\x00\x90\x3c\x40"),
+    (_validate_playback_track, b"\x00\xff\x2f\x00\x00\x90\x3c\x40"),
+    (_validate_playback_track, b"\x00\xf0\x02\x7e\x7f\x00\xf7\x03\x09\x01\xf7\x00\xff\x2f\x00"),
+    (_validate_playback_track, b"\x00\xff\x21\x00\x00\xff\x2f\x00"),
     (parse_eseq_bytes, b"short"),
     (parse_eseq_bytes, b"\x00" * 160),
     (parse_eseq_bytes, _eseq_with_invalid_channel_data()),
     (parse_eseq_bytes, _legacy_eseq_with_ending(b"")),
     (parse_eseq_bytes, _legacy_eseq_with_ending(b"\xF2\x90\x3C\x40")),
-), ids=("short-midi", "unknown-midi-format", "short-note", "unknown-status", "short-vlq", "nonzero-end-of-track-length", "short-eseq", "missing-eseq-signature", "invalid-eseq-channel-data", "missing-legacy-eseq-end", "trailing-legacy-eseq-data"))
+), ids=("short-midi", "unknown-midi-format", "short-note", "unknown-status", "short-vlq", "nonzero-end-of-track-length", "trailing-midi-track-data", "split-sysex", "empty-midi-port", "short-eseq", "missing-eseq-signature", "invalid-eseq-channel-data", "missing-legacy-eseq-end", "trailing-legacy-eseq-data"))
 def test_real_parser_failures_translate_and_preserve_path_context(language, parse, data):
     with pytest.raises(ValueError) as caught:
         parse(data)

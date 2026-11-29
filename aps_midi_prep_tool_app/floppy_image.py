@@ -5882,7 +5882,15 @@ def retain_floppy_recovery_capture(source_path, diagnostics, *, temporary_parent
     return details
 
 
-def save_floppy_recovery_capture(diagnostics, output_path):
+def floppy_recovery_capture_output_paths(output_path):
+    """Resolve both capture outputs before checking replacement approval."""
+    output_path = os.path.abspath(os.fspath(output_path))
+    if not output_path.lower().endswith(".img"):
+        output_path += ".img"
+    return output_path, output_path + ".json"
+
+
+def save_floppy_recovery_capture(diagnostics, output_path, *, expected_hashes=None):
     """Export a retained acquisition and coverage report without rereading media."""
     from .helpers.file_batch import FileBatchWriteError, publish_file_batch
 
@@ -5890,10 +5898,12 @@ def save_floppy_recovery_capture(diagnostics, output_path):
     source = details.get("partial_capture_path", "")
     if not source or not os.path.isfile(source):
         raise FloppyImageError("No retained partial capture is available.")
-    output_path = os.path.abspath(os.fspath(output_path))
-    if not output_path.lower().endswith(".img"):
-        output_path += ".img"
-    report_path = output_path + ".json"
+    output_path, report_path = floppy_recovery_capture_output_paths(output_path)
+    # Every destination needs an expectation. Omitting approval must never
+    # silently authorize replacement, including the generated report.
+    approved = {os.path.abspath(os.fspath(path)): digest
+                for path, digest in (expected_hashes or {}).items()}
+    expected = {path: approved.get(path) for path in (output_path, report_path)}
     image_temp = _capture_temp_output_path(output_path, suffix=".img")
     report_temp = _capture_temp_output_path(report_path, suffix=".json")
     try:
@@ -5903,7 +5913,9 @@ def save_floppy_recovery_capture(diagnostics, output_path):
         with open(report_temp, "w", encoding="utf-8") as handle:
             json.dump(details, handle, ensure_ascii=False, indent=2)
         try:
-            publish_file_batch(((image_temp, output_path), (report_temp, report_path)))
+            publish_file_batch(
+                ((image_temp, output_path), (report_temp, report_path)), expected_hashes=expected,
+            )
         except FileBatchWriteError as exc:
             retained_paths = tuple(getattr(exc, "retained_paths", ()))
             if not exc.rollback_errors and not exc.recovery_directory and not retained_paths:

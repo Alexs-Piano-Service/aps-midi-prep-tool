@@ -35,6 +35,16 @@ with release sections grouped by version and date.
 
 ### Fixed
 
+- Translate the new paired MIDI validation errors in every supported language.
+- Confirm replacement of both the final partial-capture image and its JSON
+  report, and preserve existing outputs if either destination changes before
+  publication.
+- Cancel audio rendering on Escape or window closure, keeping render dialogs
+  and the main event loop alive until their workers finish, even when hidden.
+- Preserve re-added Yamaha catalogs through automatic image preparation and
+  subsequent folder or image exports.
+- Keep legacy pedal repair state separate for each MIDI port so unrelated
+  resets cannot suppress or misroute pedal releases.
 - Clear unfinished Yamaha catalog changes when Undo All follows a partially
   successful Save. Restore catalog rows from the files still on disk and keep
   song-title edits that were already saved.

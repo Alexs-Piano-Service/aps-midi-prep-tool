@@ -1,3 +1,4 @@
+import hashlib
 import json
 from pathlib import Path
 
@@ -73,6 +74,10 @@ def _capture_export_paths(tmp_path, existing):
     return source, image, report, diagnostics
 
 
+def _approved_outputs(*paths):
+    return {str(path): hashlib.sha256(path.read_bytes()).hexdigest() for path in paths}
+
+
 def _assert_capture_export_unchanged(source, image, report, diagnostics, existing, recovery_error=None):
     assert source.read_bytes() == b"new partial capture"
     assert diagnostics == {"partial_capture_path": str(source), "sector_states": [1, 3, 0]}
@@ -119,7 +124,9 @@ def test_report_replacement_failure_restores_existing_capture_pair(tmp_path, mon
     monkeypatch.setattr(floppy_image.os, "replace", fail_report_replace)
 
     with pytest.raises(floppy_image.FloppyImageError, match="Report replacement failed") as caught:
-        floppy_image.save_floppy_recovery_capture(diagnostics, image)
+        floppy_image.save_floppy_recovery_capture(
+            diagnostics, image, expected_hashes=_approved_outputs(image, report),
+        )
 
     _assert_capture_export_unchanged(source, image, report, diagnostics, existing=True,
                                      recovery_error=caught.value)
@@ -184,7 +191,9 @@ def test_capture_export_incomplete_rollback_reports_retained_recovery_copies(tmp
     monkeypatch.setattr(file_batch, "atomic_write_bytes", fail_report_and_restore)
 
     with pytest.raises(floppy_image.FloppyImageError, match="Recovery copies and a manifest") as error:
-        floppy_image.save_floppy_recovery_capture(diagnostics, image)
+        floppy_image.save_floppy_recovery_capture(
+            diagnostics, image, expected_hashes=_approved_outputs(image, report),
+        )
 
     recovery = Path(error.value.recovery_directory)
     assert str(recovery) in str(error.value)

@@ -151,13 +151,13 @@ def test_partial_save_remembers_only_success(window, tmp_path, monkeypatch):
     output = tmp_path / 'chosen' / 'saved.img'; output.parent.mkdir()
     window.lastPartialRecoveryDiagnostics = {'partial_capture_path': str(source)}
     defaults = []
-    monkeypatch.setattr(main_window.QFileDialog, 'getSaveFileName', lambda *a: (defaults.append(a[2]) or str(output), ''))
-    def fail(*a): raise PermissionError('denied')
+    monkeypatch.setattr(main_window.QFileDialog, 'getSaveFileName', lambda *a, **k: (defaults.append(a[2]) or str(output), ''))
+    def fail(*a, **kwargs): raise PermissionError('denied')
     monkeypatch.setattr(image, 'save_floppy_recovery_capture', fail)
     window.save_partial_recovery_capture()
     assert not window.settings.value(capture_save.SETTING_CAPTURE_DIRECTORY)
     assert source.read_bytes() == b'partial'
-    monkeypatch.setattr(image, 'save_floppy_recovery_capture', lambda *a: (str(output), str(output)+'.json'))
+    monkeypatch.setattr(image, 'save_floppy_recovery_capture', lambda *a, **k: (str(output), str(output)+'.json'))
     window.save_partial_recovery_capture()
     assert window.settings.value(capture_save.SETTING_CAPTURE_DIRECTORY) == str(output.parent)
     assert all(Path(p).is_absolute() for p in defaults)

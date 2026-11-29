@@ -1555,14 +1555,15 @@ def _normalize_disklavier_merged_events(merged_events):
         and not channel1_has_pedal_controller
     )
     routed_pedal_values = {}
-    for abs_tick, track_index, order, raw in sorted(merged_events, key=lambda item: item[:-1]):
+    for event, port in _events_with_midi_ports(merged_events):
+        abs_tick, track_index, order, raw = event
         if should_remap_legacy_pedal:
             normalized_raw, event_changed = normalize_disklavier_raw_midi_event(raw)
             changed = changed or event_changed
             if event_changed:
-                routed_pedal_values[raw[1]] = raw[2]
+                routed_pedal_values.setdefault(port, {})[raw[1]] = raw[2]
             elif _is_midi_system_reset(raw):
-                routed_pedal_values.clear()
+                routed_pedal_values.pop(port, None)
         else:
             normalized_raw = raw
         normalized.append((abs_tick, track_index, order, normalized_raw))
@@ -1574,12 +1575,11 @@ def _normalize_disklavier_merged_events(merged_events):
         ):
             # Keep the source reset and carry its pedal releases to the piano.
             # Equal ordering keys place these releases immediately after CC121.
-            for controller, value in routed_pedal_values.items():
+            for controller, value in routed_pedal_values.pop(port, {}).items():
                 if value:
                     release = bytes([0xB0 | DISKLAVIER_PIANO_CHANNEL, controller, 0])
                     normalized.append((abs_tick, track_index, order, release))
                     changed = True
-            routed_pedal_values.clear()
 
     missing_program_ports = set(first_notes_by_port)
     for event, port in _events_with_midi_ports(normalized):

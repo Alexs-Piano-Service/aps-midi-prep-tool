@@ -138,8 +138,9 @@ def test_retained_capture_dialog_and_save_filter_are_localized(
     window._exec_child_dialog = inspect
     picker_calls = []
 
-    def choose_path(_parent, caption, _initial, file_filter):
+    def choose_path(_parent, caption, _initial, file_filter, **kwargs):
         assert os.path.isabs(_initial)
+        assert kwargs["options"] & main_window.QFileDialog.DontConfirmOverwrite
         picker_calls.append((caption, file_filter))
         return "", ""
 

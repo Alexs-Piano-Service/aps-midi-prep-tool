@@ -5503,6 +5503,8 @@ class BatchAudioRenderDialog(QDialog):
         super().__init__(parent)
         self.items = list(items or [])
         self.render_worker = None
+        self._close_pending_result = None
+        self._waiting_parent_closes = set()
         self.language = _message_parent_language(parent)
         self.t = lambda text: translate_text(text, self.language)
 
@@ -5633,6 +5635,8 @@ class BatchAudioRenderDialog(QDialog):
             self.output_edit.setText(directory)
 
     def start_render(self):
+        if self.render_worker is not None or self._close_pending_result is not None:
+            return
         output_format = self.format_combo.currentData() or "wav"
         if not _find_fluidsynth_command():
             QMessageBox.warning(
@@ -5682,6 +5686,8 @@ class BatchAudioRenderDialog(QDialog):
         self.status_label.setText(self.t(message or "Rendering audio..."))
 
     def _on_render_finished(self, rendered_count, failures):
+        if self._close_pending_result is not None:
+            return
         failures = list(failures or [])
         if failures:
             detail = "\n".join(failures[:12])
@@ -5708,6 +5714,8 @@ class BatchAudioRenderDialog(QDialog):
         self._log_event("Completed", rendered=rendered_count, failures=len(failures))
 
     def _on_render_failed(self, message):
+        if self._close_pending_result is not None:
+            return
         if "cancelled" in str(message or "").lower():
             self.status_label.setText(self.t("Audio render cancelled."))
             self._log_event("Cancelled")
@@ -5731,6 +5739,8 @@ class BatchAudioRenderDialog(QDialog):
         self.cancel_button.setVisible(False)
         self.close_button.setEnabled(True)
         self._refresh_state()
+        if self._close_pending_result is not None:
+            self.done(self._close_pending_result)
 
     def cancel_render(self):
         if self.render_worker is not None:
@@ -5738,17 +5748,38 @@ class BatchAudioRenderDialog(QDialog):
             self.status_label.setText(self.t("Cancelling audio render..."))
 
     def done(self, result):
-        if not _defer_close_for_soundfont_workers(self):
+        self._close_pending_result = result
+        soundfont_busy = _defer_close_for_soundfont_workers(self)
+        if self.render_worker is not None:
+            self.cancel_render()
+            self.setEnabled(False)
+            return
+        if not soundfont_busy:
+            self._close_pending_result = None
+            self.setEnabled(True)
             super().done(result)
 
     def closeEvent(self, event):
+        if self.render_worker is not None:
+            event.ignore()
+            self.reject()
+            return
         if _defer_close_for_soundfont_workers(self):
             event.ignore()
             return
-        if self.render_worker is not None:
-            self.render_worker.cancel()
-            self.render_worker.wait(3000)
         super().closeEvent(event)
+
+
+def _defer_close_for_audio_render_workers(owner):
+    """Retain every render dialog, including hidden ones, until its thread stops."""
+    dialogs = [dialog for dialog in owner.findChildren(BatchAudioRenderDialog)
+               if dialog.render_worker is not None]
+    for dialog in dialogs:
+        if id(owner) not in dialog._waiting_parent_closes:
+            dialog._waiting_parent_closes.add(id(owner))
+            dialog.finished.connect(owner.close)
+        dialog.reject()
+    return bool(dialogs)
 
 
 class FileInspectionDialog(QDialog):
@@ -17474,7 +17505,8 @@ class MidiTitleWindow(SelfUpdateMixin, PendingChangesMixin, CatalogActionsMixin,
         return dict(getattr(self, "lastDiskReadDiagnostics", {}) or {})
 
     def save_partial_recovery_capture(self):
-        from .floppy_image import save_floppy_recovery_capture
+        from .floppy_image import floppy_recovery_capture_output_paths, save_floppy_recovery_capture
+        from .helpers.file_batch import _checked_file_hash
 
         diagnostics = getattr(self, "lastPartialRecoveryDiagnostics", {}) or {}
         source_path = diagnostics.get("partial_capture_path", "")
@@ -17484,11 +17516,28 @@ class MidiTitleWindow(SelfUpdateMixin, PendingChangesMixin, CatalogActionsMixin,
         output_path, _filter = QFileDialog.getSaveFileName(
             self, self._lt("Save partial capture..."),
             capture_save_path(self.settings, "partial-recovery.img"), self._lt("Raw floppy image (*.img)"),
+            options=QFileDialog.DontConfirmOverwrite,
         )
         if not output_path:
             return
         try:
-            image_path, report_path = save_floppy_recovery_capture(diagnostics, output_path)
+            output_path, report_path = floppy_recovery_capture_output_paths(output_path)
+            expected = {path: _checked_file_hash(path)[0] if os.path.lexists(path) else None
+                        for path in (output_path, report_path)}
+            existing = [path for path, digest in expected.items() if digest is not None]
+            if existing:
+                answer = QMessageBox.question(
+                    self, self._t("save_as.overwrite.title"),
+                    self._t("save_as.overwrite.prompt", count=len(existing),
+                            folder=os.path.dirname(output_path),
+                            files="\n".join(os.path.basename(path) for path in existing)),
+                    QMessageBox.Yes | QMessageBox.No, QMessageBox.No,
+                )
+                if answer != QMessageBox.Yes:
+                    return
+            image_path, report_path = save_floppy_recovery_capture(
+                diagnostics, output_path, expected_hashes=expected,
+            )
         except Exception as exc:
             self._show_operation_error("Save Failed", "Could not save the partial capture", exc)
             return
@@ -18395,7 +18444,9 @@ class MidiTitleWindow(SelfUpdateMixin, PendingChangesMixin, CatalogActionsMixin,
         return "keep", do_all
 
     def closeEvent(self, event):
-        if _defer_close_for_soundfont_workers(self):
+        soundfont_busy = _defer_close_for_soundfont_workers(self)
+        render_busy = _defer_close_for_audio_render_workers(self)
+        if soundfont_busy or render_busy:
             event.ignore()
             return
         update_dialog = getattr(self, "selfUpdateDialog", None)
@@ -22294,6 +22345,21 @@ class MidiTitleWindow(SelfUpdateMixin, PendingChangesMixin, CatalogActionsMixin,
             return os.path.normpath(value).replace("\\", "/").casefold()
 
         target = key(path)
+        layer = getattr(self, "_preparation_layer", None)
+        if layer is not None:
+            from .preparation_layer import PREPARATION_ID_ROLE
+
+            # Re-adding a catalog restores the same logical row. A fresh ID
+            # would make the next preparation rebase treat the original as
+            # removed and discard the newly staged replacement for its path.
+            identity = next((row[1].data(PREPARATION_ID_ROLE)
+                             for row in layer.before["rows"]
+                             if row[1] is not None and key(row[1].text()) == target), None)
+            if identity:
+                for row in range(self.table.rowCount()):
+                    item = self.table.item(row, 1)
+                    if item is not None and key(item.text()) == target:
+                        item.setData(PREPARATION_ID_ROLE, identity)
         omissions = self.pendingImageCatalogOmissions if image_mode else self.pendingRegularCatalogOmissions
         omissions.difference_update(value for value in tuple(omissions) if key(value) == target)
         if not image_mode:
