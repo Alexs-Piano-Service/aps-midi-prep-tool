@@ -193,8 +193,11 @@ from .onboarding_dialog import onboarding_text, show_first_time_dialog
 from .pending_changes import PendingChangesMixin, manual_midi_batch, manual_midi_inspection_action, staged_batch
 from .self_update_ui import SelfUpdateMixin
 from .helpers.atomic_file import atomic_write_bytes
+from .audio_export import capture_audio_output, publish_audio_output
 from .preview_audio_cache import PreviewAudioCache, file_identity, preview_cache_key
-from .soundfont_network import SoundFontRequestCancellation, open_soundfont_url
+from .soundfont_network import (
+    RequestCancellation, SoundFontRequestCancellation, open_cancellable_url, open_soundfont_url,
+)
 from .helpers.file_batch import FileBatchWriteError, publish_file_batch
 from .helpers.file_backup import copy_file_backup, plan_file_backups, unique_backup_path
 from .helpers.output_names import SETTING_RANDOM_OUTPUT_SUFFIXES, random_output_suffixes_enabled
@@ -2683,10 +2686,7 @@ def _render_midi_file_to_wav(
     _deprioritize_preview_process(process)
     while process.poll() is None:
         if cancel_callback is not None and cancel_callback():
-            try:
-                process.terminate()
-            except Exception:
-                pass
+            _stop_audio_export_process(process)
             raise RuntimeError("Audio rendering cancelled.")
         time.sleep(0.075)
     stdout, stderr = process.communicate()
@@ -2697,6 +2697,19 @@ def _render_midi_file_to_wav(
         raise RuntimeError(f"FluidSynth could not render audio{detail}")
     if not os.path.isfile(output_path) or os.path.getsize(output_path) <= 0:
         raise RuntimeError("FluidSynth did not create an audio file.")
+
+
+def _stop_audio_export_process(process):
+    """Release renderer/encoder output handles before removing staging."""
+    try:
+        process.terminate()
+    except OSError:
+        pass
+    try:
+        process.communicate(timeout=2)
+    except subprocess.TimeoutExpired:
+        process.kill()
+        process.communicate()
 
 
 def _convert_wav_for_audio_export(wav_path, output_path, output_format, cancel_callback=None):
@@ -2722,14 +2735,12 @@ def _convert_wav_for_audio_export(wav_path, output_path, output_format, cancel_c
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
         text=True,
+        errors="replace",
         **windows_subprocess_kwargs(),
     )
     while process.poll() is None:
         if cancel_callback is not None and cancel_callback():
-            try:
-                process.terminate()
-            except Exception:
-                pass
+            _stop_audio_export_process(process)
             raise RuntimeError("Audio rendering cancelled.")
         time.sleep(0.075)
     stdout, stderr = process.communicate()
@@ -2737,7 +2748,12 @@ def _convert_wav_for_audio_export(wav_path, output_path, output_format, cancel_c
         detail = (stderr or stdout or "").strip()
         if detail:
             detail = f": {detail.splitlines()[-1]}"
-        raise RuntimeError(f"LAME could not create MP3 audio{detail}")
+        exit_code = str(process.returncode)
+        if sys.platform == "win32":
+            # Windows loader failures often have no stderr; retain the status
+            # code so a missing runtime DLL can be diagnosed from the report.
+            exit_code += f", 0x{process.returncode & 0xFFFFFFFF:08X}"
+        raise RuntimeError(f"LAME could not create MP3 audio (exit code {exit_code}){detail}")
     if not os.path.isfile(output_path) or os.path.getsize(output_path) <= 0:
         raise RuntimeError("MP3 file was not created.")
 
@@ -4435,7 +4451,7 @@ class BatchAudioRenderWorker(QThread):
         ext = self.output_format
         path = os.path.join(self.output_dir, f"{stem}.{ext}")
         counter = 2
-        while os.path.exists(path):
+        while os.path.lexists(path):
             path = os.path.join(self.output_dir, f"{stem}_{counter}.{ext}")
             counter += 1
         return path
@@ -4494,12 +4510,17 @@ class BatchAudioRenderWorker(QThread):
                         cancel_callback=self._cancel_requested,
                         gain=0.8 * self.volume_percent / 100.0,
                     )
-                    _convert_wav_for_audio_export(
-                        wav_path,
-                        output_path,
-                        self.output_format,
-                        cancel_callback=self._cancel_requested,
-                    )
+                    with tempfile.TemporaryDirectory(prefix=".aps_audio_", dir=self.output_dir) as staging:
+                        staged_output = os.path.join(staging, f"output.{self.output_format}")
+                        _convert_wav_for_audio_export(
+                            wav_path,
+                            staged_output,
+                            self.output_format,
+                            cancel_callback=self._cancel_requested,
+                        )
+                        publish_audio_output(
+                            staged_output, output_path, cancel_callback=self._cancel_requested,
+                        )
                     rendered_count += 1
                 except Exception as exc:
                     if "cancelled" in str(exc).lower():
@@ -4533,12 +4554,15 @@ class InspectionAudioRenderWorker(QThread):
         output_format,
         volume_percent=100,
         parent=None,
+        *,
+        expected_output=None,
     ):
         super().__init__(parent)
         self.midi_bytes = bytes(midi_bytes or b"")
         self.soundfont_path = str(soundfont_path or "")
         self.output_path = str(output_path or "")
         self.output_format = str(output_format or "wav").lower()
+        self.expected_output = expected_output
         self.volume_percent = _clamped_percent(
             volume_percent,
             default=100,
@@ -4612,10 +4636,11 @@ class InspectionAudioRenderWorker(QThread):
                 self.output_format,
                 cancel_callback=self._cancel_requested,
             )
-            if self._cancel_requested():
-                raise RuntimeError("Audio rendering cancelled.")
-            os.replace(staged_output_path, self.output_path)
-            staged_output_path = ""
+            publish_audio_output(
+                staged_output_path, self.output_path,
+                expected_output=self.expected_output,
+                cancel_callback=self._cancel_requested,
+            )
             self.renderFinished.emit(self.output_path)
         except Exception as exc:
             self.renderFailed.emit(str(exc))
@@ -5771,9 +5796,10 @@ class BatchAudioRenderDialog(QDialog):
 
 
 def _defer_close_for_audio_render_workers(owner):
-    """Retain every render dialog, including hidden ones, until its thread stops."""
+    """Retain audio dialogs, including hidden ones, until finished slots run."""
     dialogs = [dialog for dialog in owner.findChildren(BatchAudioRenderDialog)
                if dialog.render_worker is not None]
+    dialogs.extend(dialog for dialog in owner.findChildren(FileInspectionDialog) if dialog.is_busy)
     for dialog in dialogs:
         if id(owner) not in dialog._waiting_parent_closes:
             dialog._waiting_parent_closes.add(id(owner))
@@ -5847,6 +5873,8 @@ class FileInspectionDialog(QDialog):
         self._playback_clock_started_at = 0.0
         self._midi_playback_clock_active = False
         self._closing = False
+        self._close_pending_result = None
+        self._waiting_parent_closes = set()
         self.player = QMediaPlayer(self)
         self.audio_output = QAudioOutput(self)
         self.audio_output.setVolume(0.35)
@@ -7275,7 +7303,7 @@ class FileInspectionDialog(QDialog):
         )
 
     def _render_inspected_song(self, _checked=False):
-        if self.inspection_render_worker is not None:
+        if self.inspection_render_worker is not None or getattr(self, "_closing", False):
             return
         soundfont_path = self.soundfont_combo.currentData() or ""
         if not _find_fluidsynth_command():
@@ -7305,6 +7333,7 @@ class FileInspectionDialog(QDialog):
                 f"{self.t('WAV Audio')} (*.wav);;"
                 f"{self.t('MP3 Audio')} (*.mp3)"
             ),
+            options=QFileDialog.DontConfirmOverwrite,
         )
         if not output_path:
             return
@@ -7331,6 +7360,19 @@ class FileInspectionDialog(QDialog):
             return
 
         try:
+            expected_output = None
+            if os.path.lexists(output_path):
+                expected_output = capture_audio_output(output_path)
+                language = _message_parent_language(self)
+                if QMessageBox.question(
+                    self, catalog_tr("save_as.overwrite.title", language),
+                    catalog_tr("save_as.overwrite.prompt", language, count=1,
+                               folder=os.path.dirname(os.path.abspath(output_path)),
+                               files=os.path.basename(output_path)),
+                    QMessageBox.Yes | QMessageBox.No, QMessageBox.No,
+                ) != QMessageBox.Yes:
+                    return
+                expected_output.check_unchanged(output_path)
             midi_bytes = self._inspection_render_midi_bytes()
         except Exception as exc:
             QMessageBox.warning(
@@ -7352,6 +7394,7 @@ class FileInspectionDialog(QDialog):
             output_format,
             volume_percent=self._preview_volume_percent(),
             parent=self,
+            expected_output=expected_output,
         )
         worker.renderProgress.connect(
             self._on_inspection_render_progress
@@ -7373,7 +7416,7 @@ class FileInspectionDialog(QDialog):
         worker.start()
 
     def _render_all_inspected_songs(self, output_format):
-        if self.inspection_render_worker is not None:
+        if self.inspection_render_worker is not None or getattr(self, "_closing", False):
             return
         output_format = str(output_format or "wav").lower()
         soundfont_path = self.soundfont_combo.currentData() or ""
@@ -7495,6 +7538,8 @@ class FileInspectionDialog(QDialog):
         self.preview_progress_bar.setVisible(True)
 
     def _on_inspection_render_finished(self, output_path):
+        if self._closing:
+            return
         self.preview_progress_bar.setVisible(False)
         self.preview_progress_label.setText(
             f"{self.t('Rendered song')}: {output_path}"
@@ -7530,6 +7575,8 @@ class FileInspectionDialog(QDialog):
         rendered_count,
         failures,
     ):
+        if self._closing:
+            return
         failures = list(failures or [])
         self.preview_progress_bar.setVisible(False)
         self.preview_progress_label.setText(
@@ -7599,6 +7646,7 @@ class FileInspectionDialog(QDialog):
         if worker is not None:
             worker.deleteLater()
         self._set_inspection_rendering(False)
+        self._finish_pending_close()
 
     def _toggle_playback(self):
         if (
@@ -7809,7 +7857,7 @@ class FileInspectionDialog(QDialog):
             self._start_audio_preview_render(autoplay=True)
 
     def _start_audio_preview_render(self, *, autoplay):
-        if self.preview_render_worker is not None:
+        if self.preview_render_worker is not None or self._closing:
             return
         handle, path = tempfile.mkstemp(prefix="aps_preview_", suffix=".wav")
         os.close(handle)
@@ -7913,6 +7961,8 @@ class FileInspectionDialog(QDialog):
             self.playback_timer.start()
 
     def _on_midi_output_failed(self, message):
+        if self._closing:
+            return
         if self._midi_playback_clock_active:
             position_ms = self._smoothed_playback_position_ms()
             self._midi_playback_clock_active = False
@@ -7941,6 +7991,7 @@ class FileInspectionDialog(QDialog):
         self.output_combo.setEnabled(True)
         self.refresh_outputs_button.setEnabled(True)
         self.play_button.setEnabled(bool(self.visible_notes) and self.preview_render_worker is None)
+        self._finish_pending_close()
 
     def _on_preview_render_progress(self, step, total, message):
         self.preview_progress_label.setVisible(True)
@@ -8227,6 +8278,7 @@ class FileInspectionDialog(QDialog):
                 or self._smooth_playback_is_active()
             )
             self._start_audio_preview_render(autoplay=autoplay)
+        self._finish_pending_close()
 
     def _start_preview_playback(
         self,
@@ -8733,35 +8785,58 @@ class FileInspectionDialog(QDialog):
         if handoff_active:
             self._clear_preview_audio()
 
-    def done(self, result):
-        if not _defer_close_for_soundfont_workers(self):
-            super().done(result)
+    @property
+    def is_busy(self):
+        # A returned run() is not enough: retain the owner until its finished
+        # handlers release the workers and their temporary files.
+        return any(worker is not None for worker in (
+            self.preview_render_worker, self.inspection_render_worker, self.midi_output_worker,
+        ))
 
-    def closeEvent(self, event):
-        if _defer_close_for_soundfont_workers(self):
-            event.ignore()
+    def _finish_pending_close(self):
+        if self._close_pending_result is None:
             return
-        self._closing = True
-        self._midi_playback_clock_active = False
-        self._live_synth_clock_active = False
-        self.playback_timer.stop()
-        self._cancel_audio_handoff(remove_new_path=True)
-        if self.live_synth_process is not None:
-            self.live_synth_process.stop_playback()
-            if not self.live_synth_process.waitForFinished(2000):
-                self.live_synth_process.kill()
-                self.live_synth_process.waitForFinished(1000)
+        soundfont_busy = _defer_close_for_soundfont_workers(self)
+        if self.is_busy or soundfont_busy:
+            return
+        self._clear_preview_audio()
+        result = self._close_pending_result
+        self._close_pending_result = None
+        super().done(result)
+
+    def done(self, result):
+        if self._close_pending_result is None:
+            self._close_pending_result = result
+        if not self._closing:
+            self._closing = True
+            self.setEnabled(False)
+            self._preview_render_autoplay = False
+            self._preview_rebuild_pending = False
+            self._midi_playback_clock_active = False
+            self._live_synth_clock_active = False
+            self.playback_timer.stop()
+            self.player.stop()
+            self._cancel_audio_handoff(remove_new_path=True)
+            process = self.live_synth_process
+            if process is not None:
+                process.stop_playback()
+                if not process.waitForFinished(2000):
+                    process.kill()
+                    process.waitForFinished(1000)
         if self.midi_output_worker is not None:
             self.midi_output_worker.stop()
-            self.midi_output_worker.wait(2000)
         if self.preview_render_worker is not None:
             self.preview_render_worker.cancel()
-            self.preview_render_worker.wait(3000)
         if self.inspection_render_worker is not None:
             self.inspection_render_worker.cancel()
-            self.inspection_render_worker.wait(3000)
-        self._clear_preview_audio()
-        super().closeEvent(event)
+        self._finish_pending_close()
+
+    def closeEvent(self, event):
+        self.reject()
+        if self._close_pending_result is not None:
+            event.ignore()
+        else:
+            event.accept()
 
 
 class WriteProtectToggle(QToolButton):
@@ -8857,9 +8932,15 @@ class UpdateCheckWorker(QThread):
     def __init__(self, url, parent=None):
         super().__init__(parent)
         self.url = str(url or "")
+        self._network_cancellation = RequestCancellation()
+
+    def cancel(self):
+        self.requestInterruption()
+        self._network_cancellation.cancel()
 
     def run(self):
         try:
+            self._network_cancellation.check()
             request = urllib.request.Request(
                 self.url,
                 headers={
@@ -8867,8 +8948,10 @@ class UpdateCheckWorker(QThread):
                     "User-Agent": f"{APP_NAME}/{APP_VERSION}",
                 },
             )
-            with urllib.request.urlopen(request, timeout=8) as response:
+            with open_cancellable_url(request, timeout=8, cancellation=self._network_cancellation) as response:
                 payload = response.read(1024 * 1024)
+            if self.isInterruptionRequested():
+                return
             data = json.loads(payload.decode("utf-8"))
             if not isinstance(data, dict):
                 raise ValueError("The update document did not contain a JSON object.")
@@ -8881,9 +8964,11 @@ class UpdateCheckWorker(QThread):
                 raise ValueError("The update document does not include latest_version.")
             self.updateChecked.emit(data)
         except urllib.error.URLError as exc:
-            self.updateCheckFailed.emit(str(getattr(exc, "reason", exc)))
+            if not self.isInterruptionRequested():
+                self.updateCheckFailed.emit(str(getattr(exc, "reason", exc)))
         except Exception as exc:
-            self.updateCheckFailed.emit(str(exc))
+            if not self.isInterruptionRequested():
+                self.updateCheckFailed.emit(str(exc))
 
 
 class BugReportSubmitWorker(QThread):
@@ -8900,6 +8985,11 @@ class BugReportSubmitWorker(QThread):
         self.result = {}
         self.error_message = ""
         self.error_detail = ""
+        self._network_cancellation = RequestCancellation()
+
+    def cancel(self):
+        self.requestInterruption()
+        self._network_cancellation.cancel()
 
     @classmethod
     def _is_connectivity_exception(cls, exc):
@@ -8956,7 +9046,9 @@ class BugReportSubmitWorker(QThread):
                 headers=headers,
                 method="POST",
             )
-            with urllib.request.urlopen(request, timeout=self.timeout_seconds) as response:
+            with open_cancellable_url(
+                request, timeout=self.timeout_seconds, cancellation=self._network_cancellation,
+            ) as response:
                 response_body = response.read(256 * 1024)
                 status = int(getattr(response, "status", 200) or 200)
                 content_type = str(response.headers.get("Content-Type", ""))
@@ -8977,10 +9069,17 @@ class BugReportSubmitWorker(QThread):
             self.result = data
             self.reportSubmitted.emit(data)
         except urllib.error.HTTPError as exc:
+            if self.isInterruptionRequested():
+                exc.close()
+                return
             try:
                 detail = exc.read(64 * 1024).decode("utf-8", errors="replace").strip()
             except Exception:
                 detail = ""
+            finally:
+                exc.close()
+            if self.isInterruptionRequested():
+                return
             message = f"HTTP {exc.code}"
             if detail:
                 message += f": {detail}"
@@ -8988,12 +9087,16 @@ class BugReportSubmitWorker(QThread):
             self.error_detail = message
             self.reportFailed.emit(message)
         except urllib.error.URLError as exc:
+            if self.isInterruptionRequested():
+                return
             detail = self._exception_detail(exc)
             message = self.CONNECTION_ERROR_MESSAGE
             self.error_message = message
             self.error_detail = detail
             self.reportFailed.emit(message)
         except Exception as exc:
+            if self.isInterruptionRequested():
+                return
             detail = self._exception_detail(exc)
             message = self.CONNECTION_ERROR_MESSAGE if self._is_connectivity_exception(exc) else detail
             self.error_message = message
@@ -9352,6 +9455,8 @@ class MidiTitleWindow(SelfUpdateMixin, PendingChangesMixin, CatalogActionsMixin,
         self.updateCheckStartupScheduled = False
         self.bugReportWorker = None
         self.feedbackWorker = None
+        self._network_close_pending = False
+        self._network_shutdown_complete = False
         self.settings = settings if settings is not None else QSettings(self.SETTINGS_ORG, self.SETTINGS_APP)
         # Retired or incompatible delivery choices must not leave their old
         # export defaults active under a different, valid destination label.
@@ -18444,13 +18549,16 @@ class MidiTitleWindow(SelfUpdateMixin, PendingChangesMixin, CatalogActionsMixin,
         return "keep", do_all
 
     def closeEvent(self, event):
+        self._network_close_pending = True
         soundfont_busy = _defer_close_for_soundfont_workers(self)
         render_busy = _defer_close_for_audio_render_workers(self)
-        if soundfont_busy or render_busy:
+        network_busy = self._defer_close_for_network_workers()
+        if soundfont_busy or render_busy or network_busy:
             event.ignore()
             return
         update_dialog = getattr(self, "selfUpdateDialog", None)
         if update_dialog is not None and update_dialog.is_running:
+            self._network_close_pending = False
             event.ignore()
             update_dialog.reject()
             return
@@ -18458,6 +18566,7 @@ class MidiTitleWindow(SelfUpdateMixin, PendingChangesMixin, CatalogActionsMixin,
             # Keep the event loop, sessions and bundled executables alive until
             # cancellation has returned and the worker's finished slot ran.
             event.ignore()
+            self._network_close_pending = False
             for name in (
                 "diskLoadWorker", "diskRecoveryWorker", "diskFormatWorker",
                 "diskCommitWorker", "diskWriteTargetWorker", "diskImageCaptureWorker",
@@ -18479,40 +18588,45 @@ class MidiTitleWindow(SelfUpdateMixin, PendingChangesMixin, CatalogActionsMixin,
             # The backup dialog owns its worker and closes after cancellation.
             # Keep its parent and the event loop alive until that has finished.
             event.ignore()
+            self._network_close_pending = False
             markiv_dialog.reject()
             return
         decoder_dialog = getattr(self, "disklavierWavDialog", None)
         if decoder_dialog is not None and decoder_dialog.is_busy:
+            self._network_close_pending = False
             event.ignore()
             decoder_dialog.reject()
             return
         batch_decode_dialog = getattr(self, "audioDecodeBatchDialog", None)
         if batch_decode_dialog is not None and batch_decode_dialog.is_busy:
+            self._network_close_pending = False
             event.ignore()
             batch_decode_dialog.reject()
             return
         smart_dialog = getattr(self, "smartPianoSoftDialog", None)
         if smart_dialog is not None and smart_dialog.is_busy:
+            self._network_close_pending = False
             event.ignore()
             smart_dialog.reject()
             return
         if (self.is_image_mode() and not getattr(self, "_self_update_discard_authorized", False)
                 and not self._confirm_discard_image_changes()):
+            self._network_close_pending = False
             event.ignore()
             return
         if getattr(self, "_self_update_close_pending", False):
             # Keep the session recoverable if the helper cannot authorize the
             # swap. The updater cleans it only after commit() succeeds.
+            # Its own close flag blocks scheduled update checks during handoff
+            # and is reset if commit fails and restores this window.
+            self._network_close_pending = False
             event.accept()
             return
         self._cleanup_for_close()
         super().closeEvent(event)
 
     def _cleanup_for_close(self):
-        if self.bugReportWorker is not None:
-            self.bugReportWorker.requestInterruption()
-        if self.feedbackWorker is not None:
-            self.feedbackWorker.requestInterruption()
+        self._network_shutdown_complete = True
         if self.bulkExtractionWorker is not None:
             self.bulkExtractionWorker.cancel()
         if self.emulatorImageWorker is not None:
@@ -33539,6 +33653,8 @@ class MidiTitleWindow(SelfUpdateMixin, PendingChangesMixin, CatalogActionsMixin,
         self._submit_feedback(payload)
 
     def _submit_bug_report(self, payload):
+        if self._network_close_pending or self._network_shutdown_complete:
+            return
         endpoint = self._bug_report_url()
         if not endpoint:
             self._set_bug_report_feedback(self._lt("No bug report endpoint is configured for this build."))
@@ -33560,12 +33676,14 @@ class MidiTitleWindow(SelfUpdateMixin, PendingChangesMixin, CatalogActionsMixin,
             includes_logs=bool((payload.get("logs") or {}).get("included")) if isinstance(payload, dict) else False,
         )
 
-        worker = BugReportSubmitWorker(endpoint, payload, self._bug_report_secret(), timeout_seconds=20)
+        worker = BugReportSubmitWorker(endpoint, payload, self._bug_report_secret(), timeout_seconds=20, parent=self)
         worker.finished.connect(self._on_bug_report_finished)
         self.bugReportWorker = worker
         worker.start()
 
     def _submit_feedback(self, payload):
+        if self._network_close_pending or self._network_shutdown_complete:
+            return
         endpoint = self._feedback_url()
         if not endpoint:
             self._set_bug_report_feedback(self._lt("No feedback endpoint is configured for this build."))
@@ -33587,7 +33705,7 @@ class MidiTitleWindow(SelfUpdateMixin, PendingChangesMixin, CatalogActionsMixin,
             includes_logs=bool((payload.get("logs") or {}).get("included")) if isinstance(payload, dict) else False,
         )
 
-        worker = BugReportSubmitWorker(endpoint, payload, self._feedback_secret(), timeout_seconds=20)
+        worker = BugReportSubmitWorker(endpoint, payload, self._feedback_secret(), timeout_seconds=20, parent=self)
         worker.finished.connect(self._on_feedback_finished)
         self.feedbackWorker = worker
         worker.start()
@@ -33631,6 +33749,8 @@ class MidiTitleWindow(SelfUpdateMixin, PendingChangesMixin, CatalogActionsMixin,
         return text
 
     def _show_bug_report_message(self, icon, title, text, informative_text="", detailed_text=""):
+        if self._network_close_pending or self._network_shutdown_complete:
+            return
         box = QMessageBox(self)
         apply_window_icon(box)
         box.setIcon(icon)
@@ -33740,6 +33860,10 @@ class MidiTitleWindow(SelfUpdateMixin, PendingChangesMixin, CatalogActionsMixin,
             self.helpReportBugAction.setEnabled(True)
         if worker is None:
             return
+        if worker.isInterruptionRequested() or self._network_close_pending:
+            worker.deleteLater()
+            self._finish_pending_network_close()
+            return
         response = dict(getattr(worker, "result", {}) or {})
         error_message = str(getattr(worker, "error_message", "") or "")
         error_detail = str(getattr(worker, "error_detail", "") or "")
@@ -33759,6 +33883,10 @@ class MidiTitleWindow(SelfUpdateMixin, PendingChangesMixin, CatalogActionsMixin,
             self.helpFeedbackAction.setEnabled(True)
         if worker is None:
             return
+        if worker.isInterruptionRequested() or self._network_close_pending:
+            worker.deleteLater()
+            self._finish_pending_network_close()
+            return
         response = dict(getattr(worker, "result", {}) or {})
         error_message = str(getattr(worker, "error_message", "") or "")
         error_detail = str(getattr(worker, "error_detail", "") or "")
@@ -33776,7 +33904,30 @@ class MidiTitleWindow(SelfUpdateMixin, PendingChangesMixin, CatalogActionsMixin,
         self.settings.setValue(self.SETTING_CHECK_UPDATES_AT_STARTUP, enabled)
         self.settings.setValue(self.SETTING_SKIP_UPDATE_REMINDERS, not enabled)
 
+    def _network_workers(self):
+        # Keep references until finished slots have processed, even when run()
+        # has returned. Socket cancellation cannot interrupt every DNS/connect.
+        return [worker for worker in (
+            self.updateCheckWorker, self.bugReportWorker, self.feedbackWorker,
+        ) if worker is not None]
+
+    def _defer_close_for_network_workers(self):
+        workers = self._network_workers()
+        if not workers:
+            return False
+        self._network_close_pending = True
+        for worker in workers:
+            worker.cancel()
+        return True
+
+    def _finish_pending_network_close(self):
+        if self._network_close_pending and not self._network_workers():
+            self.close()
+
     def check_for_updates(self, manual=False):
+        if (self._network_close_pending or self._network_shutdown_complete
+                or getattr(self, "_self_update_close_pending", False)):
+            return
         if self.updateCheckWorker is not None:
             if manual:
                 QMessageBox.information(self, "Update Check Running", "An update check is already in progress.")
@@ -33798,9 +33949,10 @@ class MidiTitleWindow(SelfUpdateMixin, PendingChangesMixin, CatalogActionsMixin,
             self.helpCheckUpdatesAction.setEnabled(True)
         if worker is not None:
             worker.deleteLater()
+        self._finish_pending_network_close()
 
     def _on_update_check_failure(self, message):
-        if not self.updateCheckManual:
+        if self._network_close_pending or self._network_shutdown_complete or not self.updateCheckManual:
             return
         self._show_operation_error(
             "Update Check Failed",
@@ -33810,6 +33962,8 @@ class MidiTitleWindow(SelfUpdateMixin, PendingChangesMixin, CatalogActionsMixin,
         )
 
     def _on_update_check_success(self, data):
+        if self._network_close_pending or self._network_shutdown_complete:
+            return
         latest_version = str(data.get("latest_version") or data.get("version") or "").strip()
         if not _is_newer_version(latest_version, APP_VERSION):
             if self.updateCheckManual:

@@ -83,9 +83,7 @@ if ($BundleLame) {
         & (Join-Path $RepoRoot 'scripts/stage_windows_lame.ps1') -SourceDirectory (Split-Path -Parent $ResolvedLame) -Destination $stage | Out-Host
         $LameDirectory = $stage
     }
-    foreach ($file in 'lame.exe', 'libmp3lame-0.dll', 'libiconv-2.dll', 'libcharset-1.dll') {
-        if (!(Test-Path -LiteralPath (Join-Path $LameDirectory $file) -PathType Leaf)) { throw "Missing staged LAME runtime: $file" }
-    }
+    & (Join-Path $RepoRoot 'scripts/verify_windows_lame_stage.ps1') -Directory $LameDirectory
     $PyInstallerArgs += @('--add-data', "$LameDirectory;bin")
 }
 

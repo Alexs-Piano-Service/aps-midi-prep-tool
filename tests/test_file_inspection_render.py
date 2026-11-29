@@ -3,6 +3,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
+from aps_midi_prep_tool_app import main_window
 from aps_midi_prep_tool_app.main_window import (
     BatchAudioRenderWorker,
     FileInspectionDialog,
@@ -151,6 +152,7 @@ class FileInspectionRenderTests(unittest.TestCase):
                 output_path,
                 "wav",
                 volume_percent=35,
+                expected_output=main_window.capture_audio_output(output_path),
             )
 
             with (
@@ -192,6 +194,8 @@ class FileInspectionRenderTests(unittest.TestCase):
                 output_format,
                 volume_percent=100,
                 parent=None,
+                *,
+                expected_output=None,
             ):
                 calls.update(
                     {
@@ -201,6 +205,7 @@ class FileInspectionRenderTests(unittest.TestCase):
                         "format": output_format,
                         "volume": volume_percent,
                         "parent": parent,
+                        "expected_output": expected_output,
                     }
                 )
                 self.renderProgress = _Signal()

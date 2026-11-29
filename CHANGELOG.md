@@ -35,12 +35,26 @@ with release sections grouped by version and date.
 
 ### Fixed
 
+- Include the current Windows LAME encoder's mpg123 runtime and validate it
+  without MSYS2 on PATH before packaging. Report encoder exit codes when MP3
+  export fails without an error message.
+- Confirm replacement of the selected song's complete WAV or MP3 filename,
+  and reject changed destinations before publishing the rendered audio.
+- Finish batch WAV and MP3 exports in private staging so cancelled or failed
+  renders leave no partial track under its final name. Preserve files that
+  appear at the destination while rendering.
+- Cancel update checks, feedback, and bug-report requests during shutdown,
+  retaining their workers and the event loop until cleanup completes.
+- Restore each source channel and MIDI port's RPN/NRPN selection before
+  parameter writes when merging channels or remapping Type 0 files to piano.
 - Translate the new paired MIDI validation errors in every supported language.
 - Confirm replacement of both the final partial-capture image and its JSON
   report, and preserve existing outputs if either destination changes before
   publication.
 - Cancel audio rendering on Escape or window closure, keeping render dialogs
   and the main event loop alive until their workers finish, even when hidden.
+- Apply deferred shutdown to Inspect/Preview's Selected Song and All Songs
+  rendering actions and playback workers, including Escape and hidden dialogs.
 - Preserve re-added Yamaha catalogs through automatic image preparation and
   subsequent folder or image exports.
 - Keep legacy pedal repair state separate for each MIDI port so unrelated

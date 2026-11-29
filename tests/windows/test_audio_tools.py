@@ -5,6 +5,7 @@ import math
 import os
 from pathlib import Path
 import shutil
+import subprocess
 import time
 import wave
 
@@ -32,6 +33,20 @@ def test_bundled_lame_exports_mp3_without_msys2_on_path(tmp_path, monkeypatch, r
     monkeypatch.setattr(main_window.sys, "_MEIPASS", str(bundle), raising=False)
     assert shutil.which("lame") is None
     assert Path(main_window._find_lame_command()) == target / "lame.exe"
+
+    # Exercise the loader before encoding so a missing transitive DLL has a
+    # diagnostic exit code even when Windows cannot start LAME to print stderr.
+    startup = subprocess.run(
+        [str(target / "lame.exe"), "--version"],
+        capture_output=True, text=True, errors="replace", timeout=15,
+        **main_window.windows_subprocess_kwargs(),
+    )
+    assert startup.returncode == 0, (
+        "Bundled LAME failed to start with an isolated PATH "
+        f"(exit code {startup.returncode}, 0x{startup.returncode & 0xFFFFFFFF:08X}): "
+        f"{startup.stderr or startup.stdout or '<no output>'}"
+    )
+    assert "LAME" in startup.stdout + startup.stderr
 
     wav_path = tmp_path / "Piano preview é.wav"
     mp3_path = tmp_path / "Piano preview é.mp3"

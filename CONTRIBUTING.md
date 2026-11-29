@@ -104,7 +104,9 @@ library, DLLs, and licenses. With no `APS_WINDOWS_GW_DIR` or
 A lone `gw.exe` or an incomplete/modified stage fails the build.
 
 LAME uses the complete runtime and documentation staged by
-`scripts/stage_windows_lame.ps1`. Set `APS_WINDOWS_LAME_DIR` or `-LameDirectory`
+`scripts/stage_windows_lame.ps1`, including mpg123 for LAME 4. Staging and builds
+verify the encoder starts with MSYS2 removed from PATH, so missing runtime DLLs
+fail before packaging. Set `APS_WINDOWS_LAME_DIR` or `-LameDirectory`
 to that stage; otherwise the build stages the MSYS2 installation containing
 `-LameExe` or the `lame.exe` found on PATH. `-BundleLame $false` is only for
 special-purpose development builds, which cannot pass release acceptance.

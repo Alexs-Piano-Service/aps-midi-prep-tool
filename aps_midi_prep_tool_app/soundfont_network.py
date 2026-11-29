@@ -1,4 +1,4 @@
-"""Verified HTTPS for downloads, including standalone Windows builds."""
+"""Cancellable, verified HTTP(S), including standalone Windows builds."""
 
 import http.client
 import socket
@@ -9,7 +9,7 @@ import urllib.request
 import certifi
 
 
-class SoundFontRequestCancellation:
+class RequestCancellation:
     """Interrupt a socket blocked in a TLS handshake, header or body read.
 
     Closing an HTTPResponse from the GUI thread can wait on its buffered-reader
@@ -18,14 +18,15 @@ class SoundFontRequestCancellation:
     cancellation completes, so callers must retain the worker until finished.
     """
 
-    def __init__(self):
+    def __init__(self, message="Network request cancelled."):
         self._cancelled = threading.Event()
         self._lock = threading.Lock()
         self._sockets = set()
+        self._message = message
 
     def check(self):
         if self._cancelled.is_set():
-            raise RuntimeError("SoundFont download cancelled.")
+            raise RuntimeError(self._message)
 
     @staticmethod
     def _shutdown(sock):
@@ -82,10 +83,15 @@ class SoundFontRequestCancellation:
             except BaseException:
                 sock.close()
                 raise
-        raise last_error or OSError("No address was found for the SoundFont server.")
+        raise last_error or OSError("No address was found for the server.")
 
 
-def open_soundfont_url(request, *, timeout, cancellation=None):
+class SoundFontRequestCancellation(RequestCancellation):
+    def __init__(self):
+        super().__init__("SoundFont download cancelled.")
+
+
+def open_cancellable_url(request, *, timeout, cancellation=None):
     # Frozen Python builds and freshly installed Windows systems may not have
     # downloaded all public CA roots yet. Keep OS/custom roots and supplement
     # them with Mozilla's bundled trust store; never disable TLS verification.
@@ -131,3 +137,6 @@ def open_soundfont_url(request, *, timeout, cancellation=None):
     return urllib.request.build_opener(HTTPHandler(), HTTPSHandler(context=context)).open(
         request, timeout=timeout
     )
+
+
+open_soundfont_url = open_cancellable_url

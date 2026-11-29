@@ -28,6 +28,7 @@ MIDI_CONTROLLER_RESET_VALUES = {
     1: 0, 2: 127, 4: 127, 11: 127, 64: 0, 65: 0, 66: 0, 67: 0,
 }
 MIDI_PARAMETER_SELECT_CONTROLLERS = {98, 99, 100, 101}
+MIDI_PARAMETER_DATA_CONTROLLERS = {6, 38, 96, 97}
 SUSTAIN_PEDAL_CONTROLLER = 64
 SUSTAIN_PEDAL_ON_THRESHOLD = 64
 DEFAULT_MIDI_TEMPO_US = 500000
@@ -482,13 +483,15 @@ def _channel_controller_reset_data(raw):
 
 
 def _expand_channel_controller_resets(events):
-    """Apply source CC121 state changes before collapsing channel identities.
+    """Preserve source controller context before collapsing channel identities.
 
     Ordinary controls retain their chronological, last-event-wins behavior.
     A reset relinquishes that source's overrides: restore the latest explicit
     value from another source, or the reset default if none remains. This
     deliberately avoids a global CC121 clearing unrelated parts on the output.
     Only controls observed in this timeline need explicit replacement events.
+    Parameter writes also restore their source's active RPN/NRPN selection;
+    another channel's intervening selector must not redirect that operation.
     """
     source_values_by_port = defaultdict(lambda: defaultdict(dict))
     parameter_values_by_port = defaultdict(
@@ -499,19 +502,31 @@ def _expand_channel_controller_resets(events):
         bytes([controller, 127]) for controller in (99, 98, 101, 100)
     )
     output_values_by_port = defaultdict(dict)
+    output_parameters_by_port = defaultdict(
+        lambda: dict.fromkeys(MIDI_PARAMETER_SELECT_CONTROLLERS, 127)
+    )
+    output_parameter_family_by_port = defaultdict(lambda: 101)
     expanded = []
     changed = False
+
+    def parameter_target(selectors, family):
+        pair = (selectors[family], selectors[family - 1])
+        # Both families' null selections disable parameter writes.
+        return None if pair == (127, 127) else (family, *pair)
 
     for sequence, (event, port) in enumerate(_events_with_midi_ports(events)):
         source_values = source_values_by_port[port]
         parameter_values = parameter_values_by_port[port]
         output_values = output_values_by_port[port]
+        output_parameters = output_parameters_by_port[port]
         raw = event[-1]
         replacements = [raw]
         if _is_midi_system_reset(raw):
             source_values.clear()
             parameter_values.clear()
             output_values.clear()
+            output_parameters.update(dict.fromkeys(MIDI_PARAMETER_SELECT_CONTROLLERS, 127))
+            output_parameter_family_by_port[port] = 101
         elif (
             len(raw) >= 3
             and (raw[0] & 0xF0) == 0xB0
@@ -551,6 +566,24 @@ def _expand_channel_controller_resets(events):
                 bytes([controller, selectors[controller]]) for controller in controllers
             )
             source_values[parameter_key][channel] = (sequence, value, parameter_default)
+        elif (
+            len(raw) >= 3
+            and (raw[0] & 0xF0) == 0xB0
+            and raw[1] in MIDI_PARAMETER_DATA_CONTROLLERS
+        ):
+            channel = raw[0] & 0x0F
+            source_parameter = source_values[parameter_key].get(channel)
+            selection = source_parameter[1] if source_parameter else parameter_default
+            family = selection[-2][0]
+            source_target = parameter_target(parameter_values[channel], family)
+            output_target = parameter_target(
+                output_parameters, output_parameter_family_by_port[port],
+            )
+            if source_target != output_target:
+                replacements[:0] = [
+                    bytes([0xB0 | channel]) + data for data in selection[-2:]
+                ]
+                changed = True
         else:
             default = _channel_controller_reset_data(raw)
             if default is not None:
@@ -561,6 +594,14 @@ def _expand_channel_controller_resets(events):
                 output_values[key] = raw[1:]
 
         for replacement in replacements:
+            if (
+                len(replacement) >= 3
+                and (replacement[0] & 0xF0) == 0xB0
+                and replacement[1] in MIDI_PARAMETER_SELECT_CONTROLLERS
+            ):
+                controller = replacement[1]
+                output_parameters[controller] = replacement[2]
+                output_parameter_family_by_port[port] = 99 if controller < 100 else 101
             expanded.append(
                 _make_synthetic_event_like(event, event[0], len(expanded), replacement)
             )
