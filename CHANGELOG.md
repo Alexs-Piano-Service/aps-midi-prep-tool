@@ -9,6 +9,10 @@ with release sections grouped by version and date.
 
 ### Changed
 
+- Show a circular track and sector display during Greaseweazle floppy reads,
+  filling each side as tracks arrive and distinguishing partial reads and raw
+  flux captures. Match the display to the selected floppy format and omit the
+  inspecting, reading, and organizing caption row from this display.
 - Show a persistent "Possible Yamaha PianoSoft Disk" notice during Read
   Floppy when inspection or reading finds a protection pattern. Change it to
   "Yamaha PianoSoft Disk" when PIANODIR.FIL or Yamaha MNG catalogs are found,
@@ -35,6 +39,28 @@ with release sections grouped by version and date.
 
 ### Fixed
 
+- Refuse Save when a song has changed outside APS since its conversion was
+  staged. Preserve the revised source and pending work, including after further
+  staged edits or Undo, and explain how to recover or re-convert the song.
+- Share PPQN and SMPTE timing across inspection, preview, MIDI output, seeking,
+  and pedal analysis, including the drop-frame rate. Pair Type 1 note events
+  chronologically across tracks while retaining the attack track for display.
+- Preserve competing image replacements during boot-repair cancellation or
+  verification failure. Roll back only APS-owned outputs and report any retained
+  recovery copies, including when cancellation interrupts a batch.
+- Establish progress-dialog ownership and position before enabling automatic
+  display during image extraction and conversion.
+- Ask before quitting or replacing a folder with unsaved title, conversion,
+  filename, playback-order, catalog, or album changes. Keep staged files and
+  Undo history intact when discard is declined.
+- Bind ordinary Save As approval to each destination's contents or absence.
+  Preserve files that appear or change during export and roll back earlier
+  outputs when publication cannot safely finish.
+- Keep Piano Roll Vector sustain markers separate for each MIDI port and
+  channel, including releases after a track changes ports.
+- Reject MIDI-to-E-SEQ conversion when musical events use multiple ports,
+  preventing independent notes and controllers from being combined. Continue
+  accepting a single used port and unused port declarations.
 - Include the current Windows LAME encoder's mpg123 runtime and validate it
   without MSYS2 on PATH before packaging. Report encoder exit codes when MP3
   export fails without an error message.

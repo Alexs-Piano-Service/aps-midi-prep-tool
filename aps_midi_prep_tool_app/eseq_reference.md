@@ -928,6 +928,17 @@ Inputs with APS E-SEQ origin metadata use the preservation algorithm below,
 as do Clavinova conversions. Callers can explicitly select `preserve` or
 `mid2eseq`; the latter requires the normal Disklavier container.
 
+Both timing modes require at most one used musical MIDI port before conversion.
+Each source track starts on port 0; `FF 21` declarations change the destination
+of subsequent events in that track. Notes, controllers, program changes, other
+channel messages, and SysEx packets count as port use. A single used port may
+have any source number and maps to E-SEQ's single destination. Unused port
+declarations and metadata-only tracks do not prevent conversion. Multiple used
+ports are rejected before output is written: discarding their declarations
+would combine independent notes and controllers, allowing a command such as
+All Sound Off on one port to silence another port's notes. Export each port
+separately or explicitly remap the source routing before conversion.
+
 The compatibility writer integrates input MIDI ticks and tempo in integers,
 then computes `floor(floor(A / division) * 44928 / 60000000)`. Its persistent
 crowded-event counter inserts three ticks on the third nonadvancing call;

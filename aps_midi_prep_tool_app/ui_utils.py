@@ -109,6 +109,7 @@ class _CenterDialogOnShow(QObject):
         self.detached = False
         self.shown = False
         self.geometry_changed = False
+        self.positioning = False
         self.frame_attempts = 0
         self.frame_timer = QTimer(self)
         self.frame_timer.setSingleShot(True)
@@ -165,11 +166,18 @@ class _CenterDialogOnShow(QObject):
         if watched is dialog and event.type() == QEvent.ShowToParent:
             # This synchronous event follows showEvent and native window
             # creation, so QMessageBox's final size and frame are available.
-            _position_dialog_on_parent(dialog, self.parent_widget)
+            # QProgressDialog can emit this again during automatic display.
+            # Our own move must not suppress the later native-frame correction.
+            self.positioning = True
+            try:
+                _position_dialog_on_parent(dialog, self.parent_widget)
+            finally:
+                self.positioning = False
             dialog._aps_dialog_positioned = True
             self.shown = True
         elif watched is dialog and self.shown:
-            if event.type() in (QEvent.Move, QEvent.Resize) and not event.spontaneous():
+            if (event.type() in (QEvent.Move, QEvent.Resize)
+                    and not event.spontaneous() and not self.positioning):
                 # A caller or user has chosen geometry after opening. Never
                 # override it when the window manager later exposes the window.
                 self.geometry_changed = True

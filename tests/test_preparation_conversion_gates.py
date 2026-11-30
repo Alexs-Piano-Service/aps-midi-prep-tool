@@ -24,6 +24,7 @@ def window(monkeypatch, tmp_path):
     monkeypatch.setattr(MidiTitleWindow, "_log_event", lambda *_args, **_kwargs: None)
     instance = MidiTitleWindow()
     yield instance
+    instance._confirm_discard_pending_changes = lambda **_kwargs: True
     instance.pendingRegularConversions.clear()
     instance.pendingRegularRenames.clear()
     instance.pendingImageReplacements.clear()
@@ -31,7 +32,6 @@ def window(monkeypatch, tmp_path):
     instance.pendingImageDeletes.clear()
     instance.pendingGeneratePianodir = False
     instance.pendingDeletePianodir = False
-    instance._confirm_discard_image_changes = lambda: True
     instance.close()
     app.processEvents()
 

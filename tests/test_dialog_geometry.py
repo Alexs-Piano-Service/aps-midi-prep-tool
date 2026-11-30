@@ -5,7 +5,7 @@ import os
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 import pytest
-from PySide6.QtCore import QEvent, QMargins, QRect, QSettings, QTimer, Qt
+from PySide6.QtCore import QEvent, QMargins, QPoint, QRect, QSettings, QTimer, Qt
 from PySide6.QtGui import QFont, QScreen, QWindow
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import (
@@ -95,6 +95,42 @@ def _assert_centered(dialog, parent):
     assert abs(distance.y()) <= 2
 
 
+@pytest.mark.parametrize("operation", ["image_load", "image_conversion", "bulk_extraction"])
+def test_image_progress_is_attached_and_centered_on_first_show(window, tmp_path, monkeypatch, operation):
+    for worker in (main_window.DiskSessionLoadWorker, main_window.DiskImageCaptureWorker):
+        monkeypatch.setattr(worker, "start", lambda self: None)
+    monkeypatch.setattr(window, "_set_disk_load_busy", lambda busy: None)
+    if operation == "image_load":
+        window._start_disk_load_worker(
+            load_kind="image", source=str(tmp_path / "disk.img"),
+            progress_title="Opening image", progress_total=4,
+            initial_message="Extracting image...", final_message="Opening files...", failure_title="Load failed",
+        )
+        dialog = window.diskLoadProgressDialog
+    elif operation == "image_conversion":
+        window._start_floppy_image_capture_worker(
+            "image_convert", str(tmp_path / "disk.img"), str(tmp_path / "disk.ima"),
+        )
+        dialog = window.diskImageCaptureProgressDialog
+    else:
+        dialog = window._create_bulk_extraction_progress_dialog()
+        window._show_centered_progress_dialog(dialog)
+    try:
+        QTest.qWait(100)
+        assert dialog.isVisible()
+        assert dialog.parentWidget() is window
+        assert dialog.windowHandle().transientParent() is window.windowHandle()
+        _assert_centered(dialog, window)
+        position = dialog.pos()
+        if isinstance(dialog, QProgressDialog):
+            window._apply_stage_progress(dialog, 1, 4, "Extracting song 1...")
+        QTest.qWait(100)
+        assert dialog.pos() == position
+    finally:
+        dialog.close()
+        window.diskLoadWorker = window.diskImageCaptureWorker = None
+
+
 def test_initial_centering_waits_for_valid_native_frame_margins(window, monkeypatch):
     dialog, _label = _form(window)
     dialog.resize(360, 180)
@@ -120,6 +156,36 @@ def test_initial_centering_waits_for_valid_native_frame_margins(window, monkeypa
     assert dialog.windowHandle().transientParent() is window.windowHandle()
     assert dialog.size().toTuple() == (360, 180)
     dialog.close()
+
+
+def test_repeated_show_before_decoration_keeps_final_frame_correction(window, monkeypatch):
+    dialog = QProgressDialog("Converting image...", "Cancel", 0, 100, window)
+    dialog.resize(360, 180)
+    original_margins = QWindow.frameMargins
+    decorated = False
+    final_margins = QMargins(0, 30, 0, 0)
+
+    def frame_margins(handle):
+        if handle is dialog.windowHandle():
+            return final_margins if decorated else QMargins(0, 0, -1, -1)
+        return original_margins(handle)
+
+    monkeypatch.setattr(QWindow, "frameMargins", frame_margins)
+    try:
+        center_dialog_on_parent(dialog, window, adjust_size=False)
+        dialog.show()
+        QTest.qWait(25)
+        window.move(window.pos() + QPoint(20, 20))
+        # Automatic progress display can deliver ShowToParent twice before
+        # the window manager has supplied the decorated frame.
+        QApplication.sendEvent(dialog, QEvent(QEvent.ShowToParent))
+        decorated = True
+        QTest.qWait(80)
+        expected = window.geometry().marginsAdded(original_margins(window.windowHandle())).center()
+        actual = dialog.geometry().marginsAdded(final_margins).center()
+        assert (actual - expected).manhattanLength() <= 2
+    finally:
+        dialog.close()
 
 
 @pytest.mark.parametrize("kind", ["form", "input", "file", "message", "progress"])

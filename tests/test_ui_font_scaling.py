@@ -43,7 +43,7 @@ def make_window(tmp_path, monkeypatch):
     yield create
 
     for window in windows:
-        window._confirm_discard_image_changes = lambda: True
+        window._confirm_discard_pending_changes = lambda **_kwargs: True
         window.close()
         window.deleteLater()
     app.processEvents()

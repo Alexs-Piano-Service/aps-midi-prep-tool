@@ -27,7 +27,7 @@ def window(tmp_path, monkeypatch):
     monkeypatch.setattr(main_window, "QSettings", lambda *_args: settings)
     instance = main_window.MidiTitleWindow()
     yield instance
-    instance._confirm_discard_image_changes = lambda: True
+    instance._confirm_discard_pending_changes = lambda **_kwargs: True
     instance.close()
     app.processEvents()
 

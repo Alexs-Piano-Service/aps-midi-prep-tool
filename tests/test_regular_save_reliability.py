@@ -240,6 +240,7 @@ class SaveWindow:
                 "target_filename": Path(destination).name,
                 "target_kind": "midi",
                 "overwrite_original": False,
+                "source_sha256": self._regular_conversion_source_digest(source),
             }
             self.table.item(row, 3).setText(Path(destination).name)
             destinations[source] = destination

@@ -3363,12 +3363,49 @@ def _gw_short_status(status_text):
     return status
 
 
-def _notify_gw_progress(progress_callback, state, step, total, message):
-    progress_key = (int(step or 0), int(total or 0), str(message or ""))
+def greaseweazle_read_geometry(disk_format):
+    """Selected physical layout; zero counts indicate an unknown geometry."""
+    key = _disk_format_key(disk_format)
+    if key == "mac.800":
+        # Greaseweazle's mac.800 definition has five 16-cylinder GCR zones.
+        # This is a display layout, not a constant-sector FAT disk geometry.
+        return {
+            "disk_format": key, "cylinders": 80, "heads": 2, "sectors_per_track": 0,
+            "sectors_per_cylinder": tuple(12 - cylinder // 16 for cylinder in range(80)),
+        }
+    layout = DISK_FORMAT_TRACK_LAYOUTS.get(key, {})
+    return {
+        "disk_format": key,
+        "cylinders": int(layout.get("cylinders") or 0),
+        "heads": int(layout.get("heads") or 0),
+        "sectors_per_track": int(layout.get("sectors_per_track") or 0),
+    }
+
+
+def _gw_read_progress_detail(state, *, reset=False):
+    geometry = greaseweazle_read_geometry(state.get("disk_format"))
+    return {
+        **geometry,
+        "cylinders": int(state.get("cylinders") or geometry["cylinders"]),
+        "heads": int(state.get("heads") or geometry["heads"]),
+        "total_tracks": int(state.get("total_tracks") or geometry["cylinders"] * geometry["heads"]),
+        "completed_tracks": len(state.get("seen_tracks", ())),
+        "raw_capture": bool(state.get("raw_capture")),
+        "reset": bool(reset),
+        "track": dict(state["current_track"]) if state.get("current_track") else None,
+    }
+
+
+def _notify_gw_progress(progress_callback, state, step, total, message, *, reset=False,
+                        read_phase=None):
+    detail = _gw_read_progress_detail(state, reset=reset) if state.get("read_progress") else None
+    progress_key = (int(step or 0), int(total or 0), str(message or ""), detail)
     if state.get("last_progress") == progress_key:
         return
     state["last_progress"] = progress_key
-    _notify_progress(progress_callback, progress_key[0], progress_key[1], progress_key[2])
+    if detail is not None:
+        message = ReadProgressMessage(message, read_phase, greaseweazle_progress=detail)
+    _notify_progress(progress_callback, progress_key[0], progress_key[1], message)
 
 
 def _gw_first_track_protection_status(clean_line, disk_format):
@@ -3423,6 +3460,48 @@ def _gw_intermediate_progress_message(action, completed_tracks, total_tracks, di
     return f"{action} floppy via Greaseweazle ({completed_tracks}/{total_tracks} tracks)..."
 
 
+def _gw_read_track_detail(state, track_key, clean_line, status_text):
+    # Live counts identify how much of a track was decoded, not the recovered
+    # sector IDs. Keep the last evidence when the CLI only announces a retry.
+    geometry = greaseweazle_read_geometry(state.get("disk_format"))
+    expected = geometry["sectors_per_track"]
+    zones = geometry.get("sectors_per_cylinder", ())
+    if 0 <= track_key[0] < len(zones):
+        expected = zones[track_key[0]]
+    previous = state.setdefault("track_progress", {}).get(track_key)
+    detail = dict(previous) if previous else {
+        "cylinder": track_key[0], "head": track_key[1], "found": None, "total": expected,
+    }
+    counts = None
+    if not state.get("raw_capture"):
+        pair = re.search(r"\b\d+\s*/\s*\d+\s+sectors?\b", status_text, flags=re.IGNORECASE)
+        missing = re.search(r"\b(\d+)\s+sectors?\s+missing\b", status_text, flags=re.IGNORECASE)
+        if pair:
+            counts = _track_status_line_to_counts(clean_line, expected)
+        elif missing:
+            # Greaseweazle ends retries with "Giving up: N sectors missing".
+            # That count describes the deficit, not successfully read sectors.
+            total = detail["total"]
+            if total > 0:
+                counts = {"found": max(0, total - int(missing.group(1))), "total": total}
+        elif re.search(r"\b\d+\s+sectors?\b", status_text, flags=re.IGNORECASE):
+            counts = _track_status_line_to_counts(clean_line, expected)
+    failed = bool(re.search(
+        r"\b(?:fail|failed|error|bad|missing|lost|no\s+flux)\b", status_text, flags=re.IGNORECASE,
+    ))
+    if counts is not None:
+        detail.update(found=counts["found"], total=counts["total"])
+        detail.pop("failed", None)
+    elif failed:
+        detail.update(found=0, failed=True)
+    elif re.search(r"\bRaw\s+Flux\s*\(", status_text, flags=re.IGNORECASE):
+        # Captured flux is evidence of acquisition, even without a decoder.
+        detail.update(found=None)
+        detail.pop("failed", None)
+    state["track_progress"][track_key] = detail
+    return detail
+
+
 def _handle_gw_track_progress_line(progress_callback, state, line, *, action="Reading"):
     clean_line = _clean_gw_output_line(line)
     if not clean_line:
@@ -3432,13 +3511,23 @@ def _handle_gw_track_progress_line(progress_callback, state, line, *, action="Re
 
     disk_format = state.get("disk_format")
 
-    header_match = re.match(r"^(?:Reading|Writing)\s+(?P<trackspec>.+?)(?:\s+revs=\d+)?$", clean_line)
+    header_match = re.match(r"^(?:Reading|Writing)\s+(?P<trackspec>.+?)(?:\s+revs=\d+(?:\.\d+)?)?$", clean_line)
     if header_match:
         parsed_total_tracks = _extract_gw_track_total(header_match.group("trackspec"))
         total_tracks = parsed_total_tracks or int(state.get("total_tracks") or 0)
         state["total_tracks"] = total_tracks
         if parsed_total_tracks > 0:
             state["seen_tracks"] = set()
+            state["track_progress"] = {}
+            state["current_track"] = None
+            state.pop("steady_track_message", None)
+            state.pop("first_track_protection_active", None)
+            state.pop("first_track_protection_confirmed", None)
+            for segment in header_match.group("trackspec").split(":"):
+                name, _separator, value = segment.strip().partition("=")
+                values = _parse_gw_track_values(value)
+                if values and name in {"c", "h"}:
+                    state["cylinders" if name == "c" else "heads"] = max(values) + 1
         if total_tracks > 0:
             _notify_gw_progress(
                 progress_callback,
@@ -3446,9 +3535,10 @@ def _handle_gw_track_progress_line(progress_callback, state, line, *, action="Re
                 0,
                 total_tracks,
                 f"{action} floppy via Greaseweazle (0/{total_tracks} tracks)...",
+                reset=parsed_total_tracks > 0,
             )
         else:
-            _notify_gw_progress(progress_callback, state, 0, 1, clean_line)
+            _notify_gw_progress(progress_callback, state, 0, 1, clean_line, reset=parsed_total_tracks > 0)
         return
 
     if clean_line.startswith("Format "):
@@ -3463,6 +3553,8 @@ def _handle_gw_track_progress_line(progress_callback, state, line, *, action="Re
             and _protected_layout_for_disk_format(disk_format)
         )
         status_text = track_match.group("status")
+        if state.get("read_progress"):
+            state["current_track"] = _gw_read_track_detail(state, track_key, clean_line, status_text)
         protection_status = _gw_first_track_protection_status(clean_line, disk_format)
         first_track_protection = bool(
             first_track_candidate
@@ -3533,10 +3625,12 @@ def _handle_gw_track_progress_line(progress_callback, state, line, *, action="Re
 
 
 def _handle_gw_read_progress_line(progress_callback, state, line):
+    state["read_progress"] = True
     _handle_gw_track_progress_line(progress_callback, state, line, action="Reading")
 
 
 def _handle_gw_write_progress_line(progress_callback, state, line):
+    state["read_progress"] = False
     _handle_gw_track_progress_line(progress_callback, state, line, action="Writing")
 
 
@@ -3601,6 +3695,8 @@ def _gw_read_floppy(source, output_path, progress_callback=None, cancel_callback
         "seen_tracks": set(),
         "command_failed": "",
         "disk_format": source.disk_format,
+        "raw_capture": raw_capture,
+        "read_progress": True,
     }
 
     def _progress_line_callback(line):
@@ -3609,7 +3705,10 @@ def _gw_read_floppy(source, output_path, progress_callback=None, cancel_callback
             progress_state["command_failed"] = clean_line
         _handle_gw_read_progress_line(progress_callback, progress_state, line)
 
-    _notify_progress(progress_callback, 0, 100, "Reading floppy via Greaseweazle...", read_phase="read")
+    _notify_gw_progress(
+        progress_callback, progress_state, 0, 100, "Reading floppy via Greaseweazle...",
+        reset=True, read_phase="read",
+    )
     output = _run_streaming_command(
         args,
         "Greaseweazle read failed",

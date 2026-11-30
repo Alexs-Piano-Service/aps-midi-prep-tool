@@ -25,7 +25,7 @@ def window(tmp_path, monkeypatch):
     monkeypatch.setattr(main_window.MidiTitleWindow, "_log_event", lambda *_args, **_kwargs: None)
     instance = main_window.MidiTitleWindow()
     yield instance
-    instance._confirm_discard_image_changes = lambda: True
+    instance._confirm_discard_pending_changes = lambda **_kwargs: True
     instance.close()
     app.processEvents()
 

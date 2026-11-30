@@ -297,9 +297,13 @@ class DiskReadStages(QWidget):
 class DiskReadProgressLabel(FixedProgressLabel):
     """Keep QProgressDialog's native status label beneath a reserved stage strip."""
 
-    def __init__(self, dialog, text_width, translate):
+    def __init__(self, dialog, text_width, translate, *, greaseweazle_geometry=None):
         super().__init__(dialog, text_width)
-        self.stages = DiskReadStages(self, translate, text_width)
+        if greaseweazle_geometry is None:
+            self.stages = DiskReadStages(self, translate, text_width)
+        else:
+            from .greaseweazle_read_progress import GreaseweazleReadStages
+            self.stages = GreaseweazleReadStages(self, translate, text_width, greaseweazle_geometry)
         strip_height = self.stages.height() + round(self.fontMetrics().lineSpacing() * .25)
         self.setContentsMargins(0, strip_height, 0, 0)
         self.setAlignment(Qt.AlignLeft | Qt.AlignTop)

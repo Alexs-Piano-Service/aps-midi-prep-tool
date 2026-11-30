@@ -154,7 +154,8 @@ _add("Unexpected MIDI data after End of Track.",
      "トラック終端の後に予期しない MIDI データがあります。",
      "트랙 종료 뒤에 예기치 않은 MIDI 데이터가 있습니다.",
      "音轨结束后出现了意外的 MIDI 数据。")
-_add("Invalid MIDI-port metadata: a port declaration must contain exactly one byte.",
+_add(("Invalid MIDI-port metadata: a port declaration must contain exactly one byte.",
+      "Invalid MIDI port: expected exactly 1 byte."),
      "Metadatos de puerto MIDI no válidos: una declaración de puerto debe contener exactamente un byte.",
      "Métadonnées de port MIDI invalides : une déclaration de port doit contenir exactement un octet.",
      "Ungültige MIDI-Port-Metadaten: Eine Portangabe muss genau ein Byte enthalten.",
@@ -166,6 +167,42 @@ _add("Invalid MIDI-port metadata: a port declaration must contain exactly one by
      "MIDI ポートのメタデータが無効です。ポートの宣言には正確に 1 バイトが必要です。",
      "MIDI 포트 메타데이터가 잘못되었습니다. 포트 선언은 정확히 1바이트여야 합니다.",
      "MIDI 端口元数据无效：端口声明必须恰好包含一个字节。")
+_add("The MIDI uses multiple MIDI ports ({numbers}). "
+     "E-SEQ supports one MIDI destination; combining these ports would mix "
+     "independent notes and controllers. Export each port separately or "
+     "explicitly remap the source routing before converting.",
+     "El MIDI utiliza varios puertos MIDI ({numbers}). E-SEQ admite un solo destino MIDI; "
+     "combinar estos puertos mezclaría notas y controladores independientes. Exporta cada puerto "
+     "por separado o reasigna explícitamente el enrutamiento de origen antes de convertir.",
+     "Le fichier MIDI utilise plusieurs ports MIDI ({numbers}). E-SEQ ne prend en charge qu’une "
+     "destination MIDI ; réunir ces ports mélangerait des notes et des contrôleurs indépendants. "
+     "Exportez chaque port séparément ou réaffectez explicitement le routage source avant la conversion.",
+     "Die MIDI-Datei verwendet mehrere MIDI-Ports ({numbers}). E-SEQ unterstützt ein MIDI-Ziel; "
+     "das Zusammenführen dieser Ports würde unabhängige Noten und Controller vermischen. "
+     "Exportieren Sie jeden Port einzeln oder ordnen Sie das Quellrouting vor der Konvertierung ausdrücklich neu zu.",
+     "Il file MIDI usa più porte MIDI ({numbers}). E-SEQ supporta una sola destinazione MIDI; "
+     "unire queste porte mescolerebbe note e controller indipendenti. Esporta ogni porta separatamente "
+     "o rimappa esplicitamente l’instradamento sorgente prima della conversione.",
+     "O MIDI usa várias portas MIDI ({numbers}). O E-SEQ aceita um único destino MIDI; combinar "
+     "essas portas misturaria notas e controladores independentes. Exporte cada porta separadamente "
+     "ou remapeie explicitamente o roteamento de origem antes de converter.",
+     "MIDI файлът използва няколко MIDI порта ({numbers}). E-SEQ поддържа едно MIDI местоназначение; "
+     "обединяването на тези портове би смесило независими ноти и контролери. Експортирайте всеки порт "
+     "отделно или изрично пренасочете изходното маршрутизиране преди преобразуването.",
+     "Het MIDI-bestand gebruikt meerdere MIDI-poorten ({numbers}). E-SEQ ondersteunt één MIDI-bestemming; "
+     "het samenvoegen van deze poorten zou onafhankelijke noten en controllers mengen. Exporteer elke "
+     "poort afzonderlijk of wijs de bronroutering expliciet opnieuw toe vóór het converteren.",
+     "Plik MIDI używa wielu portów MIDI ({numbers}). E-SEQ obsługuje jedno miejsce docelowe MIDI; "
+     "połączenie tych portów wymieszałoby niezależne nuty i kontrolery. Wyeksportuj każdy port osobno "
+     "lub jawnie zmień routing źródłowy przed konwersją.",
+     "この MIDI は複数の MIDI ポート（{numbers}）を使用しています。E-SEQ が対応する MIDI 送信先は 1 つです。"
+     "これらのポートを統合すると、独立したノートとコントローラーが混在します。各ポートを個別に書き出すか、"
+     "変換前にソースのルーティングを明示的に変更してください。",
+     "이 MIDI는 여러 MIDI 포트({numbers})를 사용합니다. E-SEQ는 하나의 MIDI 대상만 지원하므로 "
+     "이 포트들을 합치면 독립적인 음표와 컨트롤러가 섞입니다. 각 포트를 개별적으로 내보내거나 "
+     "변환 전에 원본 라우팅을 명시적으로 다시 지정하세요.",
+     "此 MIDI 使用多个 MIDI 端口（{numbers}）。E-SEQ 仅支持一个 MIDI 目标；合并这些端口会将独立的"
+     "音符和控制器混在一起。请分别导出每个端口，或在转换前明确重新映射源路由。")
 _add("Paired playback does not support split SysEx or F7 escape packets. "
      "Their original message boundaries and timing cannot be preserved.",
      "La reproducción emparejada no admite paquetes SysEx divididos ni paquetes de escape F7. "

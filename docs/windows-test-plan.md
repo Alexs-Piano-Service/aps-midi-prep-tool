@@ -159,6 +159,34 @@ Run these against both the final signed standalone EXE and the installed
 application as a standard user, with the installed shortcut starting in
 Program Files. Retain asset hashes and package-smoke reports.
 
+- Stage a Type 0 conversion, replace the original MIDI with an externally
+  revised performance, then Save. Repeat with backups enabled and disabled,
+  and after a further staged edit and Undo. The revised notes must survive,
+  the conversion must remain pending, and the conflict must identify the song.
+  Title-only edits must continue to preserve the external performance.
+- Inspect and preview a 25 fps / 40 ticks-per-frame SMPTE file with a
+  2,000-tick note: it must last two seconds. Check the other supported frame
+  rates, including a -29 / 100 ticks-per-frame event at tick 3,000, which
+  should play at 1.001 seconds and seek back to tick 3,000. In a Type 1 file,
+  swapping tracks containing an attack at 0.125 seconds and a release at
+  0.25 seconds must preserve that note length in inspection and rendered audio.
+- Cancel boot repair after a converted output is published. If another writer
+  replaces or edits that output, its bytes must survive and the conflict must
+  be reported. Ordinary rollback must identify retained recovery copies.
+  Repeat for failed output verification using disposable fixtures.
+- Check image extraction/conversion progress placement on the actual desktop,
+  including a moved main window and a second display. The dialog must be owned
+  by the main window and open centered on it, bounded by the available screen.
+- From the normal Program Files installation, open, edit, export, capture, and
+  check for updates without running APS elevated. Unwritable destinations must
+  give useful guidance. The automated installer's writable temporary location
+  is not evidence for this case; keep its standard-user verification flag false
+  until this check is performed on native Windows.
+- Cancel rendering, extraction, repair, and writing, then immediately retry or
+  close. Workers must finish safely, incomplete outputs must be identified, and
+  pending edits must survive. Perform a write/read-back round trip only on a
+  disposable 720 KB disk or emulator image and check a representative MIDI/E-SEQ
+  song on the intended player for title, order, tempo, notes, and pedals.
 - Open a known-good protected Yamaha PianoSoft floppy through **Read Floppy**
   without selecting recovery. Accept the Yamaha notice and verify song count,
   titles, catalog order, and exported song/catalog hashes against the known

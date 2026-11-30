@@ -214,7 +214,7 @@ def test_hfe_backup_failure_prevents_source_replacement_or_conversion(simulated_
     real_fsync = repair.os.fsync
 
     def fail_backup_write(fd):
-        if Path(str(source) + ".bak").exists():
+        if list(source.parent.glob(".aps_write_*")):
             raise OSError("Backup disk full")
         real_fsync(fd)
 
@@ -336,15 +336,22 @@ def test_failure_before_commit_leaves_original_and_no_converted_file(tmp_path, m
         real_fsync = repair.os.fsync
 
         def fail_output(fd):
-            if source.with_suffix(".ima").exists():
+            if list(tmp_path.glob(".aps_write_*")):
                 raise OSError("Disk full")
             real_fsync(fd)
 
         monkeypatch.setattr(repair.os, "fsync", fail_output)
-    with pytest.raises((floppy_image.FloppyImageError, OSError)):
+    with pytest.raises((floppy_image.FloppyImageError, OSError)) as failure_info:
         repair.apply_boot_sector_repair(source, target_format="ima", cancel_callback=lambda: bool(cancelled))
     assert source.read_bytes() == (visible_song_image(data, geometry) if failure == "changed_source" else original)
-    assert list(tmp_path.iterdir()) == [source]
+    if failure == "replace":
+        assert not source.with_suffix(".ima").exists()
+        retained, = tmp_path.glob(".aps_rollback_*/captured")
+        assert retained.read_bytes()[512:] == visible_song_image(data, geometry)[512:]
+        assert repair._geometry_from_boot_sector(retained.read_bytes()[:512]) == geometry
+        assert str(retained) in str(failure_info.value)
+    else:
+        assert list(tmp_path.iterdir()) == [source]
 
 
 @pytest.mark.parametrize("failure", ["partial_large_disk", "sparse_large_disk", "complete_invalid_disk"])

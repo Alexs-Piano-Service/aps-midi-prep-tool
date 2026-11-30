@@ -34,6 +34,7 @@ from .floppy_image import (
 class _CancellableDiskWorker(QThread):
     progressChanged = Signal(int, int, str)
     readPhaseChanged = Signal(str)
+    greaseweazleProgressChanged = Signal(object)
     yamahaProtectionDetected = Signal()
     yamahaPianoSoftConfirmed = Signal(str)
     yamahaConsentRequested = Signal(object)
@@ -175,6 +176,9 @@ class _CancellableDiskWorker(QThread):
         phase = getattr(message, "read_phase", None)
         if phase is not None:
             self.readPhaseChanged.emit(phase)
+        greaseweazle_progress = getattr(message, "greaseweazle_progress", None)
+        if greaseweazle_progress is not None:
+            self.greaseweazleProgressChanged.emit(greaseweazle_progress)
         if getattr(message, "yamaha_pianosoft_confirmed", False):
             self._confirm_yamaha_pianosoft()
         status = str(message).casefold()

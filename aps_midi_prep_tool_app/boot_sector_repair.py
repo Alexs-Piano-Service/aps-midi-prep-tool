@@ -7,6 +7,8 @@ import tempfile
 import zlib
 from dataclasses import dataclass
 
+from .helpers.atomic_file import atomic_write_bytes
+
 from .floppy_image import (
     DISK_FORMAT_BY_SIZE,
     RAW_IMAGE_EXTENSIONS,
@@ -275,30 +277,43 @@ def _encode_verified(raw_path, raw_bytes, output_path, cancel_callback):
     return encoded
 
 
+class BootRepairRollbackError(FloppyImageError):
+    """Rollback retained an output or recovery copy; surface it in batch results."""
+
+    def __init__(self, error, paths, cleanup_error=""):
+        self.retained_paths = tuple(paths)
+        self.cancelled = isinstance(error, FloppyOperationCancelled)
+        detail = f"{error}\nBoot-repair cleanup kept files at: " + ", ".join(paths)
+        if cleanup_error:
+            detail += f"\n{cleanup_error}"
+        super().__init__(detail)
+
+
+def _rollback_created_file(receipt, error):
+    try:
+        retained = receipt.remove_if_unchanged()
+    except OSError as cleanup_error:
+        retained = getattr(cleanup_error, "retained_paths", (receipt.destination,))
+        raise BootRepairRollbackError(error, retained, str(cleanup_error)) from error
+    if retained:
+        raise BootRepairRollbackError(error, retained) from error
+
+
 def _write_exclusive(path, payload, mode):
-    """Reserve a new path without overwriting another image or an older backup."""
-    handle = open(path, "xb")
+    """Publish a verified new image and retain evidence of the inode we created."""
+    publications = []
     try:
-        with handle:
-            handle.write(payload)
-            handle.flush()
-            os.fsync(handle.fileno())
-        with open(path, "rb") as saved:
-            if saved.read(len(payload) + 1) != payload:
-                raise FloppyImageError(_VERIFICATION_FAILED)
-        os.chmod(path, stat.S_IMODE(mode))
-    except BaseException:
-        _remove_created_file(path)
+        atomic_write_bytes(path, payload, replace_existing=False,
+                           published_callback=publications.append, mode=stat.S_IMODE(mode))
+        receipt = publications[0]
+        # Verify the public entry as well as the private stage. A competing
+        # writer must never be adopted as our output or deleted on failure.
+        receipt.check_unchanged()
+        return receipt
+    except BaseException as error:
+        if publications:
+            _rollback_created_file(publications[0], error)
         raise
-
-
-def _remove_created_file(path):
-    try:
-        os.unlink(path)
-    except PermissionError:
-        # Windows cannot remove a newly created file with a read-only mode.
-        os.chmod(path, stat.S_IREAD | stat.S_IWRITE)
-        os.unlink(path)
 
 
 def _save_backup(source_path, original, mode):
@@ -372,19 +387,18 @@ def apply_boot_sector_repair(source_path, *, target_format="", backup=False, can
         # replacement, including repairs that also create a converted sibling.
         backup_required = repair.changed and (backup or source_ext == "hfe")
         backup_path = _save_backup(source_path, original, metadata.st_mode) if backup_required else ""
-        published_conversion = False
+        published_conversion = None
         try:
             _raise_if_cancelled(cancel_callback)
             if converted:
-                _write_exclusive(output_path, converted_bytes, metadata.st_mode)
-                published_conversion = True
+                published_conversion = _write_exclusive(output_path, converted_bytes, metadata.st_mode)
             check_source()
             _raise_if_cancelled(cancel_callback)
             if repair.changed:
                 os.replace(staged_source, source_path)
-        except BaseException:
-            if published_conversion:
-                _remove_created_file(output_path)
+        except BaseException as error:
+            if published_conversion is not None:
+                _rollback_created_file(published_conversion, error)
             raise
         return ImageRepairResult(source_path, output_path, backup_path, repair.changed, converted)
 
@@ -420,15 +434,19 @@ def repair_boot_sector_batch(source_path, *, directory=False, recursive=False, t
             return ImageRepairBatch(tuple(results), cancelled=True, scan_errors=tuple(scan_errors))
         if progress_callback:
             progress_callback(index, len(paths), path)
+        cleanup_cancelled = False
         try:
             result = apply_boot_sector_repair(path, target_format=target_format, backup=backup, cancel_callback=cancel_callback)
         except FloppyOperationCancelled:
             return ImageRepairBatch(tuple(results), cancelled=True, scan_errors=tuple(scan_errors))
         except Exception as exc:
             result = ImageRepairResult(path, error=str(exc))
+            cleanup_cancelled = bool(getattr(exc, "cancelled", False))
         results.append(result)
         if result_callback:
             result_callback(result)
+        if cleanup_cancelled:
+            return ImageRepairBatch(tuple(results), cancelled=True, scan_errors=tuple(scan_errors))
     if progress_callback:
         progress_callback(len(paths), len(paths), "")
     return ImageRepairBatch(tuple(results), scan_errors=tuple(scan_errors))

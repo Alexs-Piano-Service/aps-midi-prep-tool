@@ -1,6 +1,6 @@
 import os
 import uuid
-from bisect import bisect_right
+from .midi_timing import MidiTimeMap as _MidiTimeMap
 from collections import Counter, defaultdict
 from dataclasses import dataclass
 from math import ceil
@@ -609,9 +609,9 @@ def _expand_channel_controller_resets(events):
     return (expanded, True) if changed else (events, False)
 
 
-def _non_pedal_note_channels(events):
-    channels = set()
-    for event in events:
+def _non_pedal_note_channels_by_port(events):
+    channels = defaultdict(set)
+    for event, port in _events_with_midi_ports(events):
         raw = event[-1]
         if (
             len(raw) >= 3
@@ -619,7 +619,7 @@ def _non_pedal_note_channels(events):
             and raw[2] > 0
             and raw[1] != VIRTUAL_PIANO_ROLL_SUSTAIN_NOTE
         ):
-            channels.add(raw[0] & 0x0F)
+            channels[port].add(raw[0] & 0x0F)
     return channels
 
 
@@ -742,20 +742,22 @@ def add_virtual_piano_roll_pedal_notes_to_midi_events(events, *, end_tick=None):
         raise ValueError("Unsupported MIDI event tuple shape for pedal-note conversion.")
 
     source_events = sorted(events, key=lambda item: item[:-1])
-    note_channels = _non_pedal_note_channels(source_events)
-    channels_with_note18 = {
-        raw[0] & 0x0F
-        for *_, raw in source_events
-        if _is_note_event_for_number(raw, VIRTUAL_PIANO_ROLL_SUSTAIN_NOTE)
+    note_channels = _non_pedal_note_channels_by_port(source_events)
+    destinations_with_note18 = {
+        (port, event[-1][0] & 0x0F)
+        for event, port in _events_with_midi_ports(source_events)
+        if _is_note_event_for_number(event[-1], VIRTUAL_PIANO_ROLL_SUSTAIN_NOTE)
     }
 
     output = []
     active_targets = {}
+    track_ports = {}
     sequence = 0
     last_tick = 0
     changed = False
 
-    for event in source_events:
+    for event, port in _events_with_midi_ports(source_events):
+        track_ports[event[1] if tuple_size == 4 else 0] = port
         abs_tick = event[0]
         raw = event[-1]
         last_tick = max(last_tick, abs_tick)
@@ -766,14 +768,15 @@ def add_virtual_piano_roll_pedal_notes_to_midi_events(events, *, end_tick=None):
             continue
 
         source_channel = raw[0] & 0x0F
-        target_channel = _virtual_piano_roll_target_channel(source_channel, note_channels)
-        if target_channel in channels_with_note18:
+        target_channel = _virtual_piano_roll_target_channel(source_channel, note_channels[port])
+        target = (port, target_channel)
+        if target in destinations_with_note18:
             continue
 
         if raw[2] > 0:
-            if target_channel in active_targets:
+            if target in active_targets:
                 continue
-            active_targets[target_channel] = event
+            active_targets[target] = event
             output.append(
                 _make_synthetic_event_like(
                     event,
@@ -788,11 +791,13 @@ def add_virtual_piano_roll_pedal_notes_to_midi_events(events, *, end_tick=None):
             )
             sequence += 1
             changed = True
-        elif target_channel in active_targets:
-            source_event = active_targets.pop(target_channel)
+        elif target in active_targets:
+            active_targets.pop(target)
             output.append(
                 _make_synthetic_event_like(
-                    source_event,
+                    # Use the releasing controller's track: the attack's
+                    # track may have switched to a different MIDI port.
+                    event,
                     abs_tick,
                     sequence,
                     bytes([
@@ -806,7 +811,17 @@ def add_virtual_piano_roll_pedal_notes_to_midi_events(events, *, end_tick=None):
             changed = True
 
     close_tick = max(last_tick, int(end_tick or 0))
-    for target_channel, source_event in sorted(active_targets.items()):
+    for (port, target_channel), source_event in sorted(active_targets.items()):
+        track = source_event[1] if tuple_size == 4 else 0
+        if track_ports[track] != port:
+            # At end of song, restore the attack's destination before closing
+            # its marker. No original events remain to be rerouted.
+            output.append(_make_synthetic_event_like(
+                source_event, close_tick, sequence,
+                b"\xFF\x21\x01" + bytes([port]),
+            ))
+            sequence += 1
+            track_ports[track] = port
         output.append(
             _make_synthetic_event_like(
                 source_event,
@@ -838,80 +853,6 @@ def _tempo_from_raw_midi_event(raw):
     tempo = int.from_bytes(raw[payload_start:payload_end], "big")
     return tempo if tempo > 0 else None
 
-
-class _MidiTimeMap:
-    def __init__(self, division, tempo_events):
-        self.division = int(division)
-        self.smpte = bool(self.division & 0x8000)
-        self.segment_ticks = []
-        self.segment_milliseconds = []
-        self.segment_tempos = []
-
-        if self.smpte:
-            raw_frames = (self.division >> 8) & 0xFF
-            signed_frames = raw_frames - 0x100 if raw_frames >= 0x80 else raw_frames
-            frame_code = abs(signed_frames)
-            frames_per_second = 29.97 if frame_code == 29 else frame_code
-            ticks_per_frame = self.division & 0xFF
-            if not frames_per_second or not ticks_per_frame:
-                raise ValueError("The MIDI file contains an invalid SMPTE time division.")
-            self.ticks_per_second = frames_per_second * ticks_per_frame
-            return
-
-        self.ppqn = self.division & 0x7FFF
-        if not self.ppqn:
-            raise ValueError("The MIDI file contains an invalid time division of zero.")
-
-        tempo_by_tick = {}
-        for tick, track_index, order, tempo in sorted(
-            tempo_events,
-            key=lambda item: (item[0], item[1], item[2]),
-        ):
-            tempo_by_tick[int(tick)] = int(tempo)
-
-        current_tick = 0
-        current_milliseconds = 0.0
-        current_tempo = tempo_by_tick.get(0, DEFAULT_MIDI_TEMPO_US)
-        self.segment_ticks.append(0)
-        self.segment_milliseconds.append(0.0)
-        self.segment_tempos.append(current_tempo)
-
-        for tick in sorted(value for value in tempo_by_tick if value > 0):
-            current_milliseconds += (
-                (tick - current_tick) * current_tempo / self.ppqn / 1000.0
-            )
-            current_tick = tick
-            current_tempo = tempo_by_tick[tick]
-            self.segment_ticks.append(current_tick)
-            self.segment_milliseconds.append(current_milliseconds)
-            self.segment_tempos.append(current_tempo)
-
-    def tick_to_milliseconds(self, tick):
-        safe_tick = max(0.0, float(tick or 0))
-        if self.smpte:
-            return safe_tick * 1000.0 / self.ticks_per_second
-        index = max(0, bisect_right(self.segment_ticks, safe_tick) - 1)
-        return self.segment_milliseconds[index] + (
-            (safe_tick - self.segment_ticks[index])
-            * self.segment_tempos[index]
-            / self.ppqn
-            / 1000.0
-        )
-
-    def milliseconds_to_tick(self, milliseconds):
-        safe_milliseconds = max(0.0, float(milliseconds or 0))
-        if self.smpte:
-            return safe_milliseconds * self.ticks_per_second / 1000.0
-        index = max(
-            0,
-            bisect_right(self.segment_milliseconds, safe_milliseconds) - 1,
-        )
-        return self.segment_ticks[index] + (
-            (safe_milliseconds - self.segment_milliseconds[index])
-            * 1000.0
-            * self.ppqn
-            / self.segment_tempos[index]
-        )
 
 
 def _pedal_softening_time_maps(format_type, division, track_event_groups):

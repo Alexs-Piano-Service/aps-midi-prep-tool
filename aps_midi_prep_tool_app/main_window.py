@@ -192,6 +192,7 @@ from .markiv_backup_dialog import MarkIVBackupDialog
 from .onboarding_dialog import onboarding_text, show_first_time_dialog
 from .pending_changes import PendingChangesMixin, manual_midi_batch, manual_midi_inspection_action, staged_batch
 from .self_update_ui import SelfUpdateMixin
+from .midi_timing import MidiTimeMap
 from .helpers.atomic_file import atomic_write_bytes
 from .audio_export import capture_audio_output, publish_audio_output
 from .preview_audio_cache import PreviewAudioCache, file_identity, preview_cache_key
@@ -222,6 +223,7 @@ from .floppy_image import (
     allocated_size,
     create_floppy_images_from_files,
     display_bytes,
+    greaseweazle_read_geometry,
     image_extension,
     output_filters,
     usb_floppy_format_capacity_error,
@@ -1301,32 +1303,11 @@ def _format_duration(seconds):
 
 
 def _tick_seconds_converter(tempo_events, division):
-    division = max(1, int(division or 1))
-    # Same-tick tempo changes keep source order, including an explicit
-    # tick-zero tempo after the caller's default. Sorting by MPQN lets a
-    # slower earlier value override the final tempo used for playback.
-    tempos = sorted(
-        ((max(0, int(tick)), max(1, int(mpqn))) for tick, mpqn in tempo_events),
-        key=lambda event: event[0],
-    )
-    if not tempos or tempos[0][0] != 0:
-        tempos.insert(0, (0, 500000))
-
-    def tick_to_seconds(target_tick):
-        target_tick = max(0, int(target_tick or 0))
-        elapsed = 0.0
-        last_tick = tempos[0][0]
-        current_mpqn = tempos[0][1]
-        for tempo_tick, mpqn in tempos[1:]:
-            if tempo_tick >= target_tick:
-                break
-            elapsed += ((tempo_tick - last_tick) * current_mpqn) / (division * 1000000.0)
-            last_tick = tempo_tick
-            current_mpqn = mpqn
-        elapsed += ((target_tick - last_tick) * current_mpqn) / (division * 1000000.0)
-        return elapsed
-
-    return tick_to_seconds
+    time_map = MidiTimeMap(division, [
+        (max(0, int(tick)), 0, order, max(1, int(mpqn)))
+        for order, (tick, mpqn) in enumerate(tempo_events)
+    ])
+    return lambda tick: time_map.tick_to_milliseconds(tick) / 1000.0
 
 
 GM_PROGRAM_NAMES = [
@@ -1846,69 +1827,75 @@ def _inspect_midi_bytes(midi_bytes, *, source_label="", language_code="en"):
         0x59: "Key Signature",
     }
 
+    timeline = []
     for track_index, chunk in enumerate(track_chunks, start=1):
         track_data = midi_bytes[chunk["data_start"]:chunk["data_end"]]
         events, end_tick = _parse_track_events(track_data)
         max_tick = max(max_tick, end_tick)
-        for tick, _order, raw in events:
-            max_tick = max(max_tick, tick)
-            if not raw:
-                continue
-            if raw[0] == 0xFF:
-                meta_type, payload = _midi_meta_payload(raw)
-                name = meta_names.get(meta_type, f"Meta 0x{meta_type:02X}")
-                if meta_type == 0x51 and len(payload) == 3:
-                    mpqn = int.from_bytes(payload, "big")
-                    tempo_events.append((tick, mpqn))
-                    bpm = 60000000.0 / mpqn if mpqn else 0.0
-                    metadata.append((track_index, tick, name, f"{bpm:.2f} BPM"))
-                elif meta_type == 0x58 and len(payload) >= 2:
-                    denominator = 2 ** payload[1]
-                    metadata.append((track_index, tick, name, f"{payload[0]}/{denominator}"))
-                elif meta_type in meta_names:
-                    text = _decode_midi_text(payload) if meta_type not in {0x59} else payload.hex(" ").upper()
-                    if text:
-                        metadata.append((track_index, tick, name, text))
-                continue
+        timeline.extend((tick, track_index, order, raw) for tick, order, raw in events)
+    # Type 0/1 tracks share a performance: a release can live in a different
+    # track from its attack. Keep the attack's track for display attribution.
+    for tick, track_index, _order, raw in sorted(timeline, key=lambda event: event[:3]):
+        max_tick = max(max_tick, tick)
+        if not raw:
+            continue
+        if raw[0] == 0xFF:
+            meta_type, payload = _midi_meta_payload(raw)
+            name = meta_names.get(meta_type, f"Meta 0x{meta_type:02X}")
+            if meta_type == 0x51 and len(payload) == 3:
+                mpqn = int.from_bytes(payload, "big")
+                tempo_events.append((tick, mpqn))
+                bpm = 60000000.0 / mpqn if mpqn else 0.0
+                metadata.append((track_index, tick, name, f"{bpm:.2f} BPM"))
+            elif meta_type == 0x58 and len(payload) >= 2:
+                denominator = 2 ** payload[1]
+                metadata.append((track_index, tick, name, f"{payload[0]}/{denominator}"))
+            elif meta_type in meta_names:
+                text = _decode_midi_text(payload) if meta_type not in {0x59} else payload.hex(" ").upper()
+                if text:
+                    metadata.append((track_index, tick, name, text))
+            continue
 
-            status = raw[0]
-            if 0x80 <= status <= 0xEF:
-                channel = (status & 0x0F) + 1
-                channels.add(channel)
-                message = status & 0xF0
-                if message == 0x90 and len(raw) >= 3 and raw[2] > 0:
-                    notes_pending.setdefault((channel, raw[1]), []).append((tick, raw[2], track_index))
-                elif message in {0x80, 0x90} and len(raw) >= 3:
-                    stack = notes_pending.get((channel, raw[1])) or []
-                    if stack:
-                        start_tick, velocity, start_track = stack.pop(0)
-                        if tick > start_tick:
-                            notes.append(
-                                {
-                                    "start_tick": start_tick,
-                                    "end_tick": tick,
-                                    "pitch": raw[1],
-                                    "velocity": velocity,
-                                    "channel": channel,
-                                    "track": start_track,
-                                }
-                            )
-                elif message == 0xB0 and len(raw) >= 3:
-                    control_changes.append(
-                        {
-                            "track": track_index,
-                            "tick": tick,
-                            "channel": channel,
-                            "controller": raw[1],
-                            "value": raw[2],
-                        }
-                    )
-                elif message == 0xC0 and len(raw) >= 2:
-                    program_changes.setdefault(channel, []).append(raw[1])
+        status = raw[0]
+        if 0x80 <= status <= 0xEF:
+            channel = (status & 0x0F) + 1
+            channels.add(channel)
+            message = status & 0xF0
+            if message == 0x90 and len(raw) >= 3 and raw[2] > 0:
+                notes_pending.setdefault((channel, raw[1]), []).append((tick, raw[2], track_index))
+            elif message in {0x80, 0x90} and len(raw) >= 3:
+                stack = notes_pending.get((channel, raw[1])) or []
+                if stack:
+                    start_tick, velocity, start_track = stack.pop(0)
+                    if tick > start_tick:
+                        notes.append(
+                            {
+                                "start_tick": start_tick,
+                                "end_tick": tick,
+                                "pitch": raw[1],
+                                "velocity": velocity,
+                                "channel": channel,
+                                "track": start_track,
+                            }
+                        )
+            elif message == 0xB0 and len(raw) >= 3:
+                control_changes.append(
+                    {
+                        "track": track_index,
+                        "tick": tick,
+                        "channel": channel,
+                        "controller": raw[1],
+                        "value": raw[2],
+                    }
+                )
+            elif message == 0xC0 and len(raw) >= 2:
+                program_changes.setdefault(channel, []).append(raw[1])
 
+    ticks_per_second = MidiTimeMap(division, []).ticks_per_second if division & 0x8000 else None
+    fallback_ticks = max(1, round(ticks_per_second * .5) if ticks_per_second else division)
     for (channel, pitch), stack in notes_pending.items():
         for start_tick, velocity, track_index in stack:
-            end_tick = max(max_tick, start_tick + max(1, division))
+            end_tick = max(max_tick, start_tick + fallback_ticks)
             notes.append(
                 {
                     "start_tick": start_tick,
@@ -1923,7 +1910,7 @@ def _inspect_midi_bytes(midi_bytes, *, source_label="", language_code="en"):
     tick_to_seconds = _tick_seconds_converter(tempo_events, division)
     for note in notes:
         note["start_sec"] = tick_to_seconds(note["start_tick"])
-        note["end_sec"] = max(note["start_sec"] + 0.05, tick_to_seconds(note["end_tick"]))
+        note["end_sec"] = tick_to_seconds(note["end_tick"])
 
     pedal_events = [
         event
@@ -1949,7 +1936,7 @@ def _inspect_midi_bytes(midi_bytes, *, source_label="", language_code="en"):
                 else max_tick
             )
             if next_tick <= event["tick"]:
-                next_tick = event["tick"] + max(1, division // 16)
+                next_tick = event["tick"] + max(1, round(ticks_per_second * .02) if ticks_per_second else division // 16)
             pedal_segments.append(
                 {
                     "start_tick": event["tick"],
@@ -3041,31 +3028,9 @@ def _midi_output_events(midi_bytes):
             elif raw and 0x80 <= raw[0] <= 0xEF:
                 events.append((tick, order, sequence, bytes(raw)))
 
-    events.sort(key=lambda event: (event[0], event[1], event[2]))
-    if division & 0x8000:
-        frames_per_second = 256 - ((division >> 8) & 0xFF)
-        ticks_per_frame = division & 0xFF
-        seconds_per_tick = 1.0 / max(1, frames_per_second * ticks_per_frame)
-        return [(tick * seconds_per_tick, raw) for tick, _order, _seq, raw in events]
-
-    ticks_per_quarter = max(1, division)
-    tempo_by_tick = {int(tick): max(1, int(tempo)) for tick, tempo in tempos}
-    tempo_points = sorted(tempo_by_tick.items())
-    timed_events = []
-    elapsed = 0.0
-    previous_tick = 0
-    tempo = 500000
-    tempo_index = 0
-    for tick, _order, _seq, raw in events:
-        while tempo_index < len(tempo_points) and tempo_points[tempo_index][0] <= tick:
-            tempo_tick, next_tempo = tempo_points[tempo_index]
-            elapsed += (tempo_tick - previous_tick) * tempo / (ticks_per_quarter * 1_000_000.0)
-            previous_tick = tempo_tick
-            tempo = next_tempo
-            tempo_index += 1
-        seconds = elapsed + (tick - previous_tick) * tempo / (ticks_per_quarter * 1_000_000.0)
-        timed_events.append((seconds, raw))
-    return timed_events
+    events.sort(key=lambda event: (event[0], event[2]))
+    tick_to_seconds = _tick_seconds_converter(tempos, division)
+    return [(tick_to_seconds(tick), raw) for tick, _order, _seq, raw in events]
 
 
 def _midi_tick_for_seconds(midi_bytes, target_seconds):
@@ -3093,46 +3058,10 @@ def _midi_tick_for_seconds(midi_bytes, target_seconds):
                     int.from_bytes(payload, "big"),
                 )
 
-    if division & 0x8000:
-        frames_per_second = 256 - ((division >> 8) & 0xFF)
-        ticks_per_frame = division & 0xFF
-        ticks_per_second = max(1, frames_per_second * ticks_per_frame)
-        return min(maximum_tick, int(round(target_seconds * ticks_per_second)))
-
-    ticks_per_quarter = max(1, division)
-    tempo_points = sorted(tempos.items())
-    current_tick = 0
-    current_tempo = tempos[0]
-    elapsed_seconds = 0.0
-    for tempo_tick, next_tempo in tempo_points[1:]:
-        segment_seconds = (
-            (tempo_tick - current_tick)
-            * current_tempo
-            / (ticks_per_quarter * 1_000_000.0)
-        )
-        if target_seconds <= elapsed_seconds + segment_seconds:
-            seconds_into_segment = target_seconds - elapsed_seconds
-            tick = current_tick + int(
-                round(
-                    seconds_into_segment
-                    * ticks_per_quarter
-                    * 1_000_000.0
-                    / current_tempo
-                )
-            )
-            return min(maximum_tick, max(0, tick))
-        elapsed_seconds += segment_seconds
-        current_tick = tempo_tick
-        current_tempo = next_tempo
-
-    tick = current_tick + int(
-        round(
-            (target_seconds - elapsed_seconds)
-            * ticks_per_quarter
-            * 1_000_000.0
-            / current_tempo
-        )
-    )
+    time_map = MidiTimeMap(division, [
+        (tick, 0, order, tempo) for order, (tick, tempo) in enumerate(tempos.items())
+    ])
+    tick = int(round(time_map.milliseconds_to_tick(target_seconds * 1000.0)))
     return min(maximum_tick, max(0, tick))
 
 
@@ -11163,6 +11092,7 @@ class MidiTitleWindow(SelfUpdateMixin, PendingChangesMixin, CatalogActionsMixin,
         try:
             for row, path, filename, material in rows:
                 try:
+                    source_sha256 = None if image_mode else self._regular_conversion_source_digest(path)
                     current_title = self._row_raw_title(row) or None
                     if image_mode:
                         target_path = self._converted_image_path_for_kind(self._final_image_path(path), "eseq", exclude_row=row)
@@ -11189,7 +11119,7 @@ class MidiTitleWindow(SelfUpdateMixin, PendingChangesMixin, CatalogActionsMixin,
                             is_midi=is_midi, title_mode=title_mode, size=size, order_key=order_key,
                         )
                     else:
-                        self._apply_regular_row_pending_conversion(row, path, target_filename, output, "eseq")
+                        self._apply_regular_row_pending_conversion(row, path, target_filename, output, "eseq", source_sha256=source_sha256)
                 except Exception as exc:
                     errors.append(f"{filename}: {exc}")
         finally:
@@ -11275,6 +11205,7 @@ class MidiTitleWindow(SelfUpdateMixin, PendingChangesMixin, CatalogActionsMixin,
                 if kind != "midi" or self._row_midi_type_label(row, path) == "Type 0":
                     continue
                 try:
+                    source_sha256 = None if image_mode else self._regular_conversion_source_digest(path)
                     source = (self._image_midi_utility_source_material_path(path) if image_mode
                               else self._regular_midi_utility_source_material_path(path, scratch_dir))
                     output = os.path.join(scratch_dir, f"{uuid.uuid4().hex}_{filename}")
@@ -11293,6 +11224,7 @@ class MidiTitleWindow(SelfUpdateMixin, PendingChangesMixin, CatalogActionsMixin,
                         self._apply_regular_row_pending_conversion(
                             row, path, filename, output, previous.get("target_kind", "midi_type0"),
                             overwrite_original=previous.get("overwrite_original", True),
+                            source_sha256=source_sha256,
                         )
                 except Exception as exc:
                     errors.append(f"{filename}: {exc}")
@@ -14297,10 +14229,12 @@ class MidiTitleWindow(SelfUpdateMixin, PendingChangesMixin, CatalogActionsMixin,
         self._translate_dialog_tree(dialog)
         dialog.setWindowTitle(self._progress_dialog_title(dialog))
         dialog.setWindowModality(Qt.WindowModal)
-        dialog.setMinimumDuration(0)
         if getattr(dialog, "_aps_stable_progress_label", None) is None:
             dialog.setLabel(WrappedProgressLabel(dialog.labelText(), dialog))
         self._center_child_dialog(dialog)
+        # QProgressDialog can show itself as soon as progress is updated.
+        # Establish its native owner and initial geometry before enabling it.
+        dialog.setMinimumDuration(0)
         return dialog
 
     def _stabilize_progress_dialog_width(self, dialog, width=640):
@@ -14316,7 +14250,7 @@ class MidiTitleWindow(SelfUpdateMixin, PendingChangesMixin, CatalogActionsMixin,
         self._set_progress_dialog_message(dialog, initial_message)
         return dialog
 
-    def _prepare_disk_read_progress_dialog(self, dialog, *, show_stages=True):
+    def _prepare_disk_read_progress_dialog(self, dialog, *, show_stages=True, greaseweazle_source=None):
         screen = dialog.screen() or QApplication.primaryScreen()
         width = self._scaled_int(640, minimum=480)
         if screen:
@@ -14324,7 +14258,14 @@ class MidiTitleWindow(SelfUpdateMixin, PendingChangesMixin, CatalogActionsMixin,
         message = dialog.labelText()
         text_width = width - self._scaled_int(64, minimum=48)
         if show_stages:
-            label = DiskReadProgressLabel(dialog, text_width, self._lt)
+            source = greaseweazle_source
+            if isinstance(source, dict):
+                source = source.get("gw_source")
+            geometry = None
+            if isinstance(source, GreaseweazleFloppySource):
+                geometry = greaseweazle_read_geometry(source.disk_format)
+                geometry["raw_capture"] = source.archival_quality or source.capture_output_ext == "scp"
+            label = DiskReadProgressLabel(dialog, text_width, self._lt, greaseweazle_geometry=geometry)
             dialog._aps_disk_read_stages = label.stages
             dialog.canceled.connect(label.stages.stop)
         else:
@@ -14342,6 +14283,8 @@ class MidiTitleWindow(SelfUpdateMixin, PendingChangesMixin, CatalogActionsMixin,
         if stages is None:
             return
         worker.readPhaseChanged.connect(stages.set_phase)
+        if hasattr(stages, "update_capture"):
+            worker.greaseweazleProgressChanged.connect(stages.update_capture)
         worker.yamahaProtectionDetected.connect(stages.note_yamaha_protection)
         worker.yamahaPianoSoftConfirmed.connect(stages.confirm_yamaha_pianosoft)
         worker.operationCancelled.connect(stages.stop)
@@ -14972,7 +14915,10 @@ class MidiTitleWindow(SelfUpdateMixin, PendingChangesMixin, CatalogActionsMixin,
         self._reset_gw_sector_report_dedupe()
         progress_dialog = QProgressDialog(progress_title, "Cancel", 0, progress_total, self)
         progress_dialog.setWindowTitle(progress_title)
-        self._prepare_disk_read_progress_dialog(progress_dialog, show_stages=load_kind.startswith("floppy"))
+        self._prepare_disk_read_progress_dialog(
+            progress_dialog, show_stages=load_kind.startswith("floppy"),
+            greaseweazle_source=source if load_kind in ("floppy_gw", "floppy_gw_capture_only") else None,
+        )
         progress_dialog.setAutoClose(False)
 
         worker = DiskSessionLoadWorker(
@@ -17703,7 +17649,8 @@ class MidiTitleWindow(SelfUpdateMixin, PendingChangesMixin, CatalogActionsMixin,
         progress_dialog = QProgressDialog(progress_text, "Cancel", 0, 100, self)
         progress_dialog.setWindowTitle(progress_text)
         self._prepare_disk_read_progress_dialog(
-            progress_dialog, show_stages=str(request.get("load_kind", "")).startswith("floppy")
+            progress_dialog, show_stages=str(request.get("load_kind", "")).startswith("floppy"),
+            greaseweazle_source=request.get("source") if request.get("load_kind") == "floppy_gw" else None,
         )
         progress_dialog.setAutoClose(False)
 
@@ -18609,8 +18556,8 @@ class MidiTitleWindow(SelfUpdateMixin, PendingChangesMixin, CatalogActionsMixin,
             event.ignore()
             smart_dialog.reject()
             return
-        if (self.is_image_mode() and not getattr(self, "_self_update_discard_authorized", False)
-                and not self._confirm_discard_image_changes()):
+        if (not getattr(self, "_self_update_discard_authorized", False)
+                and not self._confirm_discard_pending_changes()):
             self._network_close_pending = False
             event.ignore()
             return
@@ -19931,6 +19878,20 @@ class MidiTitleWindow(SelfUpdateMixin, PendingChangesMixin, CatalogActionsMixin,
             or (self.image_session and self.image_session.repair_changed)
         )
 
+    def _confirm_discard_pending_changes(self, *, source_label=None):
+        """Ask before replacing either a folder or an image editing session."""
+        if self.is_image_mode():
+            return self._confirm_discard_image_changes()
+        if not self._pending_changes_to_discard():
+            return True
+        message = (self._lt("Load {source} and discard pending file changes?", source=source_label)
+                   if source_label else self._lt("Discard pending file changes?"))
+        reply = QMessageBox.question(
+            self, self._lt("Discard Pending Changes"), message,
+            QMessageBox.Yes | QMessageBox.No, QMessageBox.No,
+        )
+        return reply == QMessageBox.Yes
+
     def _confirm_discard_image_changes(self):
         if not self.is_image_mode() or not self._has_pending_image_changes():
             return True
@@ -21049,6 +21010,31 @@ class MidiTitleWindow(SelfUpdateMixin, PendingChangesMixin, CatalogActionsMixin,
     def _pending_regular_conversion(self, full_path):
         return self.pendingRegularConversions.get(full_path, {})
 
+    def _regular_conversion_source_digest(self, full_path):
+        previous = self.pendingRegularConversions.get(full_path, {})
+        if previous:
+            # Further edits and Undo must carry the first conversion's source
+            # expectation, even if another application has since saved it.
+            return previous.get("source_sha256")
+        with open(full_path, "rb") as handle:
+            return hashlib.file_digest(handle, "sha256").hexdigest()
+
+    def _check_regular_conversion_source(self, full_path):
+        conversion = self.pendingRegularConversions.get(full_path)
+        if not conversion:
+            return
+        expected = conversion.get("source_sha256")
+        try:
+            with open(full_path, "rb") as handle:
+                current = hashlib.file_digest(handle, "sha256").hexdigest()
+        except OSError as exc:
+            raise OSError(f"{os.path.basename(full_path)}: The source could not be checked. "
+                          "Pending changes were kept; restore or reload the source before saving.") from exc
+        if expected is None or current != expected:
+            raise OSError(f"{os.path.basename(full_path)}: The source changed since conversion was staged. "
+                          "Pending changes were kept. Reload the revised source and convert it again, "
+                          "or use Save As to keep the staged version separately.")
+
     def _regular_source_material_path(self, full_path):
         conversion = self._pending_regular_conversion(full_path)
         temp_path = conversion.get("temp_path")
@@ -21644,6 +21630,7 @@ class MidiTitleWindow(SelfUpdateMixin, PendingChangesMixin, CatalogActionsMixin,
         if row is None:
             raise ValueError(self._lt("This song is no longer available in the current file list."))
 
+        source_sha256 = None if image_mode else self._regular_conversion_source_digest(source_path)
         if image_mode:
             target_filename = self._row_final_image_path(row)
             source_material = self._image_midi_utility_source_material_path(source_path)
@@ -21695,6 +21682,7 @@ class MidiTitleWindow(SelfUpdateMixin, PendingChangesMixin, CatalogActionsMixin,
                         "midi_type0" if action == "type0" else "eseq" if source_is_eseq else "midi",
                         overwrite_original=True,
                         **overlap_report,
+                        source_sha256=source_sha256,
                     )
             finally:
                 self.table.setSortingEnabled(sorting)
@@ -22386,6 +22374,7 @@ class MidiTitleWindow(SelfUpdateMixin, PendingChangesMixin, CatalogActionsMixin,
             self._ensure_midi_scratch_dir(),
             f"{uuid.uuid4().hex}_{target_filename}",
         )
+        source_sha256 = self._regular_conversion_source_digest(full_path)
         source_material_path = self._regular_source_material_path(full_path)
         title_override = self._row_raw_title(row) or None
         if target_kind == "eseq":
@@ -22419,6 +22408,7 @@ class MidiTitleWindow(SelfUpdateMixin, PendingChangesMixin, CatalogActionsMixin,
             target_filename,
             output_temp_path,
             target_kind,
+            source_sha256=source_sha256,
         )
 
     def _load_regular_pianodir_from_path(self, full_path):
@@ -23239,6 +23229,25 @@ class MidiTitleWindow(SelfUpdateMixin, PendingChangesMixin, CatalogActionsMixin,
         self._update_menu_actions()
 
     def _write_listed_file_to_path(self, source_path, new_title, dest_path, *, order_key=None):
+        conversion = getattr(self, "pendingRegularConversions", {}).get(source_path)
+        if conversion and os.path.normcase(os.path.realpath(source_path)) == os.path.normcase(os.path.realpath(dest_path)):
+            temporary = ""
+            try:
+                self._check_regular_conversion_source(source_path)
+                descriptor, temporary = tempfile.mkstemp(prefix=".aps_conversion_", dir=os.path.dirname(os.path.abspath(dest_path)))
+                os.close(descriptor)
+                error = self._write_listed_file_to_path(source_path, new_title, temporary, order_key=order_key)
+                if error:
+                    return error
+                with open(temporary, "rb") as handle:
+                    atomic_write_bytes(dest_path, handle.read(), before_replace=lambda _path: self._check_regular_conversion_source(source_path))
+                return None
+            except Exception as exc:
+                return f"Could not save {os.path.basename(source_path)}: {exc}"
+            finally:
+                if temporary:
+                    with contextlib.suppress(OSError):
+                        os.remove(temporary)
         source_material_path = self._regular_source_material_path(source_path)
         title_mode = self._listed_file_title_mode(source_path)
         conversion = getattr(self, "pendingRegularConversions", {}).get(source_path, {})
@@ -26556,26 +26565,7 @@ class MidiTitleWindow(SelfUpdateMixin, PendingChangesMixin, CatalogActionsMixin,
     def _prepare_for_disk_load(self, source_label):
         if not self.choose_button.isEnabled() and show_busy_operation(self):
             return False
-        if self.is_image_mode() and not self._confirm_discard_image_changes():
-            return False
-        if (
-            not self.is_image_mode()
-            and (
-                self.pendingEdits
-                or self.pendingRegularConversions
-                or self.pendingRegularRenames
-            )
-        ):
-            reply = QMessageBox.question(
-                self,
-                "Discard Pending Changes",
-                self._lt("Load {source} and discard pending file changes?", source=source_label),
-                QMessageBox.Yes | QMessageBox.No,
-                QMessageBox.No,
-            )
-            if reply != QMessageBox.Yes:
-                return False
-        return True
+        return self._confirm_discard_pending_changes(source_label=source_label)
 
     @zip_import_operation
     def _activate_disk_session(self, session, listing, *, reset_original_write=True, prepare_destination=True):
@@ -27285,7 +27275,10 @@ class MidiTitleWindow(SelfUpdateMixin, PendingChangesMixin, CatalogActionsMixin,
         progress_label = "Converting image..." if is_image_conversion else "Imaging floppy..."
         progress_dialog = QProgressDialog(progress_label, "Cancel", 0, 100, self)
         progress_dialog.setWindowTitle(progress_title)
-        self._prepare_disk_read_progress_dialog(progress_dialog, show_stages=not is_image_conversion)
+        self._prepare_disk_read_progress_dialog(
+            progress_dialog, show_stages=not is_image_conversion,
+            greaseweazle_source=source if source_kind == "floppy_gw" else None,
+        )
         progress_dialog.setAutoClose(False)
 
         worker = DiskImageCaptureWorker(
@@ -28124,11 +28117,9 @@ class MidiTitleWindow(SelfUpdateMixin, PendingChangesMixin, CatalogActionsMixin,
         self._resize_table_columns_to_fill()
 
     def browse_directory(self):
-        leaving_image_mode = False
-        if self.is_image_mode():
-            if not self._confirm_discard_image_changes():
-                return
-            leaving_image_mode = True
+        if not self._confirm_discard_pending_changes():
+            return
+        leaving_image_mode = self.is_image_mode()
 
         default_path = self._existing_directory_for_dialog_path(
             self.settings.value(self.SETTING_OPEN_FOLDER_LOCATION, "")
@@ -28253,6 +28244,8 @@ class MidiTitleWindow(SelfUpdateMixin, PendingChangesMixin, CatalogActionsMixin,
             self._refresh_regular_pianodir_row()
             return
         if self.table.rowCount() == 0:
+            if not self._confirm_discard_pending_changes():
+                return
             self._clear_regular_list_state()
             self.lastDiskRecoveryDiagnostics = {}
             self._refresh_regular_mode_action_state()
@@ -28933,6 +28926,7 @@ class MidiTitleWindow(SelfUpdateMixin, PendingChangesMixin, CatalogActionsMixin,
             source_material_path = self._regular_source_material_path(full_path)
             overlap_report = {}
             try:
+                source_sha256 = self._regular_conversion_source_digest(full_path)
                 changed = convert_midi_file_to_type0_path(
                     source_material_path,
                     output_temp_path,
@@ -28951,6 +28945,7 @@ class MidiTitleWindow(SelfUpdateMixin, PendingChangesMixin, CatalogActionsMixin,
                     "midi_type0",
                     overwrite_original=True,
                     **overlap_report,
+                    source_sha256=source_sha256,
                 )
                 converted_count += 1
             except ChannelMergeCancelled:
@@ -29043,6 +29038,7 @@ class MidiTitleWindow(SelfUpdateMixin, PendingChangesMixin, CatalogActionsMixin,
                 f"{uuid.uuid4().hex}_{target_filename}",
             )
             try:
+                source_sha256 = self._regular_conversion_source_digest(full_path)
                 source_material_path = self._regular_midi_utility_source_material_path(
                     full_path,
                     scratch_dir,
@@ -29069,6 +29065,7 @@ class MidiTitleWindow(SelfUpdateMixin, PendingChangesMixin, CatalogActionsMixin,
                     "eseq" if source_is_eseq else "midi",
                     overwrite_original=True,
                     **overlap_report,
+                    source_sha256=source_sha256,
                 )
                 changed_count += 1
             except Exception as exc:
@@ -29136,6 +29133,7 @@ class MidiTitleWindow(SelfUpdateMixin, PendingChangesMixin, CatalogActionsMixin,
             target_filename = self._regular_row_output_filename(row)
             output_temp_path = os.path.join(scratch_dir, f"{uuid.uuid4().hex}_{target_filename}")
             try:
+                source_sha256 = self._regular_conversion_source_digest(full_path)
                 source_material_path = self._regular_pedal_source_material_path(full_path, scratch_dir)
                 changed = apply_pedal_compatibility_to_midi_path(
                     source_material_path,
@@ -29152,6 +29150,7 @@ class MidiTitleWindow(SelfUpdateMixin, PendingChangesMixin, CatalogActionsMixin,
                     output_temp_path,
                     "midi",
                     overwrite_original=True,
+                    source_sha256=source_sha256,
                 )
                 changed_count += 1
             except Exception as exc:
@@ -29457,6 +29456,7 @@ class MidiTitleWindow(SelfUpdateMixin, PendingChangesMixin, CatalogActionsMixin,
                 f"{uuid.uuid4().hex}_{target_filename}",
             )
             try:
+                source_sha256 = self._regular_conversion_source_digest(full_path)
                 source_material_path = self._regular_midi_utility_source_material_path(
                     full_path,
                     scratch_dir,
@@ -29476,6 +29476,7 @@ class MidiTitleWindow(SelfUpdateMixin, PendingChangesMixin, CatalogActionsMixin,
                     output_temp_path,
                     "midi",
                     overwrite_original=True,
+                    source_sha256=source_sha256,
                 )
                 changed_count += 1
             except Exception as exc:
@@ -30232,7 +30233,10 @@ class MidiTitleWindow(SelfUpdateMixin, PendingChangesMixin, CatalogActionsMixin,
         *,
         overwrite_original=False,
         overlap_repair_mode=None,
+        source_sha256=None,
     ):
+        if source_sha256 is None:
+            source_sha256 = self._regular_conversion_source_digest(source_path)
         title, midi_type, title_mode, is_midi, order_key = self._probe_regular_file(temp_path)
         if is_clavinova_mda_file(temp_path):
             # MDA's display title and catalog key come from its logical name,
@@ -30253,6 +30257,7 @@ class MidiTitleWindow(SelfUpdateMixin, PendingChangesMixin, CatalogActionsMixin,
             "overlap_repair_mode")
         self.pendingRegularConversions[source_path] = {
             "temp_path": temp_path,
+            "source_sha256": source_sha256,
             "target_kind": target_kind,
             "target_filename": target_filename,
             "overwrite_original": bool(overwrite_original),
@@ -30421,6 +30426,7 @@ class MidiTitleWindow(SelfUpdateMixin, PendingChangesMixin, CatalogActionsMixin,
             if target_kind == "eseq":
                 title_override = self._regular_eseq_conversion_title(full_path, title_override)
             try:
+                source_sha256 = self._regular_conversion_source_digest(full_path)
                 if target_kind == "midi":
                     convert_eseq_file_to_midi_path(
                         source_material_path,
@@ -30449,6 +30455,7 @@ class MidiTitleWindow(SelfUpdateMixin, PendingChangesMixin, CatalogActionsMixin,
                     target_filename,
                     output_temp_path,
                     target_kind,
+                    source_sha256=source_sha256,
                 )
                 converted_count += 1
             except Exception as exc:
@@ -34876,6 +34883,10 @@ class MidiTitleWindow(SelfUpdateMixin, PendingChangesMixin, CatalogActionsMixin,
             conversion = self.pendingRegularConversions.get(full_path)
             if not conversion:
                 continue
+            try:
+                self._check_regular_conversion_source(full_path)
+            except OSError as exc:
+                errors.append(str(exc))
             update_spec = file_updates.setdefault(full_path, {})
             update_spec.setdefault("title", self._row_raw_title(row))
             update_spec["destination"] = dest_path
@@ -35234,8 +35245,8 @@ class MidiTitleWindow(SelfUpdateMixin, PendingChangesMixin, CatalogActionsMixin,
             paths.append(self._metadata_summary_path_for_directory(export_dir))
         return paths
 
-    def _save_as_overwriting_regular_files(self, export_dir, dest_dir, album_subfolder_note):
-        """Prepare the complete export before confirming or replacing any input."""
+    def _save_as_regular_files(self, export_dir, dest_dir, album_subfolder_note):
+        """Prepare every export and bind publication to the approved destinations."""
         progress = QProgressDialog(self._lt("Preparing exported files..."), self._lt("Cancel"), 0, 1, self)
         self._prepare_progress_dialog(progress)
         progress.setAutoReset(False)
@@ -35271,14 +35282,17 @@ class MidiTitleWindow(SelfUpdateMixin, PendingChangesMixin, CatalogActionsMixin,
                      else os.path.join(export_dir, str(path.relative_to(staging_dir))))
                     for path in sorted(Path(staging_dir).rglob("*")) if path.is_file()
                 ]
-                existing = [destination for _source, destination in prepared if os.path.lexists(destination)]
+                expected_hashes = {}
+                for _source, destination in prepared:
+                    if os.path.lexists(destination):
+                        if os.path.islink(destination) or not os.path.isfile(destination):
+                            raise FloppyImageError(f"Destination is not a regular file: {destination}")
+                        expected_hashes[destination] = hashlib.sha256(Path(destination).read_bytes()).hexdigest()
+                    else:
+                        expected_hashes[destination] = None
+                existing = [path for path, digest in expected_hashes.items() if digest is not None]
                 if existing:
-                    lines = []
-                    for path in existing[:12]:
-                        label = os.path.relpath(path, export_dir)
-                        if os.path.islink(path):
-                            label += " → " + os.path.realpath(path)
-                        lines.append(label)
+                    lines = [os.path.relpath(path, export_dir) for path in existing[:12]]
                     if len(existing) > 12:
                         lines.append(self._t("error.more_count", count=len(existing) - 12))
                     answer = QMessageBox.question(
@@ -35304,7 +35318,8 @@ class MidiTitleWindow(SelfUpdateMixin, PendingChangesMixin, CatalogActionsMixin,
                         ),
                     ))
                 publish_file_batch(
-                    prepared, backup_callback=lambda path: self._create_backup_if_enabled(
+                    prepared, expected_hashes=expected_hashes,
+                    backup_callback=lambda path: self._create_backup_if_enabled(
                         path, backup_path=backup_paths.get(path),
                     ),
                     progress_callback=lambda index, total, path: stage_progress(
@@ -35475,7 +35490,7 @@ class MidiTitleWindow(SelfUpdateMixin, PendingChangesMixin, CatalogActionsMixin,
         album_subfolder_note = self._save_as_album_subfolder_note(dest_dir, export_dir)
         export_rows = MidiTitleWindow._regular_save_as_rows(self)
         try:
-            yamaha_payloads = regular_catalog_payloads(self, path_remap={
+            regular_catalog_payloads(self, path_remap={
                 self.table.item(row, 1).text(): os.path.join(export_dir, self._regular_row_output_filename(row))
                 for row in export_rows
             }, base_dir=export_dir)
@@ -35497,9 +35512,6 @@ class MidiTitleWindow(SelfUpdateMixin, PendingChangesMixin, CatalogActionsMixin,
                 destination_errors, guidance=self._t("save_as.retry"),
             )
             return
-        if any(os.path.lexists(path) for path in destinations):
-            self._save_as_overwriting_regular_files(export_dir, dest_dir, album_subfolder_note)
-            return
         self._log_event(
             "Files",
             "Save As started",
@@ -35507,106 +35519,6 @@ class MidiTitleWindow(SelfUpdateMixin, PendingChangesMixin, CatalogActionsMixin,
             destination=export_dir,
             files=self._regular_file_count(),
         )
-
-        progressDialog = QProgressDialog(self._lt("Saving files to new folder..."), self._lt("Cancel"), 0, max(1, self._regular_file_count()), self)
-        self._prepare_progress_dialog(progressDialog)
-        progressDialog.setAutoReset(False)
-        progressDialog.setAutoClose(False)
-        row_count = self._regular_file_count()
-        regular_order_key_edits = self._regular_eseq_order_key_edits() if self.is_local_eseq_mode() else {}
-        errors = []
-        output_paths = []
-        output_path_map = {}
-        cancelled = False
-        for i, row in enumerate(export_rows):
-            if progressDialog.wasCanceled():
-                cancelled = True
-                break
-            full_path = self.table.item(row, 1).text()
-            title = self._row_raw_title(row)
-            dest_path = os.path.join(export_dir, self._regular_row_output_filename(row))
-            error_msg = self._write_listed_file_to_path(
-                full_path,
-                title,
-                dest_path,
-                order_key=regular_order_key_edits.get(full_path),
-            )
-            if error_msg:
-                errors.append(error_msg)
-            else:
-                output_paths.append(dest_path)
-                output_path_map[full_path] = dest_path
-            progressDialog.setValue(i + 1)
-            QApplication.processEvents()
-            if progressDialog.wasCanceled():
-                cancelled = True
-                break
-        progressDialog.close()
-        if cancelled:
-            message = self._t("save.partial_counts", saved=len(output_paths), remaining=row_count - len(output_paths))
-            message += "\n\n" + self._t("save_as.retry")
-            self.status_label.setText(message)
-            if errors:
-                self._show_error_list("Save As Failed", message, errors)
-            else:
-                QMessageBox.information(self, self._t("save.cancelled.title"), message)
-            return
-        if not errors and self.is_local_eseq_mode() and self._should_generate_pianodir(for_export=True):
-            try:
-                output_paths.append(self._write_regular_pianodir(base_dir=export_dir, path_remap=output_path_map))
-            except Exception as exc:
-                errors.append(f"Could not write {self._eseq_directory_filename(self.regularEseqVariant)}: {exc}")
-        elif (not errors and self.is_local_eseq_mode() and self.regularHasPianodir
-              and not MidiTitleWindow._preparation_uses_file_output(self)):
-            existing_pianodir = self._existing_regular_pianodir_path()
-            if existing_pianodir and os.path.isfile(existing_pianodir):
-                copied_pianodir = os.path.join(export_dir, self._eseq_directory_filename(self.regularEseqVariant))
-                shutil.copy2(existing_pianodir, copied_pianodir)
-                output_paths.append(copied_pianodir)
-        if not errors:
-            try:
-                output_paths.extend(write_catalog_payloads(yamaha_payloads))
-            except Exception as exc:
-                errors.append(f"Could not save Yamaha catalogs: {exc}")
-        if not errors:
-            errors.extend(
-                self._write_tag_sidecars_for_regular_rows(
-                    path_remap=output_path_map,
-                    only_paths=output_path_map.keys(),
-                )
-            )
-        summary_path = ""
-        if not errors:
-            summary_errors, summary_path = self._write_metadata_summary_for_regular_rows(
-                path_remap=output_path_map,
-                only_paths=output_path_map.keys(),
-                base_dir=export_dir,
-            )
-            errors.extend(summary_errors)
-        if errors:
-            self._show_error_list(
-                "Save As Failed",
-                self._lt("Some files could not be saved to {folder}", folder=export_dir),
-                errors,
-                guidance="The original files were not modified; fix the listed files and try Save As again",
-            )
-        else:
-            self._load_saved_folder_output(output_paths, export_dir)
-            message = self._lt("Files have been saved to the new folder.")
-            if album_subfolder_note:
-                message += f"\n\n{album_subfolder_note}"
-            if self._tag_sidecars_enabled():
-                message += "\n\n" + self._lt(".tags.txt sidecar file(s) were written next to the exported files.")
-            if summary_path:
-                message += "\n\n" + self._lt("Metadata summary written to {filename}.").format(
-                    filename=os.path.basename(summary_path)
-                )
-            self._remember_save_as_location(dest_dir)
-            QMessageBox.information(self, self._lt("Save As Complete"), message)
-            self._log_event(
-                "Files",
-                "Save As completed",
-                mode="regular",
-                destination=export_dir,
-                files=len(output_paths),
-            )
+        # Empty folders need the same approval-time expectations as existing
+        # files: a destination can appear while Qt processes progress events.
+        self._save_as_regular_files(export_dir, dest_dir, album_subfolder_note)

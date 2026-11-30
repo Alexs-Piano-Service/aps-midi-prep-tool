@@ -7,7 +7,7 @@ from string import Formatter
 import pytest
 
 from aps_midi_prep_tool_app.conversion_review import localize_music_error
-from aps_midi_prep_tool_app.eseq_converter import parse_eseq_bytes
+from aps_midi_prep_tool_app.eseq_converter import convert_midi_bytes_to_eseq_bytes, parse_eseq_bytes
 from aps_midi_prep_tool_app.message_catalog import SUPPORTED_LANGUAGES, translate_text
 from aps_midi_prep_tool_app.midi_playback_validation import validate_playback_smf
 from aps_midi_prep_tool_app.midi_type0_converter import _convert_midi_bytes_to_type0, _parse_track_events
@@ -48,6 +48,11 @@ def _validate_playback_track(track):
     validate_playback_smf(header + len(track).to_bytes(4, "big") + track)
 
 
+def _convert_midi_track(track):
+    header = b"MThd\x00\x00\x00\x06\x00\x00\x00\x01\x00\x60MTrk"
+    convert_midi_bytes_to_eseq_bytes(header + len(track).to_bytes(4, "big") + track)
+
+
 def test_parser_error_catalog_covers_every_language_and_preserves_parameters():
     for source, translations in MUSIC_ERROR_TRANSLATIONS.items():
         assert set(translations) == set(LANGUAGES) - {"en"}, source
@@ -84,12 +89,15 @@ def test_every_static_music_parser_diagnostic_has_a_translation():
     (_validate_playback_track, b"\x00\xff\x2f\x00\x00\x90\x3c\x40"),
     (_validate_playback_track, b"\x00\xf0\x02\x7e\x7f\x00\xf7\x03\x09\x01\xf7\x00\xff\x2f\x00"),
     (_validate_playback_track, b"\x00\xff\x21\x00\x00\xff\x2f\x00"),
+    (_convert_midi_track, b"\x00\xff\x21\x00\x00\xff\x2f\x00"),
+    (_convert_midi_track, b"\x00\xff\x21\x01\x07\x00\x90\x3c\x40"
+                         b"\x18\xff\x21\x01\x08\x00\xb0\x78\x00\x00\xff\x2f\x00"),
     (parse_eseq_bytes, b"short"),
     (parse_eseq_bytes, b"\x00" * 160),
     (parse_eseq_bytes, _eseq_with_invalid_channel_data()),
     (parse_eseq_bytes, _legacy_eseq_with_ending(b"")),
     (parse_eseq_bytes, _legacy_eseq_with_ending(b"\xF2\x90\x3C\x40")),
-), ids=("short-midi", "unknown-midi-format", "short-note", "unknown-status", "short-vlq", "nonzero-end-of-track-length", "trailing-midi-track-data", "split-sysex", "empty-midi-port", "short-eseq", "missing-eseq-signature", "invalid-eseq-channel-data", "missing-legacy-eseq-end", "trailing-legacy-eseq-data"))
+), ids=("short-midi", "unknown-midi-format", "short-note", "unknown-status", "short-vlq", "nonzero-end-of-track-length", "trailing-midi-track-data", "split-sysex", "empty-midi-port", "empty-eseq-source-port", "multiple-eseq-source-ports", "short-eseq", "missing-eseq-signature", "invalid-eseq-channel-data", "missing-legacy-eseq-end", "trailing-legacy-eseq-data"))
 def test_real_parser_failures_translate_and_preserve_path_context(language, parse, data):
     with pytest.raises(ValueError) as caught:
         parse(data)
@@ -113,6 +121,9 @@ def test_real_parser_failures_translate_and_preserve_path_context(language, pars
     ("Unsupported E-SEQ pedal policy '{value}'.", {"value": "Save {filename}: <A&B> 'policy'"}),
     ("E-SEQ output exceeds the conversion size limit of {limit} bytes.", {"limit": "16,777,216"}),
     ("E-SEQ barline marker count exceeds the conversion limit of {limit}.", {"limit": "100,000"}),
+    ("The MIDI uses multiple MIDI ports ({numbers}). E-SEQ supports one MIDI destination; "
+     "combining these ports would mix independent notes and controllers. Export each port "
+     "separately or explicitly remap the source routing before converting.", {"numbers": "0, 255"}),
 ))
 def test_parameterized_diagnostics_keep_numeric_details(language, source, values):
     raw = source.format(**values)
@@ -155,6 +166,9 @@ def test_nested_emulator_error_localizes_parser_details_and_preserves_song_name(
     "Unsupported system status byte: 0x{status}",
     "MIDI format Save is not a Standard MIDI File type.",
     "Cannot preserve MIDI SysEx packets with intervening MIDI events in E-SEQ (user-supplied text).",
+    "The MIDI uses multiple MIDI ports (user-supplied text). E-SEQ supports one MIDI destination; "
+    "combining these ports would mix independent notes and controllers. Export each port "
+    "separately or explicitly remap the source routing before converting.",
 ))
 def test_unrecognized_technical_details_remain_verbatim(language, message):
     # An unformatted known template is still valid catalog input.

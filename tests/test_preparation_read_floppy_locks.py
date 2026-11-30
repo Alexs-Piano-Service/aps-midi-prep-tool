@@ -25,7 +25,7 @@ def window(monkeypatch, tmp_path):
     drive = FloppyDriveInfo("/dev/fd0", 737280)
     monkeypatch.setattr(instance, "_discover_floppy_devices", lambda: ([drive], []))
     yield instance
-    instance._confirm_discard_image_changes = lambda: True
+    instance._confirm_discard_pending_changes = lambda **_kwargs: True
     instance.close()
     app.processEvents()
 

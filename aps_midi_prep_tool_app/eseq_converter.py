@@ -10,6 +10,7 @@ from .helpers.atomic_file import atomic_write_bytes
 from .smf import parse_smf_header
 
 from .midi_type0_converter import (
+    _events_with_midi_ports,
     _parse_midi_chunks,
     _parse_track_events,
 )
@@ -1079,6 +1080,7 @@ def _collect_merged_midi_events(midi_bytes, *, include_end_tick=False):
             merged.append((abs_tick, track_index, order, raw))
 
     merged.sort(key=lambda item: (item[0], item[1], item[2]))
+    _validate_single_eseq_destination(merged)
     # A valid packet sequence in one track can still be interrupted by a
     # transmitted event in another track after merging to one E-SEQ stream.
     _normalize_midi_sysex_packets(
@@ -1087,6 +1089,29 @@ def _collect_merged_midi_events(midi_bytes, *, include_end_tick=False):
     if include_end_tick:
         return division, merged, max_end_tick
     return division, merged
+
+
+def _validate_single_eseq_destination(events):
+    """Require one used port before discarding SMF routing in an E-SEQ stream.
+
+    Port declarations are track-local and affect only subsequent events.
+    Metadata alone does not use a destination, but every channel message and
+    transmitted SysEx packet does, even on a track without notes.
+    """
+    used_ports = set()
+    for event, port in _events_with_midi_ports(events):
+        raw = event[-1]
+        if not raw or raw[0] == 0xFF:
+            continue
+        used_ports.add(port)
+        if len(used_ports) > 1:
+            numbers = ", ".join(str(number) for number in sorted(used_ports))
+            raise EseqConversionError(
+                f"The MIDI uses multiple MIDI ports ({numbers}). "
+                "E-SEQ supports one MIDI destination; combining these ports would mix "
+                "independent notes and controllers. Export each port separately or "
+                "explicitly remap the source routing before converting."
+            )
 
 
 def _rescale_tick(tick, source_division, target_division):
@@ -1217,7 +1242,7 @@ def _validate_midi_conversion_metadata(raw):
     checks event framing; these fixed-size fields also need value checks so a
     writer cannot silently ignore, truncate, or mask a malformed setting.
     """
-    if raw[:2] not in (b"\xFF\x51", b"\xFF\x58", b"\xFF\x20"):
+    if raw[:2] not in (b"\xFF\x51", b"\xFF\x58", b"\xFF\x20", b"\xFF\x21"):
         return
     size, offset = _read_vlq_from_bytes(raw, 2)
     payload = raw[offset:]
@@ -1227,6 +1252,9 @@ def _validate_midi_conversion_metadata(raw):
     elif raw[1] == 0x58:
         if size != 4 or len(payload) != 4 or payload[0] == 0:
             raise EseqConversionError("Invalid MIDI time signature: expected exactly 4 bytes and a positive numerator.")
+    elif raw[1] == 0x21:
+        if size != 1 or len(payload) != 1:
+            raise EseqConversionError("Invalid MIDI port: expected exactly 1 byte.")
     elif size != 1 or len(payload) != 1 or payload[0] > 15:
         raise EseqConversionError("Invalid MIDI channel prefix: expected exactly 1 byte with a value from 0 to 15.")
 

@@ -142,6 +142,9 @@ def test_save_as_cancellation_keeps_original_context_and_skips_followup_metadata
             pass
 
     monkeypatch.setattr(main_window, "QProgressDialog", Progress)
+    monkeypatch.setattr(w, "_make_stage_progress_callback", lambda dialog: (
+        lambda step, total, message: dialog.setValue(step)
+    ))
     def unexpected(*args, **kwargs):
         pytest.fail("Cancellation continued into metadata writing or context reload")
     monkeypatch.setattr(w, "_write_tag_sidecars_for_regular_rows", unexpected)
@@ -150,7 +153,9 @@ def test_save_as_cancellation_keeps_original_context_and_skips_followup_metadata
     w.save_as_changes()
     assert w.pendingEdits == pending
     assert [path.read_bytes() for path in paths] == originals
-    assert len(list(output.glob("*.mid"))) == cancel_after
+    # Save As prepares the complete batch before publishing, including when
+    # the output folder is initially empty. Cancellation leaves no final files.
+    assert not list(output.iterdir())
 
 
 def test_save_as_declining_source_overwrite_preserves_pending_edits(window, monkeypatch):

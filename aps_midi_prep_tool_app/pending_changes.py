@@ -595,6 +595,7 @@ class PendingChangesMixin:
             return {path for path in paths if os.path.basename(path).upper() not in
                     {"PIANODIR.FIL", "MUSIC.DIR", "PSONG.MNG", "PDISK.MNG"}}
         paths = set(self.pendingEdits) | set(self.pendingRegularConversions) | set(self.pendingRegularRenames)
+        paths.update(self.pendingRegularOrderKeyEdits)
         if self.is_local_eseq_mode():
             paths.update(self._regular_eseq_order_key_edits())
         return paths

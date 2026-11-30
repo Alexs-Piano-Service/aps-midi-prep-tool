@@ -27,7 +27,7 @@ def window(tmp_path, monkeypatch):
     instance._load_regular_files([str(song)], "Loaded")
     yield instance, app, song
     assert song.read_bytes() == original
-    instance._confirm_discard_image_changes = lambda: True
+    instance._confirm_discard_pending_changes = lambda **_kwargs: True
     instance.close()
     app.processEvents()
 

@@ -674,6 +674,7 @@ def window(application, tmp_path, monkeypatch):
     monkeypatch.setattr(dialog_module.MarkIVBackupDialog, "refresh_drives", lambda _self: None)
     instance = main_window.MidiTitleWindow()
     yield instance
+    instance._confirm_discard_pending_changes = lambda **_kwargs: True
     instance.close()
     application.processEvents()
 

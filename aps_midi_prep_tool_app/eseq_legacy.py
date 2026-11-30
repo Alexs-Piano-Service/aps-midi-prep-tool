@@ -100,6 +100,7 @@ def build_legacy_eseq_bytes(
         _read_vlq_from_bytes,
         _sanitize_ascii_filename_key,
         _validate_midi_conversion_metadata,
+        _validate_single_eseq_destination,
     )
 
     if not isinstance(division, int) or not 0 < division <= 0x7FFF:
@@ -107,6 +108,7 @@ def build_legacy_eseq_bytes(
     merged_events = list(merged_events)
     for _tick, _track, _order, raw in merged_events:
         _validate_midi_conversion_metadata(raw)
+    _validate_single_eseq_destination(merged_events)
     _normalize_midi_sysex_packets(
         [(tick, order, raw) for tick, _track, order, raw in merged_events], track_index=None,
     )
