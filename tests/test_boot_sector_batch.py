@@ -136,7 +136,8 @@ def _hfe_track_positions(container, cylinder, head):
 
 
 @pytest.mark.parametrize("target_format", ["", "img"])
-def test_hfe_reconstruction_always_preserves_original_nonstandard_track_container(tmp_path, target_format):
+@pytest.mark.parametrize("backup", [False, True])
+def test_hfe_reconstruction_preserves_original_track_container_only_when_checked(tmp_path, target_format, backup):
     if not floppy_image._find_gw():
         pytest.skip("Greaseweazle is required")
     raw_source, data, geometry = song_image(tmp_path)
@@ -163,11 +164,15 @@ def test_hfe_reconstruction_always_preserves_original_nonstandard_track_containe
     older_backup = tmp_path / "source.hfe.bak"
     older_backup.write_bytes(b"Older archival capture")
 
-    result = repair.apply_boot_sector_repair(hfe, target_format=target_format, backup=False)
+    result = repair.apply_boot_sector_repair(hfe, target_format=target_format, backup=backup)
 
     assert result.repaired and result.converted == bool(target_format)
-    assert result.backup_path == str(tmp_path / "source.hfe.bak.1")
-    assert Path(result.backup_path).read_bytes() == original_hfe
+    if backup:
+        assert result.backup_path == str(tmp_path / "source.hfe.bak.1")
+        assert Path(result.backup_path).read_bytes() == original_hfe
+    else:
+        assert not result.backup_path
+        assert list(tmp_path.glob("*.bak*")) == [older_backup]
     assert older_backup.read_bytes() == b"Older archival capture"
     rebuilt = hfe.read_bytes()
     rebuilt_track = bytes(rebuilt[index] for index in _hfe_track_positions(rebuilt, 1, 0))
@@ -220,7 +225,7 @@ def test_hfe_backup_failure_prevents_source_replacement_or_conversion(simulated_
 
     monkeypatch.setattr(repair.os, "fsync", fail_backup_write)
     with pytest.raises(OSError, match="Backup disk full"):
-        repair.apply_boot_sector_repair(source, target_format=target_format, backup=False)
+        repair.apply_boot_sector_repair(source, target_format=target_format, backup=True)
     assert source.read_bytes() == original
     assert list(source.parent.iterdir()) == [source]
 
@@ -236,13 +241,13 @@ def test_hfe_source_change_while_saving_backup_prevents_publication(simulated_hf
 
     monkeypatch.setattr(repair, "_save_backup", save_then_change)
     with pytest.raises(floppy_image.FloppyImageError, match="source image changed"):
-        repair.apply_boot_sector_repair(source, target_format="img", backup=False)
+        repair.apply_boot_sector_repair(source, target_format="img", backup=True)
     assert source.read_bytes() == b"Another HFE capture"
     assert Path(str(source) + ".bak").read_bytes() == original
     assert not source.with_suffix(".img").exists()
 
 
-def test_cancellation_after_mandatory_hfe_backup_keeps_original(simulated_hfe_repair, monkeypatch):
+def test_cancellation_after_requested_hfe_backup_keeps_original(simulated_hfe_repair, monkeypatch):
     source, original = simulated_hfe_repair
     real_backup = repair._save_backup
     cancelled = []
@@ -254,7 +259,7 @@ def test_cancellation_after_mandatory_hfe_backup_keeps_original(simulated_hfe_re
 
     monkeypatch.setattr(repair, "_save_backup", save_then_cancel)
     with pytest.raises(floppy_image.FloppyOperationCancelled):
-        repair.apply_boot_sector_repair(source, target_format="img", backup=False,
+        repair.apply_boot_sector_repair(source, target_format="img", backup=True,
                                        cancel_callback=lambda: bool(cancelled))
     assert source.read_bytes() == original
     assert Path(str(source) + ".bak").read_bytes() == original

@@ -96,15 +96,16 @@ relying on the copy; the physical source is only read.
 A boot sector is the part of a disk image that describes its layout. Use
 **Disk → Repair Yamaha Boot Sector...** when an otherwise supported Yamaha
 image needs this repair or its files are hidden in an emulator disk browser.
-This utility changes the selected image **in place**. It always saves an original
-HFE backup before rebuilding that image. Backups for raw images are off by default.
+This utility changes the selected image **in place**. Backups are optional and
+off by default for all formats, including HFE.
 
 1. Choose **Image file**, then **Browse...** for an IMG, IMA, BIN, VFD, or HFE
    file. Choose **Entire folder** instead to process a directory, optionally
    including subfolders.
-2. For raw images, check **Create backups for raw images** to keep the original
-   as `.bak` (or a numbered backup if one already exists). HFE repairs require
-   this backup regardless of the checkbox; a failed backup stops the repair.
+2. Check **Create a backup before repairing** to keep the original as `.bak`
+   (or a numbered backup if one already exists). This applies to all formats,
+   including HFE. When unchecked, no backup is created. When checked, a failed
+   backup stops the repair.
 3. Leave **Keep current format** selected, or choose a target such as
    **HFE (Nalbantov) image** or **IMG (Gotek) raw sector image**. Changing format
    keeps both the repaired original and a converted file beside it.
@@ -122,7 +123,7 @@ it adds one. HFE conversion requires Greaseweazle and verifies decoded logical
 sector data before saving. Rebuilding HFE can change track formatting, sector
 positions, and other information that a raw sector image cannot represent.
 Logical verification does not establish preservation of the original tracks.
-The mandatory HFE backup preserves the original container byte-for-byte,
+Enabling backups preserves the original container byte-for-byte,
 including when repair also creates a converted sibling image.
 Images with valid boot sectors still have hidden/system
 flags removed; images that need neither change are left alone unless conversion

@@ -83,8 +83,8 @@ remaining space, then export songs to a folder or ZIP.
 
 For damaged disks, image repair, partial captures, and bulk extraction, follow
 the [recovery guide](docs/disk-recovery.md). Boot-sector repair changes the
-selected image in place. HFE repairs always keep the original container in a
-backup; enable the backup option to retain original raw images too.
+selected image in place. Enable **Create a backup before repairing** to retain
+the original image, including HFE. No backup is created when this option is off.
 
 ## Convert and organize your music
 

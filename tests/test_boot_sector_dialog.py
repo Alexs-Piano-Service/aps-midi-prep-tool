@@ -287,14 +287,13 @@ def test_utility_translates_on_language_change(window, language):
         assert translate_text(description, language) != description
     hfe_note = dialog.findChild(QLabel, "bootRepairHfeBackupNote")
     hfe_text = (
-        "HFE repairs always save a byte-for-byte backup of the original image. "
-        "Verification checks logical sectors; reconstructed tracks may differ. "
-        "Keep the backup to preserve the original track information."
+        "HFE repairs verify logical sectors; reconstructed tracks may differ. "
+        "Enable backups to preserve the original track information."
     )
     assert hfe_note.text() == translate_text(hfe_text, language)
     if language != "en":
         assert hfe_note.text() != hfe_text
-    for widget, text in ((dialog.backup_check, "Create backups for raw images"),
+    for widget, text in ((dialog.backup_check, "Create a backup before repairing"),
                          (dialog.recursive_check, "Include subfolders"), (dialog.run_button, "Repair")):
         assert widget.text() == translate_text(text, language)
     dialog.reject()

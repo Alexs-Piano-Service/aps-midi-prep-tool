@@ -331,9 +331,9 @@ def apply_boot_sector_repair(source_path, *, target_format="", backup=False, can
     """Repair the selected file in place and optionally create a converted sibling.
 
     All outputs are verified at the logical sector level before publication.
-    HFE reconstruction can change track formatting and sector positioning, so a
-    verified byte-for-byte backup is mandatory before replacing an HFE source,
-    regardless of ``backup``. That option controls backups of raw images only.
+    When ``backup`` is enabled, save a verified byte-for-byte copy before
+    replacing a source image, including HFE. HFE reconstruction can change
+    track formatting and sector positioning.
     Changing format keeps the repaired source beside the converted output; a
     failed conversion leaves the source untouched. Hidden/system directory flags
     are cleared; file contents, directory structure, and pending song edits are
@@ -382,10 +382,7 @@ def apply_boot_sector_repair(source_path, *, target_format="", backup=False, can
                 raise FloppyImageError("The source image changed. Select it again before repairing.")
 
         check_source()
-        # Sector verification cannot establish preservation of the original
-        # HFE track representation. Keep that exact container before any source
-        # replacement, including repairs that also create a converted sibling.
-        backup_required = repair.changed and (backup or source_ext == "hfe")
+        backup_required = repair.changed and backup
         backup_path = _save_backup(source_path, original, metadata.st_mode) if backup_required else ""
         published_conversion = None
         try:

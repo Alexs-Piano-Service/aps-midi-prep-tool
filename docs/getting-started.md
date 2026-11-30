@@ -107,8 +107,9 @@ they are not complete archival copies of every file in the source image.
 
 Main-list edits and conversions wait until you save. Standalone disk repair,
 formatting, and writing act through their own dialogs; review the destination
-there before starting. Boot-sector repair changes the selected image in place
-and always backs up an HFE before rebuilding it. Backups for raw images are optional.
+there before starting. Boot-sector repair changes the selected image in place.
+Backups are optional for all formats, including HFE, and are created only when
+**Create a backup before repairing** is checked.
 
 After saving, check the result and play it on the intended controller. A verified
 file copy does not establish playback compatibility. If a folder save fails or

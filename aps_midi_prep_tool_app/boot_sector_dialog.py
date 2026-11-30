@@ -2,14 +2,37 @@
 
 import os
 
-from PySide6.QtCore import QThread, Signal, Slot
+from PySide6.QtCore import QSize, QThread, Signal, Slot
 from PySide6.QtWidgets import (
     QCheckBox, QComboBox, QDialog, QDialogButtonBox, QFormLayout, QHBoxLayout,
-    QLabel, QLineEdit, QFileDialog, QPlainTextEdit, QProgressBar, QPushButton, QVBoxLayout,
+    QLabel, QLineEdit, QFileDialog, QPlainTextEdit, QProgressBar, QPushButton,
+    QStyle, QStyleOptionComboBox, QStylePainter, QVBoxLayout,
 )
 
 from .boot_sector_repair import ImageRepairBatch, repair_boot_sector_batch
 from .floppy_image import FloppyOperationCancelled
+
+
+class _PaddedComboBox(QComboBox):
+    """Inset the selected text while preserving the platform's control style."""
+
+    def _padding(self):
+        return max(6, round(self.fontMetrics().height() * .35))
+
+    def sizeHint(self):
+        return super().sizeHint() + QSize(self._padding() * 2, 0)
+
+    def minimumSizeHint(self):
+        return super().minimumSizeHint() + QSize(self._padding() * 2, 0)
+
+    def paintEvent(self, event):
+        painter = QStylePainter(self)
+        option = QStyleOptionComboBox()
+        self.initStyleOption(option)
+        painter.drawComplexControl(QStyle.CC_ComboBox, option)
+        padding = self._padding()
+        option.rect.adjust(padding, 0, -padding, 0)
+        painter.drawControl(QStyle.CE_ComboBoxLabel, option)
 
 
 class BootSectorRepairWorker(QThread):
@@ -58,7 +81,7 @@ class BootSectorRepairDialog(QDialog):
         description.setWordWrap(True)
         layout.addWidget(description)
         form = QFormLayout()
-        self.scope_combo = QComboBox(self)
+        self.scope_combo = _PaddedComboBox(self)
         self.scope_combo.setObjectName("bootRepairScope")
         self.scope_combo.addItem(self._lt("Image file"), False)
         self.scope_combo.addItem(self._lt("Entire folder"), True)
@@ -72,7 +95,7 @@ class BootSectorRepairDialog(QDialog):
         self.browse_button.clicked.connect(self._browse)
         path_row.addWidget(self.browse_button)
         form.addRow(path_row)
-        self.target_combo = QComboBox(self)
+        self.target_combo = _PaddedComboBox(self)
         self.target_combo.setObjectName("bootRepairTarget")
         for extension, label in (
             ("", self._lt("Keep current format")),
@@ -85,14 +108,13 @@ class BootSectorRepairDialog(QDialog):
             self.target_combo.addItem(label, extension)
         form.addRow(self._lt("Target format:"), self.target_combo)
         layout.addLayout(form)
-        self.backup_check = QCheckBox(self._lt("Create backups for raw images"), self)
+        self.backup_check = QCheckBox(self._lt("Create a backup before repairing"), self)
         self.backup_check.setObjectName("bootRepairBackup")
         self.backup_check.setChecked(False)
         layout.addWidget(self.backup_check)
         hfe_note = QLabel(self._lt(
-            "HFE repairs always save a byte-for-byte backup of the original image. "
-            "Verification checks logical sectors; reconstructed tracks may differ. "
-            "Keep the backup to preserve the original track information."
+            "HFE repairs verify logical sectors; reconstructed tracks may differ. "
+            "Enable backups to preserve the original track information."
         ), self)
         hfe_note.setObjectName("bootRepairHfeBackupNote")
         hfe_note.setWordWrap(True)

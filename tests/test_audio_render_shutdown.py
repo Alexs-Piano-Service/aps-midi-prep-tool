@@ -48,8 +48,21 @@ worker.finished.connect(finished.set, Qt.DirectConnection)
 failures, heartbeats = [], []
 heartbeat = QTimer()
 heartbeat.setInterval(5)
-heartbeat.timeout.connect(lambda: heartbeats.append(1))
-heartbeat.start()
+
+def check_shutdown_progress():
+    try:
+        assert window.isVisible(), "main window closed before rendering stopped"
+        assert worker.isRunning() and worker.isInterruptionRequested()
+        assert dialog.render_worker is worker
+        assert not finished.is_set(), "worker finished before GUI responsiveness was checked"
+        heartbeats.append(1)
+    except BaseException as exc:
+        failures.append(repr(exc))
+    if failures or len(heartbeats) == 5:
+        heartbeat.stop()
+        release.set()
+
+heartbeat.timeout.connect(check_shutdown_progress)
 
 def attempt_close():
     if not started.is_set():
@@ -85,7 +98,10 @@ def attempt_close():
         assert not finished.is_set()
     except BaseException as exc:
         failures.append(repr(exc))
-    QTimer.singleShot(100, release.set)
+    # Observe GUI callbacks after the close request before releasing the
+    # worker. Timer delivery can be delayed or coalesced on a busy runner, so
+    # do not race a callback count against an independent release timer.
+    heartbeat.start()
 
 def watchdog():
     failures.append("shutdown did not finish")
@@ -99,7 +115,7 @@ assert finished.is_set(), "event loop exited before QThread finished"
 assert not failures, failures
 assert dialog.render_worker is None
 assert not dialog.isVisible()
-assert len(heartbeats) >= 5
+assert len(heartbeats) == 5, f"Only {len(heartbeats)} GUI callbacks ran during shutdown"
 print("audio shutdown finished safely", flush=True)
 '''
 

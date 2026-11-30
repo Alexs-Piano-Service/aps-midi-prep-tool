@@ -9,10 +9,12 @@ with release sections grouped by version and date.
 
 ### Changed
 
+- Add font-scaled padding to the image-repair dialog's dropdowns.
 - Show a circular track and sector display during Greaseweazle floppy reads,
   filling each side as tracks arrive and distinguishing partial reads and raw
   flux captures. Match the display to the selected floppy format and omit the
-  inspecting, reading, and organizing caption row from this display.
+  inspecting, reading, and organizing caption row from this display. Center
+  the legend items together in one row beneath the disks.
 - Show a persistent "Possible Yamaha PianoSoft Disk" notice during Read
   Floppy when inspection or reading finds a protection pattern. Change it to
   "Yamaha PianoSoft Disk" when PIANODIR.FIL or Yamaha MNG catalogs are found,
@@ -39,6 +41,8 @@ with release sections grouped by version and date.
 
 ### Fixed
 
+- Honor the backup checkbox for HFE repairs as well as raw images. Create no
+  backup when unchecked, including when repair also converts the image.
 - Refuse Save when a song has changed outside APS since its conversion was
   staged. Preserve the revised source and pending work, including after further
   staged edits or Undo, and explain how to recover or re-convert the song.

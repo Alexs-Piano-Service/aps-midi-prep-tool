@@ -48,13 +48,16 @@ class GreaseweazleReadStages(DiskReadStages):
         for title in ("Read sectors", "Partial track", "Raw capture"):
             label = QLabel(translate(title), self)
             label.setTextFormat(Qt.PlainText)
-            label.setAlignment(Qt.AlignLeft | Qt.AlignVCenter)
+            label.setAlignment(Qt.AlignCenter)
             label.setWordWrap(True)
             self.legend_labels.append(label)
         self._legend_top = self._side_top + round(self._unit * 1.6)
-        legend_width = max(1, text_width // 3 - round(self._unit * 1.6))
+        self._legend_swatch_size = round(self._unit * .7)
+        self._legend_label_offset = round(self._unit * 1.15)
+        self._legend_item_gap = round(self._unit * 1.4)
         self._legend_height = max(self._unit * 2,
-                                  *(label.heightForWidth(legend_width) for label in self.legend_labels))
+                                  *(label.heightForWidth(width) for label, width in
+                                    zip(self.legend_labels, self._legend_label_widths(text_width))))
         self._caption_top = self._legend_top + self._legend_height + round(self._unit * .5)
         self._notice_top = self._caption_top
         self.setFixedHeight(self._notice_top + self.protection_notice.height())
@@ -141,6 +144,11 @@ class GreaseweazleReadStages(DiskReadStages):
         return [self.width() / 2 - self._disk_diameter / 2 - self._unit,
                 self.width() / 2 + self._disk_diameter / 2 + self._unit]
 
+    def _legend_label_widths(self, width):
+        available = max(1, (width - 2 * self._legend_item_gap) // 3 - self._legend_label_offset)
+        return [min(available, label.fontMetrics().boundingRect(label.text()).width() + 2)
+                for label in self.legend_labels]
+
     def _position_surface_labels(self):
         if not hasattr(self, "side_labels"):
             return
@@ -150,11 +158,12 @@ class GreaseweazleReadStages(DiskReadStages):
             if index < len(centers):
                 label.setGeometry(round(centers[index] - self._disk_diameter / 2),
                                   self._side_top, self._disk_diameter, round(self._unit * 1.4))
-        cell = self.width() / 3
-        for index, label in enumerate(self.legend_labels):
-            left = round(index * cell + self._unit * 1.5)
-            label.setGeometry(left, self._legend_top, max(1, round((index + 1) * cell - left - 4)),
-                              self._legend_height)
+        widths = self._legend_label_widths(self.width())
+        total_width = sum(widths) + 3 * self._legend_label_offset + 2 * self._legend_item_gap
+        left = round((self.width() - total_width) / 2)
+        for label, width in zip(self.legend_labels, widths):
+            label.setGeometry(left + self._legend_label_offset, self._legend_top, width, self._legend_height)
+            left += self._legend_label_offset + width + self._legend_item_gap
 
     def resizeEvent(self, event):
         super().resizeEvent(event)
@@ -242,12 +251,11 @@ class GreaseweazleReadStages(DiskReadStages):
             painter.setBrush(background)
             painter.drawEllipse(center, inner_radius * .48, inner_radius * .48)
 
-        cell = self.width() / 3
-        size = self._unit * .7
+        size = self._legend_swatch_size
         for index, (color, pattern) in enumerate(((accent, Qt.SolidPattern),
                                                   (partial, Qt.BDiagPattern),
                                                   (self._color(raw, .6), Qt.Dense4Pattern))):
-            swatch = QRectF(index * cell + self._unit * .35,
+            swatch = QRectF(self.legend_labels[index].x() - self._legend_label_offset,
                            self._legend_top + (self._legend_height - size) / 2, size, size)
             painter.setPen(QPen(color, .8))
             painter.setBrush(QBrush(color, pattern))
