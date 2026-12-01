@@ -41,6 +41,11 @@ with release sections grouped by version and date.
 
 ### Fixed
 
+- Reject SoundFont audio exports using multiple MIDI ports, including ports
+  carrying only controllers or SysEx, instead of mixing independent receiver state.
+  Keep inspection instrument and volume adjustments on their original ports.
+- Respect controller/device resets and original same-tick event order when
+  reconstructing inspection pedal intervals and built-in piano preview durations.
 - Preserve conversion destinations that appear during ordinary Save, for both
   MIDI and E-SEQ, and keep the affected song's edits pending for retry.
 - Keep inspection and built-in preview note durations separate by MIDI port

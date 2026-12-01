@@ -28,7 +28,8 @@ def file_identity(path):
 def preview_cache_key(midi_bytes, notes, duration, renderer_identity):
     digest = hashlib.sha256(bytes(midi_bytes))
     digest.update(json.dumps(
-        [1, notes, duration, renderer_identity],
+        # Invalidate renders made before independent MIDI ports were guarded.
+        [2, notes, duration, renderer_identity],
         sort_keys=True, separators=(",", ":"),
     ).encode("utf-8"))
     return digest.hexdigest()

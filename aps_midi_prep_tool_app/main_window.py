@@ -142,6 +142,7 @@ from .smart_pianosoft import (
 from .midi_type0_converter import (
     _encode_vlq,
     _events_with_midi_ports,
+    _is_midi_system_reset,
     _parse_midi_chunks,
     _parse_track_events,
     analyze_pedal_softening_midi_bytes,
@@ -1590,13 +1591,15 @@ def _notes_with_sustain_pedal(notes, pedals):
         if channel <= 0 or end <= start:
             continue
         destination = (pedal.get("sequence", 0), pedal.get("port", 0), channel)
-        sustain_by_destination.setdefault(destination, []).append((start, end))
+        sustain_by_destination.setdefault(destination, []).append(
+            (start, end, bool(pedal.get("released")), pedal.get("start_order"), pedal.get("end_order"))
+        )
 
     if not sustain_by_destination:
         return notes
 
     for segments in sustain_by_destination.values():
-        segments.sort()
+        segments.sort(key=lambda segment: (segment[0], segment[3] if segment[3] is not None else -1, segment[1]))
 
     adjusted = []
     for note in notes:
@@ -1609,12 +1612,27 @@ def _notes_with_sustain_pedal(notes, pedals):
             continue
 
         destination = (copy.get("sequence", 0), copy.get("port", 0), channel)
-        for start, end in sustain_by_destination.get(destination, []):
-            if end <= note_end:
-                continue
-            if start <= note_end <= end:
-                note_end = end
-            elif start > note_end:
+        release_order = copy.get("end_order")
+        for start, end, released, start_order, end_order in sustain_by_destination.get(destination, []):
+            if release_order is not None and start_order is not None and end_order is not None:
+                # Tick-equal notes and pedals still have a definite source
+                # order: a later press cannot recapture an already released
+                # note, while a press before its note-off can sustain it.
+                position = (note_end, release_order)
+                if (end, end_order) <= position:
+                    continue
+                if (start, start_order) > position:
+                    break
+            else:
+                if end <= note_end:
+                    continue
+                if start > note_end:
+                    break
+            note_end = end
+            release_order = end_order
+            if released:
+                # An off/reset releases held notes even when another press
+                # follows at the same tick. Nonzero updates remain continuous.
                 break
         if note_end > float(copy.get("end_sec", 0.0) or 0.0):
             copy["end_sec"] = note_end
@@ -1647,25 +1665,54 @@ def _filter_midi_bytes_to_channels(
     if len(allowed) == 16 and not levels and not overrides:
         return midi_bytes
 
-    header_end, _format_type, _declared_tracks, chunks = _parse_midi_chunks(midi_bytes)
+    header_end, format_type, _declared_tracks, chunks = _parse_midi_chunks(midi_bytes)
+    parsed_tracks = {}
+    timeline = []
+    for track_index, chunk in enumerate(chunks):
+        if chunk["id"] != b"MTrk":
+            continue
+        track_data = midi_bytes[chunk["data_start"]:chunk["data_end"]]
+        parsed_tracks[track_index] = _parse_track_events(track_data)
+        timeline.extend((tick, track_index, order, raw)
+                        for tick, order, raw in parsed_tracks[track_index][0])
+
+    # Initialize actual receivers, not implicit port zero before the source's
+    # first port declaration. Type 2 tracks retain independent sequence state.
+    destinations = {}
+    if levels or overrides:
+        first_track = next(iter(parsed_tracks), None)
+        for (_tick, track_index, _order, raw), port in _events_with_midi_ports(timeline):
+            channel = _channel_event_channel(raw)
+            if channel not in levels and channel not in overrides:
+                continue
+            owner = track_index if format_type == 2 else first_track
+            destinations.setdefault(owner, {}).setdefault(port, set()).add(channel)
+
     rebuilt = bytearray(midi_bytes[:header_end])
-    inserted_channel_levels = False
-    inserted_program_overrides = False
-    for chunk in chunks:
+    for track_index, chunk in enumerate(chunks):
         if chunk["id"] != b"MTrk":
             rebuilt.extend(midi_bytes[chunk["start"]:chunk["data_end"]])
             continue
 
-        track_data = midi_bytes[chunk["data_start"]:chunk["data_end"]]
-        events, end_tick = _parse_track_events(track_data)
-        level_events = []
-        if levels and not inserted_channel_levels:
-            level_events = _channel_level_events(levels)
-            inserted_channel_levels = True
-        program_events = []
-        if overrides and not inserted_program_overrides:
-            program_events = _channel_program_override_events(overrides)
-            inserted_program_overrides = True
+        events, end_tick = parsed_tracks[track_index]
+        initialization = []
+        current_port = 0
+        for port, receiver_channels in sorted(destinations.get(track_index, {}).items()):
+            if port != current_port:
+                initialization.append(b"\xFF\x21\x01" + bytes([port]))
+                current_port = port
+            receiver_events = _channel_program_override_events({
+                channel: overrides[channel] for channel in receiver_channels if channel in overrides
+            }) + _channel_level_events({
+                channel: levels[channel] for channel in receiver_channels if channel in levels
+            })
+            initialization.extend(raw for _tick, _order, raw in sorted(receiver_events))
+        if current_port:
+            # Original events begin with their original implicit port, even
+            # when their first explicit declaration appears later in the track.
+            initialization.append(b"\xFF\x21\x01\x00")
+        initialization_events = [(0, index - len(initialization), raw)
+                                 for index, raw in enumerate(initialization)]
 
         events_to_write = []
         for tick, order, raw in events:
@@ -1683,7 +1730,7 @@ def _filter_midi_bytes_to_channels(
         filtered_track = bytearray()
         prev_tick = 0
         for tick, _order, raw in sorted(
-            program_events + level_events + events_to_write,
+            initialization_events + events_to_write,
             key=lambda item: (item[0], item[1]),
         ):
             filtered_track.extend(_encode_vlq(tick - prev_tick))
@@ -1816,6 +1863,31 @@ def _inspect_midi_bytes(midi_bytes, *, source_label="", language_code="en"):
     notes = []
     channels = set()
     end_ticks_by_sequence = {}
+    active_pedals = {}
+    pedal_segments = []
+    last_pedal_segments = {}
+
+    def close_pedal(destination, end_tick, end_order, *, released=True):
+        event = active_pedals.pop(destination, None)
+        if event is None:
+            return
+        if end_tick <= event["tick"]:
+            previous = last_pedal_segments.get(destination)
+            if (released and previous is not None and not previous["released"]
+                    and previous["end_tick"] == end_tick):
+                # A repeated high value may already have closed the audible
+                # segment at this tick. A following off/reset still releases
+                # its held notes, even though this zero-tick state is omitted.
+                previous["released"] = True
+                previous["end_order"] = end_order
+            return
+        segment = {
+            "start_tick": event["tick"], "end_tick": end_tick, "released": released,
+            "start_order": event["order"], "end_order": end_order,
+            **{key: event[key] for key in ("controller", "channel", "value", "track", "port", "sequence")},
+        }
+        pedal_segments.append(segment)
+        last_pedal_segments[destination] = segment
 
     meta_names = {
         0x01: "Text",
@@ -1841,7 +1913,7 @@ def _inspect_midi_bytes(midi_bytes, *, source_label="", language_code="en"):
     # Type 0/1 tracks share a performance: a release can live in a different
     # track from its attack, but only on the same port. Type 2 tracks contain
     # independent sequences, including their own tempo and end-of-track state.
-    for (tick, track_index, _order, raw), port in _events_with_midi_ports(timeline):
+    for event_order, ((tick, track_index, _order, raw), port) in enumerate(_events_with_midi_ports(timeline)):
         sequence = track_index if format_type == 2 else 0
         if not raw:
             continue
@@ -1862,6 +1934,12 @@ def _inspect_midi_bytes(midi_bytes, *, source_label="", language_code="en"):
                     metadata.append((track_index, tick, name, text))
             continue
 
+        if _is_midi_system_reset(raw):
+            for destination in list(active_pedals):
+                if destination[:2] == (sequence, port):
+                    close_pedal(destination, tick, event_order)
+            continue
+
         status = raw[0]
         if 0x80 <= status <= 0xEF:
             channel = (status & 0x0F) + 1
@@ -1878,6 +1956,7 @@ def _inspect_midi_bytes(midi_bytes, *, source_label="", language_code="en"):
                             {
                                 "start_tick": start_tick,
                                 "end_tick": tick,
+                                "end_order": event_order,
                                 "pitch": raw[1],
                                 "velocity": velocity,
                                 "channel": channel,
@@ -1887,17 +1966,28 @@ def _inspect_midi_bytes(midi_bytes, *, source_label="", language_code="en"):
                             }
                         )
             elif message == 0xB0 and len(raw) >= 3:
-                control_changes.append(
-                    {
-                        "track": track_index,
-                        "tick": tick,
-                        "channel": channel,
-                        "controller": raw[1],
-                        "value": raw[2],
-                        "port": port,
-                        "sequence": sequence,
-                    }
-                )
+                event = {
+                    "track": track_index,
+                    "tick": tick,
+                    "order": event_order,
+                    "channel": channel,
+                    "controller": raw[1],
+                    "value": raw[2],
+                    "port": port,
+                    "sequence": sequence,
+                }
+                control_changes.append(event)
+                if raw[1] == 121:
+                    for destination in list(active_pedals):
+                        if destination[:3] == (sequence, port, channel):
+                            close_pedal(destination, tick, event_order)
+                elif raw[1] in PEDAL_CONTROLLER_NAMES:
+                    # Consume in the original tick/track/event order. Sorting
+                    # equal-tick messages by value reverses press/release pairs.
+                    destination = (sequence, port, channel, raw[1])
+                    close_pedal(destination, tick, event_order, released=raw[2] < 64)
+                    if raw[2] >= 64:
+                        active_pedals[destination] = event
             elif message == 0xC0 and len(raw) >= 2:
                 program_changes.setdefault(channel, []).append(raw[1])
 
@@ -1928,47 +2018,19 @@ def _inspect_midi_bytes(midi_bytes, *, source_label="", language_code="en"):
         note["start_sec"] = tick_to_seconds(note["start_tick"])
         note["end_sec"] = tick_to_seconds(note["end_tick"])
 
+    for destination in list(active_pedals):
+        close_pedal(destination, end_ticks_by_sequence[destination[0]], len(timeline))
+    for pedal in pedal_segments:
+        tick_to_seconds = seconds_by_sequence[pedal["sequence"]]
+        pedal["start_sec"] = tick_to_seconds(pedal["start_tick"])
+        pedal["end_sec"] = tick_to_seconds(pedal["end_tick"])
+
     pedal_events = [
         event
         for event in control_changes
         if event["controller"] in PEDAL_CONTROLLER_NAMES
     ]
     sustain_pedal_analysis = analyze_pedal_softening_midi_bytes(midi_bytes)
-    pedal_segments = []
-    events_by_controller_destination = {}
-    for event in pedal_events:
-        key = (event["sequence"], event["port"], event["controller"], event["channel"])
-        events_by_controller_destination.setdefault(key, []).append(event)
-    for (sequence, port, controller, channel), events_for_controller in events_by_controller_destination.items():
-        tick_to_seconds = seconds_by_sequence[sequence]
-        ordered_events = sorted(
-            events_for_controller,
-            key=lambda event: (event["tick"], event["track"], event["value"]),
-        )
-        for index, event in enumerate(ordered_events):
-            if event["value"] < 64:
-                continue
-            next_tick = (
-                ordered_events[index + 1]["tick"]
-                if index + 1 < len(ordered_events)
-                else end_ticks_by_sequence[sequence]
-            )
-            if next_tick <= event["tick"]:
-                next_tick = event["tick"] + max(1, round(ticks_per_second * .02) if ticks_per_second else division // 16)
-            pedal_segments.append(
-                {
-                    "start_tick": event["tick"],
-                    "end_tick": next_tick,
-                    "start_sec": tick_to_seconds(event["tick"]),
-                    "end_sec": max(tick_to_seconds(event["tick"]) + 0.02, tick_to_seconds(next_tick)),
-                    "controller": controller,
-                    "channel": channel,
-                    "value": event["value"],
-                    "track": event["track"],
-                    "port": port,
-                    "sequence": sequence,
-                }
-            )
 
     duration = max(
         [seconds_by_sequence[sequence](tick) for sequence, tick in end_ticks_by_sequence.items()]
@@ -2656,6 +2718,28 @@ def _find_soundfont_file_in_directory(directory):
     return candidates[0][1]
 
 
+def _validate_soundfont_midi_ports(midi_bytes):
+    """Reject receiver state that a single FluidSynth context cannot isolate."""
+    _header_end, _format_type, _declared_tracks, chunks = _parse_midi_chunks(midi_bytes)
+    timeline = []
+    for track_index, chunk in enumerate(chunks):
+        if chunk["id"] != b"MTrk":
+            continue
+        events, _end_tick = _parse_track_events(midi_bytes[chunk["data_start"]:chunk["data_end"]])
+        timeline.extend((tick, track_index, order, raw) for tick, order, raw in events)
+    used_ports = {
+        port for event, port in _events_with_midi_ports(timeline)
+        if (raw := event[-1]) and (0x80 <= raw[0] <= 0xEF or raw[0] in (0xF0, 0xF7))
+    }
+    if len(used_ports) > 1:
+        ports = ", ".join(str(port) for port in sorted(used_ports))
+        raise RuntimeError(
+            f"SoundFont rendering does not support multiple used MIDI ports ({ports}). "
+            "Notes, controllers, and SysEx on separate ports need independent receivers; "
+            "this renderer cannot keep their instrument and controller state separate."
+        )
+
+
 def _render_midi_file_to_wav(
     midi_path,
     soundfont_path,
@@ -2668,6 +2752,8 @@ def _render_midi_file_to_wav(
         raise RuntimeError("FluidSynth is required to render MIDI with a SoundFont.")
     if not soundfont_path or not os.path.isfile(soundfont_path):
         raise RuntimeError("Select a SoundFont before rendering.")
+    with open(midi_path, "rb") as handle:
+        _validate_soundfont_midi_ports(handle.read())
     args = [
         command,
         "-ni",
@@ -2896,6 +2982,8 @@ class MidiPreviewRenderWorker(QThread):
         command = _find_fluidsynth_command()
         if not command or not soundfont_path:
             return False, ""
+        with open(midi_path, "rb") as handle:
+            _validate_soundfont_midi_ports(handle.read())
         soundfont_name = _soundfont_display_name(soundfont_path)
 
         self._emit_progress(
@@ -2981,7 +3069,7 @@ class MidiPreviewRenderWorker(QThread):
                 self._emit_progress(
                     10,
                     100,
-                    f"FluidSynth preview unavailable; rendering built-in piano preview...",
+                    f"{exc}\nRendering built-in piano preview...",
                 )
             if not rendered:
                 message = "Rendering built-in piano preview..."
@@ -7210,10 +7298,12 @@ class FileInspectionDialog(QDialog):
         return filtered
 
     def _inspection_render_midi_bytes(self):
-        return self._filtered_midi_bytes_for_preview(
+        midi_bytes = self._filtered_midi_bytes_for_preview(
             include_program_overrides=True,
             scale_tempo=True,
         )
+        _validate_soundfont_midi_ports(midi_bytes)
+        return midi_bytes
 
     def _refresh_inspection_render_button(self):
         refresh_edits = getattr(self, "_refresh_inspection_edit_buttons", None)

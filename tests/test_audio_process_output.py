@@ -14,7 +14,10 @@ from aps_midi_prep_tool_app import main_window
 @pytest.mark.parametrize("cancel", [False, True])
 def test_noisy_audio_process_drains_both_pipes_and_closes_handles(tmp_path, monkeypatch, renderer, cancel):
     source = tmp_path / "input.mid"
-    source.write_bytes(b"test input")
+    source.write_bytes(bytes.fromhex(
+        "4d54686400000006000000010060"  # Type 0, one track, 96 PPQ.
+        "4d54726b0000000c00903c6060803c0000ff2f00"
+    ))
     soundfont = tmp_path / "piano.sf2"
     soundfont.write_bytes(b"test font")
     output = tmp_path / "audio.wav"

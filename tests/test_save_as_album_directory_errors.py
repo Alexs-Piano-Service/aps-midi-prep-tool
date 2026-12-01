@@ -41,8 +41,12 @@ def test_album_directory_failure_reports_error_and_keeps_pending_edits(window, t
 
     assert not questions
     assert len(window._test_errors) == 1
-    assert "Save As Failed" in repr(window._test_errors)
-    assert str(album) in repr(window._test_errors)
+    args, _kwargs = window._test_errors[0]
+    assert args[:2] == ("Save As Failed", "Some pending changes could not be saved")
+    assert len(args[2]) == 1
+    # OSError already quotes its filename; repr() of the recorded call would
+    # escape Windows backslashes a second time.
+    assert repr(str(album)) in args[2][0]
     assert _pending(window) == pending and staged.read_bytes() == staged_bytes
     assert {path: path.read_bytes() for path in originals} == originals
     if failure == "existing_file":
