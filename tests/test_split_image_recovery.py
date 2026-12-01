@@ -68,12 +68,12 @@ def collection(tmp_path, monkeypatch, request):
         assert error.retained_paths
         recovery_directories.update(map(Path, getattr(error, "recovery_directories", ())))
         for path in map(Path, error.retained_paths):
+            if path.parent.name.startswith(".aps_rollback_"):
+                recovery_directories.add(path.parent)
             assert path.is_file() or (
                 uncertain_capture and path.name == "captured" and path.parent in recovery_directories
             )
             assert str(path) in str(error)
-            if path.parent.name.startswith(".aps_rollback_"):
-                recovery_directories.add(path.parent)
         for directory in recovery_directories:
             assert str(directory) in str(error)
             mapping = json.loads((directory / "recovery.json").read_text())
@@ -180,6 +180,7 @@ def test_cancel_during_second_publication_rolls_back_and_allows_clean_retry(coll
         collection.export(cancel_callback=cancel)
 
     collection.check_retained(caught.value)
+    assert not caught.value.rollback_errors
     assert cancellations == [True]
     collection.check_outputs(collection.originals)
     collection.check_originals()
@@ -315,7 +316,7 @@ def test_unverifiable_or_unremovable_first_output_is_kept_and_reported(
 def test_failed_cleanup_of_partial_second_copy_reports_that_path(collection, monkeypatch):
     first, second, third = collection.outputs
     real_open = open
-    real_unlink = atomic_file.os.unlink
+    real_rename = atomic_file.os.rename
 
     def unsupported_links(*_args, **_kwargs):
         raise OSError(errno.EOPNOTSUPP, "Hard links are unavailable")
@@ -344,21 +345,26 @@ def test_failed_cleanup_of_partial_second_copy_reports_that_path(collection, mon
             return FailingWriter(handle)
         return handle
 
-    def guarded_unlink(path, *args, **kwargs):
+    def guarded_rename(path, *args, **kwargs):
         if Path(path) == second:
             raise OSError(errno.ENODEV, "Destination unavailable during cleanup")
-        return real_unlink(path, *args, **kwargs)
+        return real_rename(path, *args, **kwargs)
 
     monkeypatch.setattr(atomic_file.os, "link", unsupported_links)
     monkeypatch.setattr(atomic_file, "open", fail_copy, raising=False)
-    monkeypatch.setattr(atomic_file.os, "unlink", guarded_unlink)
+    monkeypatch.setattr(atomic_file.os, "rename", guarded_rename)
 
     with pytest.raises(floppy_image.FloppyImageError, match="incomplete") as caught:
         collection.export()
 
-    collection.check_retained(caught.value)
+    collection.check_retained(caught.value, uncertain_capture=True)
     assert str(second) in caught.value.retained_paths
-    assert len(caught.value.retained_paths) == 2
+    # A failed rename can be ambiguous: report both the original name and
+    # its reserved capture path, alongside the first image's recovery copy.
+    assert len(caught.value.retained_paths) == 3
+    captures = [Path(path) for path in caught.value.retained_paths if Path(path).name == "captured"]
+    assert len(captures) == 2
+    assert sum(path.is_file() for path in captures) == 1
     assert str(second) in str(caught.value)
     assert "No space left while copying the second image" in str(caught.value)
     assert "Destination unavailable during cleanup" in str(caught.value)

@@ -4,6 +4,7 @@ import builtins
 import errno
 import os
 import sys
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -42,7 +43,7 @@ def test_destination_created_at_fallback_boundary_is_not_overwritten(tmp_path, m
     assert staged.read_bytes() == b"prepared"
 
 
-def test_cancel_during_fallback_removes_only_new_partial_file(tmp_path, unsupported_links):
+def test_cancel_during_fallback_quarantines_partial_and_reports_recovery(tmp_path, unsupported_links):
     staged, destination = tmp_path / "staged.wav", tmp_path / "output.wav"
     staged.write_bytes(b"x" * (2 * 1024 * 1024))
 
@@ -50,13 +51,17 @@ def test_cancel_during_fallback_removes_only_new_partial_file(tmp_path, unsuppor
         if destination.exists() and destination.stat().st_size:
             raise InterruptedError("Cancelled")
 
-    with pytest.raises(InterruptedError):
+    with pytest.raises(atomic_file.FilePublicationCleanupError) as caught:
         atomic_file.publish_new_file(staged, destination, check_cancel=cancel)
     assert not destination.exists()
     assert staged.stat().st_size == 2 * 1024 * 1024
+    assert isinstance(caught.value.original_exception, InterruptedError)
+    retained, = caught.value.retained_paths
+    assert Path(retained).read_bytes() == b"x" * (1024 * 1024)
+    assert retained in str(caught.value)
 
 
-def test_copy_error_removes_partial_and_preserves_stage(tmp_path, unsupported_links, monkeypatch):
+def test_copy_error_quarantines_partial_and_preserves_stage(tmp_path, unsupported_links, monkeypatch):
     staged, destination = tmp_path / "staged.wav", tmp_path / "output.wav"
     staged.write_bytes(b"prepared output")
 
@@ -78,15 +83,19 @@ def test_copy_error_removes_partial_and_preserves_stage(tmp_path, unsupported_li
             self.handle.flush()
             raise OSError(errno.ENOSPC, "No space left")
 
-    def open_file(path, mode):
-        handle = builtins.open(path, mode)
+    def open_file(path, mode, **kwargs):
+        handle = builtins.open(path, mode, **kwargs)
         return FailingWriter(handle) if mode == "xb" else handle
 
     monkeypatch.setattr(atomic_file, "open", open_file, raising=False)
-    with pytest.raises(OSError, match="No space"):
+    with pytest.raises(atomic_file.FilePublicationCleanupError, match="No space") as caught:
         atomic_file.publish_new_file(staged, destination)
     assert not destination.exists()
     assert staged.read_bytes() == b"prepared output"
+    retained, = caught.value.retained_paths
+    assert Path(retained).read_bytes() == b"pre"
+    assert retained in str(caught.value)
+    assert caught.value.original_exception.errno == errno.ENOSPC
 
 
 @pytest.mark.skipif(os.name == "nt", reason="Windows does not allow replacing the open output")
@@ -100,9 +109,82 @@ def test_cancel_does_not_remove_a_replacement_owned_by_someone_else(tmp_path, un
             destination.write_bytes(b"concurrent replacement")
             raise InterruptedError("Cancelled")
 
-    with pytest.raises(InterruptedError):
+    with pytest.raises(atomic_file.FilePublicationCleanupError) as caught:
         atomic_file.publish_new_file(staged, destination, check_cancel=replace_then_cancel)
     assert destination.read_bytes() == b"concurrent replacement"
+    assert isinstance(caught.value.original_exception, InterruptedError)
+    assert caught.value.retained_paths == (str(destination),)
+    assert str(destination) in str(caught.value)
+
+
+@pytest.mark.parametrize("with_receipt", [False, True])
+@pytest.mark.parametrize("method", ["in_place", "replace"])
+def test_copy_verification_failure_keeps_competing_output_before_receipt(
+    tmp_path, unsupported_links, monkeypatch, with_receipt, method,
+):
+    staged, destination = tmp_path / "staged.img", tmp_path / "output.img"
+    prepared = bytes(range(256)) * 4096
+    competing = bytes(reversed(range(256))) * 4096
+    staged.write_bytes(prepared)
+    revised = []
+    publications = []
+
+    def open_file(path, mode="r", *args, **kwargs):
+        if Path(path) == destination and mode == "rb" and not revised:
+            before = destination.stat()
+            if method == "replace":
+                replacement = tmp_path / "competing.img"
+                replacement.write_bytes(competing)
+                replacement.replace(destination)
+            else:
+                destination.write_bytes(competing)
+                # An unchanged inode, size, and restored timestamp must not
+                # substitute for comparing the prepared and actual bytes.
+                os.utime(destination, ns=(before.st_atime_ns, before.st_mtime_ns))
+                assert destination.stat().st_ino == before.st_ino
+            revised.append(True)
+        return builtins.open(path, mode, *args, **kwargs)
+
+    monkeypatch.setattr(atomic_file, "open", open_file, raising=False)
+    with pytest.raises(atomic_file.FilePublicationCleanupError) as caught:
+        atomic_file.publish_new_file(
+            staged, destination, published_callback=publications.append if with_receipt else None,
+        )
+
+    assert revised and not publications
+    assert staged.read_bytes() == prepared
+    assert destination.read_bytes() == competing
+    assert caught.value.retained_paths == (str(destination),)
+    assert str(destination) in str(caught.value)
+    assert not list(tmp_path.glob(".aps_rollback_*"))
+
+
+def test_partial_copy_revised_at_quarantine_boundary_is_retained_and_reported(
+    tmp_path, unsupported_links, monkeypatch,
+):
+    staged, destination = tmp_path / "staged.img", tmp_path / "output.img"
+    staged.write_bytes(b"x" * (2 * 1024 * 1024))
+    competing = b"concurrent recording"
+    rename = os.rename
+
+    def revise_then_rename(source, target):
+        if Path(source) == destination:
+            destination.write_bytes(competing)
+        return rename(source, target)
+
+    def cancel():
+        if destination.exists() and destination.stat().st_size:
+            raise InterruptedError("Cancelled")
+
+    monkeypatch.setattr(atomic_file.os, "rename", revise_then_rename)
+    with pytest.raises(atomic_file.FilePublicationCleanupError) as caught:
+        atomic_file.publish_new_file(staged, destination, check_cancel=cancel)
+
+    assert not destination.exists()
+    retained, = caught.value.retained_paths
+    assert Path(retained).read_bytes() == competing
+    assert retained in str(caught.value)
+    assert isinstance(caught.value.original_exception, InterruptedError)
 
 
 def test_non_filesystem_errors_do_not_create_destination(tmp_path, monkeypatch):

@@ -7,7 +7,7 @@ import tempfile
 import zlib
 from dataclasses import dataclass
 
-from .helpers.atomic_file import atomic_write_bytes
+from .helpers.atomic_file import FilePublicationCleanupError, atomic_write_bytes
 
 from .floppy_image import (
     DISK_FORMAT_BY_SIZE,
@@ -310,6 +310,10 @@ def _write_exclusive(path, payload, mode):
         # writer must never be adopted as our output or deleted on failure.
         receipt.check_unchanged()
         return receipt
+    except FilePublicationCleanupError as error:
+        # Copy fallback failures occur before a publication receipt exists.
+        # Preserve their recovery paths and cancellation state in batch results.
+        raise BootRepairRollbackError(error.original_exception, error.retained_paths) from error
     except BaseException as error:
         if publications:
             _rollback_created_file(publications[0], error)

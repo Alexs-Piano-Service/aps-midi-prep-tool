@@ -2944,7 +2944,8 @@ def create_floppy_images_from_files(
             retained = list(dict.fromkeys(retained))
             error_type = (
                 FloppyOperationCancelled
-                if isinstance(exc, FloppyOperationCancelled) and not cleanup_errors
+                if isinstance(getattr(exc, "original_exception", exc), FloppyOperationCancelled)
+                and not cleanup_errors
                 else FloppyImageError
             )
             message = (

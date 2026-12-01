@@ -291,12 +291,17 @@ def test_exclusive_fallback_cleans_new_output_after_partial_write(tmp_path, monk
             self.handle.write(data[:3])
             raise OSError("disk full")
 
-    def fail_final_write(path, mode):
-        handle = real_open(path, mode)
+    def fail_final_write(path, mode, **kwargs):
+        handle = real_open(path, mode, **kwargs)
         return PartialFile(handle) if mode == "xb" else handle
 
     monkeypatch.setattr(atomic_file.os, "link", no_links)
     monkeypatch.setattr(atomic_file, "open", fail_final_write, raising=False)
-    with pytest.raises(OSError, match="disk full"):
+    with pytest.raises(atomic_file.FilePublicationCleanupError, match="disk full") as caught:
         atomic_file.atomic_write_bytes(tmp_path / "output.mid", b"new output", replace_existing=False)
-    assert list(tmp_path.iterdir()) == []
+    assert not (tmp_path / "output.mid").exists()
+    retained, = tmp_path.glob(".aps_rollback_*/captured")
+    assert retained.read_bytes() == b"new"
+    assert str(retained) in caught.value.retained_paths
+    assert str(retained) in str(caught.value)
+    assert not list(tmp_path.glob(".aps_write_*"))

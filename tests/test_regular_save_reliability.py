@@ -181,10 +181,12 @@ class SaveWindow:
             Path(destination).write_bytes(repr((title, order_key)).encode("ascii"))
         return error
 
-    def _write_listed_file_to_path(self, source, title, destination, *, order_key=None):
-        self.conversion_writes.append((source, destination))
+    def _write_listed_file_to_path(self, source, title, destination, *, order_key=None, replace_existing=True):
+        # Count final destinations, not the writer's internal staging files.
+        if not Path(destination).name.startswith(".aps_conversion_"):
+            self.conversion_writes.append((source, destination))
         return self.failures.get((source, "write")) or MidiTitleWindow._write_listed_file_to_path(
-            self, source, title, destination, order_key=order_key,
+            self, source, title, destination, order_key=order_key, replace_existing=replace_existing,
         )
 
     def _save_pending_regular_renames(self, **kwargs):

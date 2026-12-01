@@ -149,14 +149,50 @@ class FileRollbackError(OSError):
 
 
 class FilePublicationCleanupError(OSError):
-    """Publication failed and the new partial output could not be removed."""
+    """Publication failed and an output was retained for recovery."""
 
-    def __init__(self, destination, error, cleanup_error):
-        self.retained_paths = (os.fsdecode(destination),)
+    def __init__(self, destination, error, cleanup_error, *, retained_paths=None):
+        self.retained_paths = tuple(retained_paths if retained_paths is not None else
+                                    getattr(cleanup_error, "retained_paths", (os.fsdecode(destination),)))
         self.original_exception = error
         super().__init__(
-            f"{error}\nThe partial output could not be removed: {destination}\n{cleanup_error}"
+            f"{error}\nOutput recovery files were kept at: {', '.join(self.retained_paths)}\n{cleanup_error}"
         )
+
+
+def _quarantine_failed_copy(destination, incoming, created_identity, parent_identity, source_size):
+    """Detach only an unchanged prefix of the prepared file, retaining its inode.
+
+    A short or failed write may have stored part of its final chunk without
+    returning its length. Compare against the stage rather than adopting the
+    destination's contents as ours. Even a matching partial must be quarantined:
+    another writer can still edit its open inode after our last check.
+    """
+    _check_parent(destination, parent_identity)
+    try:
+        current = os.lstat(destination)
+    except FileNotFoundError:
+        _check_parent(destination, parent_identity)
+        return ()
+    if (created_identity is None or not created_identity[1]
+            or not stat.S_ISREG(current.st_mode)
+            or (current.st_dev, current.st_ino) != created_identity
+            or current.st_size > source_size):
+        raise OSError("The partial output changed or its ownership could not be verified; it was kept.")
+    incoming.seek(0)
+    remaining = current.st_size
+    digest = hashlib.sha256()
+    while remaining:
+        chunk = incoming.read(min(remaining, 1024 * 1024))
+        if not chunk:
+            raise OSError("The partial output's contents could not be verified; it was kept.")
+        digest.update(chunk)
+        remaining -= len(chunk)
+    receipt = PublishedFile(
+        os.fsdecode(destination), _file_identity(current), digest.digest(), parent_identity,
+        ctime_ns=current.st_ctime_ns,
+    )
+    return receipt.remove_if_unchanged()
 
 
 def _rename_noreplace(source, destination):
@@ -189,7 +225,9 @@ def publish_new_file(staged_path, destination, *, check_cancel=None, published_c
 
     A hard link publishes atomically where supported. FAT/exFAT and other
     filesystems without links use an exclusive streaming copy and readback
-    verification. Failure removes only the partial file created by this call;
+    verification. Failed partial copies are checked against the stage and
+    quarantined; changed or unverifiable outputs are kept at their paths.
+    Recovery locations are reported in ``FilePublicationCleanupError`` and
     the staged source remains available to its caller. ``check_cancel``
     takes no arguments and may raise the caller's cancellation exception.
     ``published_callback`` receives a ``PublishedFile`` receipt before the
@@ -317,22 +355,21 @@ def publish_new_file(staged_path, destination, *, check_cancel=None, published_c
                 raise OSError("The new output did not match the prepared data.")
             check()
         except BaseException as exc:
-            # Do not unlink a different file or symlink that another process
-            # placed at this path during cancellation or a failed write.
+            # Device/inode alone cannot prove ownership: an external writer
+            # can revise the same inode before verification, or after a check.
+            # Retain conflicts and quarantine matching partials without ever
+            # deleting the captured inode.
             try:
-                _check_parent(destination, parent_identity)
-                try:
-                    current = os.lstat(destination)
-                except FileNotFoundError:
-                    _check_parent(destination, parent_identity)
-                    current = None
-                if current is not None and (created_identity is None or not created_identity[1]):
-                    raise OSError("The partial output's ownership could not be verified.")
-                if (current is not None and stat.S_ISREG(current.st_mode)
-                        and (current.st_dev, current.st_ino) == created_identity):
-                    os.unlink(destination)
+                retained = _quarantine_failed_copy(
+                    destination, incoming, created_identity, parent_identity, source_stat.st_size,
+                )
             except OSError as cleanup_error:
                 raise FilePublicationCleanupError(destination, exc, cleanup_error) from exc
+            if retained:
+                raise FilePublicationCleanupError(
+                    destination, exc, "The incomplete output was kept for recovery.",
+                    retained_paths=retained,
+                ) from exc
             raise
         if published_callback is not None:
             published_callback(PublishedFile(

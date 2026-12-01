@@ -141,6 +141,7 @@ from .smart_pianosoft import (
 )
 from .midi_type0_converter import (
     _encode_vlq,
+    _events_with_midi_ports,
     _parse_midi_chunks,
     _parse_track_events,
     analyze_pedal_softening_midi_bytes,
@@ -1574,7 +1575,7 @@ def _notes_with_sustain_pedal(notes, pedals):
     if not notes:
         return []
 
-    sustain_by_channel = {}
+    sustain_by_destination = {}
     for pedal in pedals or []:
         if int(pedal.get("controller", 0) or 0) != 64:
             continue
@@ -1588,13 +1589,14 @@ def _notes_with_sustain_pedal(notes, pedals):
             continue
         if channel <= 0 or end <= start:
             continue
-        sustain_by_channel.setdefault(channel, []).append((start, end))
+        destination = (pedal.get("sequence", 0), pedal.get("port", 0), channel)
+        sustain_by_destination.setdefault(destination, []).append((start, end))
 
-    if not sustain_by_channel:
+    if not sustain_by_destination:
         return notes
 
-    for channel in sustain_by_channel:
-        sustain_by_channel[channel].sort()
+    for segments in sustain_by_destination.values():
+        segments.sort()
 
     adjusted = []
     for note in notes:
@@ -1606,7 +1608,8 @@ def _notes_with_sustain_pedal(notes, pedals):
             adjusted.append(copy)
             continue
 
-        for start, end in sustain_by_channel.get(channel, []):
+        destination = (copy.get("sequence", 0), copy.get("port", 0), channel)
+        for start, end in sustain_by_destination.get(destination, []):
             if end <= note_end:
                 continue
             if start <= note_end <= end:
@@ -1805,14 +1808,14 @@ def _inspect_midi_bytes(midi_bytes, *, source_label="", language_code="en"):
     del header_end
     division = int.from_bytes(midi_bytes[12:14], "big")
     track_chunks = [chunk for chunk in chunks if chunk["id"] == b"MTrk"]
-    tempo_events = [(0, 500000)]
+    tempo_events_by_sequence = {}
     metadata = []
     control_changes = []
     program_changes = {}
     notes_pending = {}
     notes = []
     channels = set()
-    max_tick = 0
+    end_ticks_by_sequence = {}
 
     meta_names = {
         0x01: "Text",
@@ -1831,12 +1834,15 @@ def _inspect_midi_bytes(midi_bytes, *, source_label="", language_code="en"):
     for track_index, chunk in enumerate(track_chunks, start=1):
         track_data = midi_bytes[chunk["data_start"]:chunk["data_end"]]
         events, end_tick = _parse_track_events(track_data)
-        max_tick = max(max_tick, end_tick)
+        sequence = track_index if format_type == 2 else 0
+        end_ticks_by_sequence[sequence] = max(end_ticks_by_sequence.get(sequence, 0), end_tick)
+        tempo_events_by_sequence.setdefault(sequence, [(0, 500000)])
         timeline.extend((tick, track_index, order, raw) for tick, order, raw in events)
     # Type 0/1 tracks share a performance: a release can live in a different
-    # track from its attack. Keep the attack's track for display attribution.
-    for tick, track_index, _order, raw in sorted(timeline, key=lambda event: event[:3]):
-        max_tick = max(max_tick, tick)
+    # track from its attack, but only on the same port. Type 2 tracks contain
+    # independent sequences, including their own tempo and end-of-track state.
+    for (tick, track_index, _order, raw), port in _events_with_midi_ports(timeline):
+        sequence = track_index if format_type == 2 else 0
         if not raw:
             continue
         if raw[0] == 0xFF:
@@ -1844,7 +1850,7 @@ def _inspect_midi_bytes(midi_bytes, *, source_label="", language_code="en"):
             name = meta_names.get(meta_type, f"Meta 0x{meta_type:02X}")
             if meta_type == 0x51 and len(payload) == 3:
                 mpqn = int.from_bytes(payload, "big")
-                tempo_events.append((tick, mpqn))
+                tempo_events_by_sequence[sequence].append((tick, mpqn))
                 bpm = 60000000.0 / mpqn if mpqn else 0.0
                 metadata.append((track_index, tick, name, f"{bpm:.2f} BPM"))
             elif meta_type == 0x58 and len(payload) >= 2:
@@ -1862,9 +1868,9 @@ def _inspect_midi_bytes(midi_bytes, *, source_label="", language_code="en"):
             channels.add(channel)
             message = status & 0xF0
             if message == 0x90 and len(raw) >= 3 and raw[2] > 0:
-                notes_pending.setdefault((channel, raw[1]), []).append((tick, raw[2], track_index))
+                notes_pending.setdefault((sequence, port, channel, raw[1]), []).append((tick, raw[2], track_index))
             elif message in {0x80, 0x90} and len(raw) >= 3:
-                stack = notes_pending.get((channel, raw[1])) or []
+                stack = notes_pending.get((sequence, port, channel, raw[1])) or []
                 if stack:
                     start_tick, velocity, start_track = stack.pop(0)
                     if tick > start_tick:
@@ -1876,6 +1882,8 @@ def _inspect_midi_bytes(midi_bytes, *, source_label="", language_code="en"):
                                 "velocity": velocity,
                                 "channel": channel,
                                 "track": start_track,
+                                "port": port,
+                                "sequence": sequence,
                             }
                         )
             elif message == 0xB0 and len(raw) >= 3:
@@ -1886,6 +1894,8 @@ def _inspect_midi_bytes(midi_bytes, *, source_label="", language_code="en"):
                         "channel": channel,
                         "controller": raw[1],
                         "value": raw[2],
+                        "port": port,
+                        "sequence": sequence,
                     }
                 )
             elif message == 0xC0 and len(raw) >= 2:
@@ -1893,9 +1903,9 @@ def _inspect_midi_bytes(midi_bytes, *, source_label="", language_code="en"):
 
     ticks_per_second = MidiTimeMap(division, []).ticks_per_second if division & 0x8000 else None
     fallback_ticks = max(1, round(ticks_per_second * .5) if ticks_per_second else division)
-    for (channel, pitch), stack in notes_pending.items():
+    for (sequence, port, channel, pitch), stack in notes_pending.items():
         for start_tick, velocity, track_index in stack:
-            end_tick = max(max_tick, start_tick + fallback_ticks)
+            end_tick = max(end_ticks_by_sequence[sequence], start_tick + fallback_ticks)
             notes.append(
                 {
                     "start_tick": start_tick,
@@ -1904,11 +1914,17 @@ def _inspect_midi_bytes(midi_bytes, *, source_label="", language_code="en"):
                     "velocity": velocity,
                     "channel": channel,
                     "track": track_index,
+                    "port": port,
+                    "sequence": sequence,
                 }
             )
 
-    tick_to_seconds = _tick_seconds_converter(tempo_events, division)
+    seconds_by_sequence = {
+        sequence: _tick_seconds_converter(tempos, division)
+        for sequence, tempos in tempo_events_by_sequence.items()
+    }
     for note in notes:
+        tick_to_seconds = seconds_by_sequence[note["sequence"]]
         note["start_sec"] = tick_to_seconds(note["start_tick"])
         note["end_sec"] = tick_to_seconds(note["end_tick"])
 
@@ -1919,10 +1935,12 @@ def _inspect_midi_bytes(midi_bytes, *, source_label="", language_code="en"):
     ]
     sustain_pedal_analysis = analyze_pedal_softening_midi_bytes(midi_bytes)
     pedal_segments = []
-    events_by_controller_channel = {}
+    events_by_controller_destination = {}
     for event in pedal_events:
-        events_by_controller_channel.setdefault((event["controller"], event["channel"]), []).append(event)
-    for (controller, channel), events_for_controller in events_by_controller_channel.items():
+        key = (event["sequence"], event["port"], event["controller"], event["channel"])
+        events_by_controller_destination.setdefault(key, []).append(event)
+    for (sequence, port, controller, channel), events_for_controller in events_by_controller_destination.items():
+        tick_to_seconds = seconds_by_sequence[sequence]
         ordered_events = sorted(
             events_for_controller,
             key=lambda event: (event["tick"], event["track"], event["value"]),
@@ -1933,7 +1951,7 @@ def _inspect_midi_bytes(midi_bytes, *, source_label="", language_code="en"):
             next_tick = (
                 ordered_events[index + 1]["tick"]
                 if index + 1 < len(ordered_events)
-                else max_tick
+                else end_ticks_by_sequence[sequence]
             )
             if next_tick <= event["tick"]:
                 next_tick = event["tick"] + max(1, round(ticks_per_second * .02) if ticks_per_second else division // 16)
@@ -1947,11 +1965,13 @@ def _inspect_midi_bytes(midi_bytes, *, source_label="", language_code="en"):
                     "channel": channel,
                     "value": event["value"],
                     "track": event["track"],
+                    "port": port,
+                    "sequence": sequence,
                 }
             )
 
     duration = max(
-        [tick_to_seconds(max_tick)]
+        [seconds_by_sequence[sequence](tick) for sequence, tick in end_ticks_by_sequence.items()]
         + [note["end_sec"] for note in notes]
         + [pedal["end_sec"] for pedal in pedal_segments]
         + [0.0]
@@ -2668,15 +2688,11 @@ def _render_midi_file_to_wav(
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
         text=True,
+        errors="replace",
         **windows_subprocess_kwargs(),
     )
     _deprioritize_preview_process(process)
-    while process.poll() is None:
-        if cancel_callback is not None and cancel_callback():
-            _stop_audio_export_process(process)
-            raise RuntimeError("Audio rendering cancelled.")
-        time.sleep(0.075)
-    stdout, stderr = process.communicate()
+    stdout, stderr = _communicate_audio_process(process, cancel_callback)
     if process.returncode != 0:
         detail = (stderr or stdout or "").strip()
         if detail:
@@ -2697,6 +2713,24 @@ def _stop_audio_export_process(process):
     except subprocess.TimeoutExpired:
         process.kill()
         process.communicate()
+
+
+def _communicate_audio_process(process, cancel_callback=None, *, cancelled_message="Audio rendering cancelled."):
+    """Drain both diagnostic streams while retaining cancellable process cleanup."""
+    try:
+        while True:
+            if cancel_callback is not None and cancel_callback():
+                raise RuntimeError(cancelled_message)
+            try:
+                output = process.communicate(timeout=0.075)
+            except subprocess.TimeoutExpired:
+                continue
+            if cancel_callback is not None and cancel_callback():
+                raise RuntimeError(cancelled_message)
+            return output
+    except BaseException:
+        _stop_audio_export_process(process)
+        raise
 
 
 def _convert_wav_for_audio_export(wav_path, output_path, output_format, cancel_callback=None):
@@ -2725,12 +2759,7 @@ def _convert_wav_for_audio_export(wav_path, output_path, output_format, cancel_c
         errors="replace",
         **windows_subprocess_kwargs(),
     )
-    while process.poll() is None:
-        if cancel_callback is not None and cancel_callback():
-            _stop_audio_export_process(process)
-            raise RuntimeError("Audio rendering cancelled.")
-        time.sleep(0.075)
-    stdout, stderr = process.communicate()
+    stdout, stderr = _communicate_audio_process(process, cancel_callback)
     if process.returncode != 0:
         detail = (stderr or stdout or "").strip()
         if detail:
@@ -2894,17 +2923,18 @@ class MidiPreviewRenderWorker(QThread):
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             text=True,
+            errors="replace",
             **windows_subprocess_kwargs(),
         )
         _deprioritize_preview_process(self._process)
-        while self._process.poll() is None:
-            if self._cancel_requested():
-                self.cancel()
-                raise RuntimeError("Preview generation cancelled.")
-            self.msleep(75)
-        stdout, stderr = self._process.communicate()
-        return_code = self._process.returncode
-        self._process = None
+        try:
+            stdout, stderr = _communicate_audio_process(
+                self._process, self._cancel_requested,
+                cancelled_message="Preview generation cancelled.",
+            )
+            return_code = self._process.returncode
+        finally:
+            self._process = None
         if return_code != 0:
             detail = (stderr or stdout or "").strip()
             if detail:
@@ -23228,9 +23258,12 @@ class MidiTitleWindow(SelfUpdateMixin, PendingChangesMixin, CatalogActionsMixin,
         self.convertEseqToMidiButton.setEnabled(has_only_eseq)
         self._update_menu_actions()
 
-    def _write_listed_file_to_path(self, source_path, new_title, dest_path, *, order_key=None):
+    def _write_listed_file_to_path(self, source_path, new_title, dest_path, *, order_key=None, replace_existing=True):
         conversion = getattr(self, "pendingRegularConversions", {}).get(source_path)
-        if conversion and os.path.normcase(os.path.realpath(source_path)) == os.path.normcase(os.path.realpath(dest_path)):
+        same_source = os.path.normcase(os.path.realpath(source_path)) == os.path.normcase(os.path.realpath(dest_path))
+        if not replace_existing or (conversion and same_source):
+            # Prepare all MIDI/E-SEQ edits before publishing. A new conversion
+            # name must be claimed exclusively, even if preflight found it free.
             temporary = ""
             try:
                 self._check_regular_conversion_source(source_path)
@@ -23240,7 +23273,10 @@ class MidiTitleWindow(SelfUpdateMixin, PendingChangesMixin, CatalogActionsMixin,
                 if error:
                     return error
                 with open(temporary, "rb") as handle:
-                    atomic_write_bytes(dest_path, handle.read(), before_replace=lambda _path: self._check_regular_conversion_source(source_path))
+                    atomic_write_bytes(
+                        dest_path, handle.read(), replace_existing=replace_existing,
+                        before_replace=lambda _path: self._check_regular_conversion_source(source_path),
+                    )
                 return None
             except Exception as exc:
                 return f"Could not save {os.path.basename(source_path)}: {exc}"
@@ -34891,9 +34927,10 @@ class MidiTitleWindow(SelfUpdateMixin, PendingChangesMixin, CatalogActionsMixin,
             update_spec.setdefault("title", self._row_raw_title(row))
             update_spec["destination"] = dest_path
             same_path = os.path.normcase(os.path.abspath(dest_path)) == os.path.normcase(os.path.abspath(full_path))
+            update_spec["replace_existing"] = same_path
             if same_path and not conversion.get("overwrite_original"):
                 errors.append(f"{os.path.basename(full_path)}: target path matches source path")
-            elif not same_path and os.path.exists(dest_path):
+            elif not same_path and os.path.lexists(dest_path):
                 errors.append(f"{os.path.basename(dest_path)} already exists")
 
         if errors:
@@ -34958,6 +34995,7 @@ class MidiTitleWindow(SelfUpdateMixin, PendingChangesMixin, CatalogActionsMixin,
                                 error_msg = self._write_listed_file_to_path(
                                     full_path, new_title, dest_path,
                                     order_key=update_spec.get("order_key"),
+                                    replace_existing=update_spec["replace_existing"],
                                 )
                             elif self._listed_file_title_mode(full_path) == "eseq":
                                 error_msg = self._write_eseq_file_to_path(
@@ -35494,10 +35532,10 @@ class MidiTitleWindow(SelfUpdateMixin, PendingChangesMixin, CatalogActionsMixin,
                 self.table.item(row, 1).text(): os.path.join(export_dir, self._regular_row_output_filename(row))
                 for row in export_rows
             }, base_dir=export_dir)
+            os.makedirs(export_dir, exist_ok=True)
         except Exception as exc:
             self._show_error_list("Save As Failed", "Some pending changes could not be saved", [str(exc)])
             return
-        os.makedirs(export_dir, exist_ok=True)
         destinations = self._regular_save_as_destination_paths(export_dir)
         destination_keys = set()
         destination_errors = []

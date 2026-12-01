@@ -27,7 +27,7 @@ def test_silent_lame_failure_reports_exit_status(
         def poll(self):
             return self.returncode
 
-        def communicate(self):
+        def communicate(self, timeout=None):
             return "", ""
 
     monkeypatch.setattr(main_window, "_find_lame_command", lambda: "lame")
@@ -65,7 +65,7 @@ def test_lame_failure_keeps_encoder_error_detail(monkeypatch, tmp_path, stdout, 
         def poll(self):
             return self.returncode
 
-        def communicate(self):
+        def communicate(self, timeout=None):
             return stdout, stderr
 
     monkeypatch.setattr(main_window, "_find_lame_command", lambda: "lame")

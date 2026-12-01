@@ -764,6 +764,32 @@ def add_virtual_piano_roll_pedal_notes_to_midi_events(events, *, end_tick=None):
         output.append(_make_synthetic_event_like(event, abs_tick, sequence, raw))
         sequence += 1
 
+        reset_channel = (
+            raw[0] & 0x0F
+            if len(raw) >= 3 and (raw[0] & 0xF0) == 0xB0 and raw[1] == 121
+            else None
+        )
+        if reset_channel is not None or _is_midi_system_reset(raw):
+            for target, source_event in list(active_targets.items()):
+                target_port, target_channel = target
+                if target_port != port or (
+                    reset_channel is not None
+                    and source_event[-1][0] & 0x0F != reset_channel
+                ):
+                    continue
+                # Match the original controller's channel even when its
+                # marker was routed to the piano channel. Emit the release
+                # on the reset's track, which still addresses this port.
+                output.append(_make_synthetic_event_like(
+                    event, abs_tick, sequence,
+                    bytes([0x80 | target_channel, VIRTUAL_PIANO_ROLL_SUSTAIN_NOTE,
+                           VIRTUAL_PIANO_ROLL_SUSTAIN_VELOCITY]),
+                ))
+                sequence += 1
+                active_targets.pop(target)
+                changed = True
+            continue
+
         if not _is_sustain_controller(raw):
             continue
 

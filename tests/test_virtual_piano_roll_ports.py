@@ -73,6 +73,86 @@ def _changing_port():
         (720, 8, 0, False), (1000, 7, 0, False)]
 
 
+def _reset_pedal(reset=b"\xB0\x79\x00"):
+    return _midi(
+        [(0, _port(7)), (0, b"\x90\x3C\x50"),
+         (120, b"\xB0\x40\x7F"), (240, reset),
+         (360, b"\xB0\x40\x7F"), (480, b"\xB0\x40\x00"),
+         (960, b"\x80\x3C\x00")],
+    ), [(120, 7, 0, True), (240, 7, 0, False),
+        (360, 7, 0, True), (480, 7, 0, False)]
+
+
+def _device_reset_pedal():
+    return _reset_pedal(b"\xF0\x05\x7E\x7F\x09\x01\xF7")
+
+
+@pytest.mark.parametrize("reset", [
+    b"\xB0\x79\x00",  # Reset All Controllers
+    b"\xF0\x05\x7E\x7F\x09\x01\xF7",  # GM System On
+    b"\xF0\x05\x7E\x10\x09\x03\xF7",  # GM2 System On
+    b"\xF0\x0A\x41\x10\x42\x12\x40\x00\x7F\x00\x41\xF7",  # GS Reset
+    b"\xF0\x08\x43\x12\x4C\x00\x00\x7E\x00\xF7",  # XG System On
+    b"\xF7\x01\xFF",  # Escaped System Reset
+])
+def test_reset_closes_marker_and_allows_another_press(reset):
+    source, expected = _reset_pedal(reset)
+    assert _markers(_convert(source)) == expected
+
+
+@pytest.mark.parametrize("reset", [b"\xB0\x79\x00", b"\xF0\x05\x7E\x7F\x09\x01\xF7"])
+def test_cross_track_reset_releases_only_its_affected_destination(reset):
+    source = _midi(
+        [(0, _port(7)), (0, b"\x90\x3C\x50"),
+         (120, b"\xB0\x40\x7F"), (200, _port(8)),
+         (200, b"\x90\x40\x50"), (200, b"\xB0\x40\x7F"),
+         (720, b"\xB0\x40\x00")],
+        [(0, _port(7)), (0, b"\x91\x43\x50"),
+         (120, b"\xB1\x40\x7F"), (240, reset),
+         (360, b"\xB0\x40\x7F"), (480, b"\xB0\x40\x00"),
+         (600, b"\xB1\x40\x00")],
+    )
+    expected = [(120, 7, 0, True), (120, 7, 1, True),
+                (200, 8, 0, True), (240, 7, 0, False)]
+    if reset[0] == 0xF0:
+        expected.append((240, 7, 1, False))
+    expected += [(360, 7, 0, True), (480, 7, 0, False)]
+    if reset[0] == 0xB0:
+        expected.append((600, 7, 1, False))
+    expected.append((720, 8, 0, False))
+    assert _markers(_convert(source)) == expected
+
+
+def test_reset_matches_source_controller_channel_when_marker_is_rerouted():
+    source = _midi([
+        (0, _port(7)), (0, b"\x90\x3C\x50"),
+        (120, b"\xB2\x40\x7F"), (200, b"\xB0\x79\x00"),
+        (240, b"\xB2\x79\x00"), (360, b"\xB2\x40\x7F"),
+        (480, b"\xB2\x40\x00"),
+    ])
+    assert _markers(_convert(source)) == [
+        (120, 7, 0, True), (240, 7, 0, False),
+        (360, 7, 0, True), (480, 7, 0, False),
+    ]
+
+
+@pytest.mark.parametrize("tuple_size", [3, 4])
+@pytest.mark.parametrize("reset", [b"\xB0\x79\x00", b"\xF0\x05\x7E\x7F\x09\x01\xF7"])
+def test_reset_and_same_tick_repress_keep_order_and_no_duplicate_final_release(tuple_size, reset):
+    source = [(120, b"\xB0\x40\x7F"), (240, reset),
+              (240, b"\xB0\x40\x7F"), (480, reset)]
+    events = [(tick, order, raw) if tuple_size == 3 else (tick, 2, order, raw)
+              for order, (tick, raw) in enumerate(source)]
+    output, changed = add_virtual_piano_roll_pedal_notes_to_midi_events(events, end_tick=960)
+    assert changed
+    assert [(event[0], event[-1]) for event in output] == [
+        (120, b"\xB0\x40\x7F"), (120, b"\x90\x12\x01"),
+        (240, reset), (240, b"\x80\x12\x01"),
+        (240, b"\xB0\x40\x7F"), (240, b"\x90\x12\x01"),
+        (480, reset), (480, b"\x80\x12\x01"),
+    ]
+
+
 @pytest.mark.parametrize("source_factory", [_separate_ports, _changing_port],
                          ids=["separate-tracks", "mid-track-port-change"])
 def test_markers_pair_on_each_destination(source_factory):
@@ -140,8 +220,8 @@ def test_final_releases_restore_each_port_on_the_original_track(tuple_size, firs
                        (960, first_port, 0x80), (960, 8, 0x80)]
 
 
-@pytest.mark.parametrize("source_factory", [_separate_ports, _changing_port],
-                         ids=["separate-tracks", "mid-track-port-change"])
+@pytest.mark.parametrize("source_factory", [_separate_ports, _changing_port, _reset_pedal, _device_reset_pedal],
+                         ids=["separate-tracks", "mid-track-port-change", "controller-reset", "device-reset"])
 def test_real_pedal_option_and_save_preserve_marker_destinations(
         window, tmp_path, monkeypatch, source_factory):
     source, expected = source_factory()

@@ -41,6 +41,18 @@ with release sections grouped by version and date.
 
 ### Fixed
 
+- Preserve conversion destinations that appear during ordinary Save, for both
+  MIDI and E-SEQ, and keep the affected song's edits pending for retry.
+- Keep inspection and built-in preview note durations separate by MIDI port
+  and independent Type 2 sequence, including their sustain and tempo state.
+- Release Piano Roll Vector sustain markers on controller and device resets,
+  respecting each MIDI port and channel so later pedal presses start new markers.
+- Drain FluidSynth and MP3 encoder diagnostics while rendering, preventing
+  warning-heavy jobs from stalling while preserving cancellation cleanup.
+- Preserve revised images when exclusive-copy publication fails before its
+  verification completes. Report retained outputs and quarantined partials.
+- Report album-subfolder creation failures through the normal Save As error
+  dialog while retaining pending edits.
 - Honor the backup checkbox for HFE repairs as well as raw images. Create no
   backup when unchecked, including when repair also converts the image.
 - Refuse Save when a song has changed outside APS since its conversion was

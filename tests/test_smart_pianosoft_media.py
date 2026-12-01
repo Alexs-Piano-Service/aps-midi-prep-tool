@@ -261,18 +261,25 @@ def test_rip_publishes_on_filesystem_without_hardlinks(cd, tmp_path, monkeypatch
     assert list(tmp_path.iterdir()) == [destination]
 
 
-def test_media_fallback_cancel_uses_worker_cancellation_error(tmp_path, monkeypatch):
+def test_media_fallback_cancel_preserves_cancellation_cause_and_reports_recovery(tmp_path, monkeypatch):
+    from aps_midi_prep_tool_app.helpers.atomic_file import FilePublicationCleanupError
+
     def no_links(*_args):
         raise OSError(errno.EOPNOTSUPP, "Hard links unavailable")
 
     monkeypatch.setattr(media.os, "link", no_links)
     staged, destination = tmp_path / "stage.wav", tmp_path / "track.wav"
     staged.write_bytes(b"x" * (2 * 1024 * 1024))
-    with pytest.raises(FloppyOperationCancelled):
+    with pytest.raises(FilePublicationCleanupError) as caught:
         media._publish_new_file(staged, destination,
                                 cancel=lambda: destination.exists() and destination.stat().st_size > 0)
     assert not destination.exists()
     assert staged.exists()
+    assert isinstance(caught.value.original_exception, FloppyOperationCancelled)
+    retained, = tmp_path.glob(".aps_rollback_*/captured")
+    assert retained.read_bytes() == b"x" * (1024 * 1024)
+    assert str(retained) in caught.value.retained_paths
+    assert str(retained) in str(caught.value)
 
 
 def test_folder_snapshot_preserves_long_names_and_exact_catalog_bytes(tmp_path):
