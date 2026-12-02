@@ -19,6 +19,14 @@ SERVER = Path(__file__).resolve().parents[1] / "server"
 SECRET = "test-shared-secret-never-transmitted"
 REPORT_ID = "1234567890abcdef1234567890abcdef"
 HARNESS = r"""
+// Some PHP builds ship ctype as a shared module instead of compiling it in.
+// Load only this required extension when running without the host php.ini.
+if (!extension_loaded('ctype')) {
+    $prefix = PHP_SHLIB_SUFFIX === 'dll' ? 'php_' : '';
+    if (!dl($prefix . 'ctype.' . PHP_SHLIB_SUFFIX)) {
+        throw new RuntimeException('Receiver tests require the PHP ctype extension');
+    }
+}
 $input = json_decode(stream_get_contents(STDIN), true, 512, JSON_THROW_ON_ERROR);
 define('APS_BUG_REPORT_LIBRARY_ONLY', true);
 require $argv[1];
@@ -137,16 +145,18 @@ def _run(
         "mail_gate": mail_gate,
         "request_started": request_started,
     }
+    # Ignore host php.ini/extensions, as in the GitHub helper harness, and allow
+    # for slow PHP startup on Windows CI while still bounding hangs.
     # Even a broken injection seam cannot send mail or issue an HTTP request.
     process = subprocess.run(
         [
-            PHP, "-d", "disable_functions=mail,curl_exec,curl_multi_exec",
+            PHP, "-n", "-d", "disable_functions=mail,curl_exec,curl_multi_exec",
             "-d", "allow_url_fopen=0", "-d", f"sys_temp_dir={private_temp}",
             "-r", HARNESS, str(SERVER / "bug-report.php"),
             str(SERVER / "github_bug_reports.php"),
         ],
         input=json.dumps(request), capture_output=True, text=True,
-        env=environment, timeout=10, check=True,
+        env=environment, timeout=30, check=True,
     )
     assert "private forwarding diagnostic" not in process.stderr
     assert "private GitHub transport diagnostic" not in process.stderr

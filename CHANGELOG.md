@@ -45,6 +45,8 @@ with release sections grouped by version and date.
 
 ### Fixed
 
+- Isolate PHP receiver regression tests from host PHP settings and extensions,
+  and allow slower CLI startup on Windows CI.
 - Compare Mark IV result-folder paths consistently in regression tests so
   Windows path separators do not cause a false failure.
 - Explain incomplete Mark IV exports in their owner-facing README, listing
