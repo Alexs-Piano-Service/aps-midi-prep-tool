@@ -45,6 +45,8 @@ with release sections grouped by version and date.
 
 ### Fixed
 
+- Compare Mark IV result-folder paths consistently in regression tests so
+  Windows path separators do not cause a false failure.
 - Explain incomplete Mark IV exports in their owner-facing README, listing
   affected albums and songs with the reasons, counting successful playback
   output separately, and omitting local source locations.

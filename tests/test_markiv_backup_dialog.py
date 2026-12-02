@@ -849,7 +849,8 @@ def test_saved_backup_is_not_the_result_of_a_new_project(application, volume, tm
         assert instance.result_label.text() == str(instance.result_folder)
         assert instance.open_button.isEnabled()
         instance.open_button.click()
-        assert opened == [str(instance.result_folder)]
+        # Qt uses forward slashes even for Windows local file URLs.
+        assert [Path(folder) for folder in opened] == [instance.result_folder]
         assert settings.value(dialog_module.SETTING_LAST_FOLDER) == str(instance.result_folder)
         assert volume[1].read_bytes() == volume[2]
     finally:
