@@ -9,6 +9,10 @@ with release sections grouped by version and date.
 
 ### Changed
 
+- Prepare Mark IV libraries as one USB-ready folder per album by default,
+  keeping MIDI and matching MP3 files together and excluding diagnostics and
+  archival assets. Add **Archival Mode (keep all files)** for the existing
+  collection and playback trees; ENSPIRE / DKC-900 always uses the USB layout.
 - Add font-scaled padding to the image-repair dialog's dropdowns.
 - Show a circular track and sector display during Greaseweazle floppy reads,
   filling each side as tracks arrive and distinguishing partial reads and raw
@@ -41,6 +45,26 @@ with release sections grouped by version and date.
 
 ### Fixed
 
+- Explain incomplete Mark IV exports in their owner-facing README, listing
+  affected albums and songs with the reasons, counting successful playback
+  output separately, and omitting local source locations.
+- Consolidate verified Demo/PianoSoft album mirrors in Mark IV USB exports,
+  retaining one playback folder and both source records. Archival Mode keeps
+  both originals. Different content or playback settings remain separate.
+- Use descriptive playback filenames without PDISK/PSONG for ENSPIRE / DKC-900
+  and E3 / DKC-850, including Mark IV imports and saved catalog preferences.
+- Show the current album and song during Mark IV preparation, with song totals
+  for each named stage and separate accompaniment-check counts. Failed and
+  skipped songs advance progress instead of leaving the counter behind.
+- Keep Mark IV playback preparation running when a song has an unsupported
+  MIDI key signature, reporting the affected file and retaining successful
+  exports instead of stopping the entire library before any songs are written.
+  Isolate missing or unreadable source files and catalogs in the same way.
+- Clear stale Mark IV output paths and progress when opening the utility,
+  changing projects, or starting another preparation, so a previous backup
+  is never presented as the current result.
+- Exercise native audio-export worker startup and completion in regression
+  tests, and wait for inspection workers before deleting their test dialogs.
 - Reject SoundFont audio exports using multiple MIDI ports, including ports
   carrying only controllers or SysEx, instead of mixing independent receiver state.
   Keep inspection instrument and volume adjustments on their original ports.

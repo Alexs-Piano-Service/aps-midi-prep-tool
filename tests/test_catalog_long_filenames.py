@@ -15,7 +15,8 @@ from test_smart_pianosoft import _psong_bytes, _pdisk_bytes
 @pytest.fixture
 def album(window, tmp_path, monkeypatch):
     monkeypatch.setenv('XDG_STATE_HOME', str(tmp_path / 'state'))
-    _apply(window, 'enspire', 'usb')
+    _apply(window, 'custom', 'custom')
+    window.toggle_yamaha_catalog_generation(True)
     source = tmp_path / 'source'
     source.mkdir()
     (source / 'SONG.MID').write_bytes(_song('Embedded title'))

@@ -109,8 +109,13 @@ class BackupTests(unittest.TestCase):
     def test_rejects_source_symlink(self):
         (self.source / 'old.FIL').unlink()
         (self.source / 'old.FIL').symlink_to(self.root / 'outside')
-        with self.assertRaises(ValueError):
-            run_backup(self.plan, self.target)
+        result = run_backup(self.plan, self.target)
+        self.assertEqual((result.status, result.verified), ('incomplete', 3))
+        self.assertTrue(any('old.FIL' in error for error in result.errors))
+        manifest = json.loads((result.folder / 'manifest.json').read_text())
+        failed, = [record for record in manifest['files'] if record['status'] == 'failed']
+        self.assertEqual(failed['source'], 'old.FIL')
+        self.assertFalse((result.folder / 'User/My Album/old.FIL').exists())
 
     def test_rejects_destination_escape(self):
         self.plan.files[0].destination = '../../outside.mid'

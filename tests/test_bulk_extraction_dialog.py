@@ -231,7 +231,7 @@ def test_bulk_translated_buttons_fit_at_large_font_and_small_window(window, monk
 
 @pytest.mark.parametrize("resume, profile, saved_catalogs, expected_catalogs, saved_preserve, expected_preserve", [
     pytest.param(False, "mark_iii", False, True, False, True, id="new-yamaha"),
-    pytest.param(False, "enspire", False, False, False, True, id="new-enspire"),
+    pytest.param(False, "enspire", False, False, False, False, id="new-enspire"),
     pytest.param(False, "midi_export", True, False, True, False, id="new-generic"),
     pytest.param(True, "mark_iii", False, False, False, False, id="resume-without-catalogs"),
     pytest.param(True, "midi_export", True, True, False, False, id="resume-with-catalogs"),

@@ -24,6 +24,9 @@ def test_markiv_messages_cover_all_languages_and_preserve_values(language):
         "count": 2,
         "completed": 85,
         "total": 128,
+        "current": 7,
+        "album": "Pictures at an Exhibition",
+        "song": "The Old Castle",
         "target": "ENSPIRE / DKC-900",
         "decoded": 14,
         "skipped": 9,
@@ -49,6 +52,11 @@ def test_markiv_descriptive_messages_are_translated(language):
         "markiv.audio_target_disabled", "markiv.split_audio_note", "markiv.decoding_audio",
         "markiv.audio_summary", "markiv.playback_format", "markiv.playback_note", "markiv.prepare",
         "markiv.prepared_complete", "markiv.prepared_incomplete", "markiv.solo_note",
+        "markiv.archival_mode", "markiv.archival_note", "markiv.usb_note",
+        "markiv.archival_unavailable", "markiv.will_convert_usb",
+        "markiv.progress_matching", "markiv.progress_paired", "markiv.progress_solo",
+        "markiv.progress_decode", "markiv.progress_source_verify", "markiv.progress_source_copy",
+        "markiv.song_progress", "markiv.song_name", "markiv.accompaniment_progress",
     ):
         assert tr(message_id, language) != tr(message_id, "en")
     assert "songs/" in tr("markiv.source_note", language)

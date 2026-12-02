@@ -184,8 +184,8 @@ Every entry in this table accepts an absolute or relative path string.
 | `bulk_extraction_output` | Bulk Extraction output folder. |
 | `bulk_extraction_last_job` | Suggested extraction job record file when resuming. |
 | `markiv_backup_source` | Back Up Mark IV Music source drive or copied data folder containing `songs/`. |
-| `markiv_backup_output` | Parent destination folder for new Mark IV music backups. |
-| `markiv_backup_last_folder` | Last Mark IV backup folder, used for opening or verifying a backup. |
+| `markiv_backup_output` | Parent destination folder for new Mark IV backups or USB playback preparations. |
+| `markiv_backup_last_folder` | Last Mark IV backup folder, used as a fallback for the Verify Backup folder picker. It is not shown as the current output when opening the utility. |
 | `audio_decode_batch_input` | Last folder used to select WAV/MP3 files or recursive folders for Admin Mode decoding. |
 | `audio_decode_batch_output` | Parent destination for new ENSPIRE MIDI/MP3 batch output folders. |
 | `emulator_image_source` | Build Emulator Disk Set source folder. |
@@ -320,8 +320,9 @@ preset the [Mark IV backup utility](mark-iv-backup.md); they do not start a back
 
 | Setting | Type / purpose |
 | --- | --- |
-| `markiv_backup_convert_eseq` | Boolean: convert supported E-SEQ songs to MIDI during Mark IV backup. Defaults to `false`. |
-| `markiv_backup_keep_originals` | Boolean: keep verified E-SEQ originals alongside converted MIDI files. Defaults to `true`; applies only when conversion is enabled. |
+| `markiv_backup_archival_mode` | Boolean: keep all originals and the collection/playback folder structure when `true`. Defaults to `false`, preparing flat album folders for USB playback instead. ENSPIRE / DKC-900 always uses USB playback mode. |
+| `markiv_backup_convert_eseq` | Boolean: additionally convert supported E-SEQ songs to MIDI in Archival Mode. Defaults to `false`. USB playback mode always converts supported E-SEQ songs. |
+| `markiv_backup_keep_originals` | Legacy boolean accepted for existing configuration files. Superseded in the dialog by Archival Mode, which keeps all originals; this setting no longer changes the dialog's behavior. |
 
 ### Emulator disk sets
 

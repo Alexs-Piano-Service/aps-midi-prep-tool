@@ -21109,7 +21109,7 @@ class MidiTitleWindow(SelfUpdateMixin, PendingChangesMixin, CatalogActionsMixin,
         catalog_directories = regular_catalog_source_directories(self)
         rows = [row for row in rows if not (
             os.path.basename(self.table.item(row, 1).text()).upper() in {"PSONG.MNG", "PDISK.MNG"}
-            and (self._preparation_profile().key == "e3_850"
+            and (self._preparation_profile().key in {"e3_850", "enspire"}
                  or os.path.dirname(os.path.abspath(self.table.item(row, 1).text())) in catalog_directories)
         )]
         if not self.is_local_eseq_mode() or MidiTitleWindow._preparation_uses_file_output(self):
@@ -21358,7 +21358,7 @@ class MidiTitleWindow(SelfUpdateMixin, PendingChangesMixin, CatalogActionsMixin,
         blocked = action.blockSignals(True)
         action.setChecked(catalog_generation_enabled(self))
         action.blockSignals(blocked)
-        forced_off = self._preparation_profile().key == "e3_850"
+        forced_off = self._preparation_profile().key in {"e3_850", "enspire"}
         action.setEnabled(self.choose_button.isEnabled() and not forced_off)
         reason = (self._preparation_forced_option_reason("Create Missing Yamaha Catalogs", "Off")
                   if forced_off else self._lt(
@@ -23630,7 +23630,7 @@ class MidiTitleWindow(SelfUpdateMixin, PendingChangesMixin, CatalogActionsMixin,
             if self._is_special_pianodir_path(source_path) or source_path in self.pendingImageDeletes:
                 continue
             final_path = self._final_image_path(source_path)
-            if ((self._preparation_profile().key == "e3_850"
+            if ((self._preparation_profile().key in {"e3_850", "enspire"}
                  or os.path.dirname(final_path) in catalog_directories)
                     and os.path.basename(final_path).upper() in CATALOG_NAMES):
                 continue
@@ -23645,7 +23645,7 @@ class MidiTitleWindow(SelfUpdateMixin, PendingChangesMixin, CatalogActionsMixin,
             export_rows.append((row, source_path))
 
         catalog_free_directories = set(incompatible_catalog_directories)
-        if catalogs_enabled(self) or self._preparation_profile().key == "e3_850":
+        if catalogs_enabled(self) or self._preparation_profile().key in {"e3_850", "enspire"}:
             midi_directories = {
                 os.path.dirname(self._final_image_path(path))
                 for _row, path in export_rows if self._image_path_is_midi(path)
@@ -23764,7 +23764,7 @@ class MidiTitleWindow(SelfUpdateMixin, PendingChangesMixin, CatalogActionsMixin,
         output_path_map = {}
 
         try:
-            if self._preparation_profile().key == "e3_850" or self.pendingRegularCatalogDeletes:
+            if self._preparation_profile().key in {"e3_850", "enspire"} or self.pendingRegularCatalogDeletes:
                 validate_catalog_free_export_directories([export_dir])
             yamaha_payloads = regular_catalog_payloads(self, path_remap={
                 self.table.item(row, 1).text(): os.path.join(export_dir, self._regular_row_output_filename(row))
@@ -30070,7 +30070,7 @@ class MidiTitleWindow(SelfUpdateMixin, PendingChangesMixin, CatalogActionsMixin,
         priority. Apply catalog order only to MIDI rows after conversion, so
         cancellation cannot reorder the remaining native E-SEQ performances.
         """
-        if ((not catalogs_enabled(self) and self._preparation_profile().key != "e3_850")
+        if ((not catalogs_enabled(self) and self._preparation_profile().key not in {"e3_850", "enspire"})
                 or self._eseq_order_changed()
                 or getattr(self, "pendingRegularOrderKeyEdits", {})):
             return []

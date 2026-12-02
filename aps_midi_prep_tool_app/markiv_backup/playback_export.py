@@ -8,6 +8,7 @@ import stat
 import tempfile
 
 from .library import CancelledError, check_cancel
+from .progress import ProgressContext
 
 
 def _snapshot_source(source, destination, expected_size, expected_sha256, *, cancel=None):
@@ -38,7 +39,9 @@ def _snapshot_source(source, destination, expected_size, expected_sha256, *, can
 
 def prepare_playback_copies(plan, folder, original_root, records, manifest, journal,
                             audio_output, *, cancel=None, progress=None,
-                            generate_yamaha_catalogs=False, cataloged_sources=(), resolution=None):
+                            generate_yamaha_catalogs=False, cataloged_sources=(), resolution=None,
+                            source_paths=None, output_paths=None, reserved_paths=None,
+                            excluded_sources=frozenset()):
     from .backup import (
         _audio_candidates, _audio_pair_root, _audio_pair_stem, _audio_working_allowance,
         _contained, _hash, _manifest_allowance,
@@ -51,10 +54,12 @@ def prepare_playback_copies(plan, folder, original_root, records, manifest, jour
     from ..helpers.atomic_file import publish_new_file
     from ..paired_audio import export_midi_mp3
 
+    if source_paths is None:
+        source_paths = {item.source: _contained(original_root, item.destination) for item in plan.files}
     if resolution is None:
         resolution = resolve_playback_pairs(
             plan, cancel=cancel, progress=progress, work_dir=folder,
-            source_paths={item.source: _contained(original_root, item.destination) for item in plan.files},
+            source_paths=source_paths, excluded_sources=excluded_sources,
         )
     indexed = {item.source: (index, item, record)
                for index, (item, record) in enumerate(zip(plan.files, records))}
@@ -64,6 +69,8 @@ def prepare_playback_copies(plan, folder, original_root, records, manifest, jour
     issue_sources = set()
     for issue in resolution.issues:
         item = originals.get(issue.midi_source)
+        if item is not None and item.source in excluded_sources:
+            continue
         message = f'{issue.midi_source or issue.audio_source}: {issue.message}'
         if item is not None:
             issue_sources.add(item.source)
@@ -78,27 +85,31 @@ def prepare_playback_copies(plan, folder, original_root, records, manifest, jour
             manifest['warnings'].append(message)
     journal.snapshot()
 
-    tasks = [(pair.midi, pair.audio, pair) for pair in resolution.pairs]
+    tasks = [(pair.midi, pair.audio, pair) for pair in resolution.pairs
+             if pair.midi.source not in issue_sources and pair.midi.source not in excluded_sources]
     tasks.extend((item, item, None) for item in _audio_candidates(plan)
-                 if item.source not in resolution.paired_audio_sources)
-    root = _audio_pair_root(folder, plan, 'Encoded WAV' if audio_output == ENCODED_WAV
-                            else 'Paired MIDI and MP3')
+                 if item.source not in resolution.paired_audio_sources
+                 and item.source not in resolution.blocked_audio_sources
+                 and item.source not in issue_sources and item.source not in excluded_sources)
+    root = (Path() if output_paths is not None else
+            _audio_pair_root(folder, plan, 'Encoded WAV' if audio_output == ENCODED_WAV
+                             else 'Paired MIDI and MP3'))
     extensions = ('.wav',) if audio_output == ENCODED_WAV else ('.mid', '.mp3')
     prepared = skipped = 0
-    reserved = set()
+    reserved = set() if reserved_paths is None else reserved_paths
+    context = ProgressContext(plan)
 
-    def emit(item, completed):
+    def emit(item, song_index, completed):
         if progress:
             progress({'event': 'audio_prepare', 'message': f'Preparing {item.destination}',
                       'completed': completed, 'total': len(tasks), 'decoded': prepared,
-                      'audio_total': len(tasks), 'audio_skipped': skipped})
+                      'audio_total': len(tasks), 'audio_skipped': skipped,
+                      **context.song(item, 'paired', song_index, len(tasks), completed)})
 
     for completed, (item, audio_item, pair) in enumerate(tasks):
         check_cancel(cancel)
         index, _, record = indexed[item.source]
         audio_record = indexed[audio_item.source][2]
-        if item.source in issue_sources:
-            continue
         details = record['playback_prepare'] = {
             'status': 'pending', 'format': audio_output,
             'audio_source': audio_item.original_source or audio_item.source,
@@ -106,7 +117,7 @@ def prepare_playback_copies(plan, folder, original_root, records, manifest, jour
         }
         derivative_indices = []
         journal.append('files', index, record)
-        emit(item, completed)
+        emit(item, completed + 1, completed)
         try:
             sources = {item.source: (item, record), audio_item.source: (audio_item, audio_record)}
             for source_item, source_record in sources.values():
@@ -114,12 +125,12 @@ def prepare_playback_copies(plan, folder, original_root, records, manifest, jour
                     raise ValueError('A required source file was not verified; no playback file was exported.')
             if shutil.disk_usage(folder).free < _audio_working_allowance(audio_item) + _manifest_allowance(plan):
                 raise ValueError('Not enough free space for playback preparation and temporary PCM files.')
-            original_audio = _contained(original_root, audio_item.destination)
+            original_audio = source_paths[audio_item.source]
             with tempfile.TemporaryDirectory(prefix='.playback-', dir=folder) as temporary:
                 temporary = Path(temporary)
                 snapshots = {}
                 for number, (source_item, source_record) in enumerate(sources.values()):
-                    original = _contained(original_root, source_item.destination)
+                    original = source_paths[source_item.source]
                     snapshots[source_item.source] = _snapshot_source(
                         original, temporary / f'source-{number}{original.suffix.lower()}',
                         source_item.size, source_record['sha256'], cancel=cancel,
@@ -152,11 +163,11 @@ def prepare_playback_copies(plan, folder, original_root, records, manifest, jour
                     details['decode'] = decoded_audio.report
                 check_cancel(cancel)
                 for source_item, source_record in sources.values():
-                    if _hash(_contained(original_root, source_item.destination), cancel) != source_record['sha256']:
+                    if _hash(source_paths[source_item.source], cancel) != source_record['sha256']:
                         raise ValueError('Original checksum changed during playback preparation')
 
                 relative_stem = _audio_pair_stem(
-                    folder, root, item.destination, reserved,
+                    folder, root, output_paths[item.source] if output_paths is not None else item.destination, reserved,
                     short_names=(audio_output != ENCODED_WAV and
                                  (generate_yamaha_catalogs or
                                   Path(item.source).parent.as_posix() in cataloged_sources)),
@@ -225,5 +236,5 @@ def prepare_playback_copies(plan, folder, original_root, records, manifest, jour
                 raise CancelledError('Cancelled by user') from None
         finally:
             journal.append('files', index, record)
-            emit(item, completed + 1)
+            emit(item, completed + 1, completed + 1)
     return prepared, skipped, failed

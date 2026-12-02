@@ -82,6 +82,73 @@ def _link(midi, audio, *, cd_id='disc', offsets='-35 -31'):
             'cdtoc': cd_id, 'offsets': offsets}
 
 
+def _invalid_key_mode(path):
+    payload = path.read_bytes()
+    assert payload[14:18] == b'MTrk'
+    event = b'\x00\xff\x59\x02\xfe\xff'
+    length = int.from_bytes(payload[18:22], 'big') + len(event)
+    path.write_bytes(payload[:18] + length.to_bytes(4, 'big') + event + payload[22:])
+
+
+@pytest.mark.parametrize('association', ['same_stem', 'explicit', 'sync_link'])
+def test_nonstandard_key_signature_is_reported_per_midi_without_stopping_other_pairs(tmp_path, association):
+    bad = _midi(tmp_path, 'songs/user/1/Broken.mid')
+    audio = _audio(tmp_path, 'songs/user/1/' + ('Broken.wav' if association == 'same_stem' else 'Backing.wav'))
+    links = []
+    if association == 'explicit':
+        bad.metadata['add_file'] = 'Backing.wav'
+    elif association == 'sync_link':
+        links = [_link(bad, audio)]
+    _invalid_key_mode(tmp_path / bad.source)
+    good = _midi(tmp_path, 'songs/user/2/Good.mid')
+    good_audio = _audio(tmp_path, 'songs/user/2/Good.wav')
+    with pytest.raises(mido.KeySignatureError, match='2 flats and mode 255'):
+        mido.MidiFile(tmp_path / bad.source)
+
+    result = resolve_playback_pairs(_plan(tmp_path, bad, audio, good, good_audio, links=links))
+
+    assert [(pair.midi, pair.audio) for pair in result.pairs] == [(good, good_audio)]
+    issue, = result.issues
+    assert issue.code == 'invalid_midi' and issue.midi_source == bad.original_source
+    assert '2 flats and mode 255' in issue.message
+    assert result.blocked_audio_sources == {audio.source}
+    assert result.paired_audio_sources == {good_audio.source}
+
+
+def test_failed_midi_does_not_block_a_valid_pair_sharing_its_audio(tmp_path):
+    bad = _midi(tmp_path, 'songs/user/1/Broken.mid', add_file='Backing.wav')
+    good = _midi(tmp_path, 'songs/user/1/Good.mid', add_file='Backing.wav')
+    audio = _audio(tmp_path, 'songs/user/1/Backing.wav')
+    _invalid_key_mode(tmp_path / bad.source)
+
+    result = resolve_playback_pairs(_plan(tmp_path, bad, good, audio))
+
+    assert [(pair.midi, pair.audio) for pair in result.pairs] == [(good, audio)]
+    assert result.blocked_audio_sources == result.paired_audio_sources == {audio.source}
+
+
+@pytest.mark.parametrize('failure', ['cancel_during_parse', 'interrupted', 'keyboard', 'system_exit'])
+def test_midi_parser_error_boundary_preserves_cancellation_and_process_exceptions(tmp_path, monkeypatch, failure):
+    from aps_midi_prep_tool_app.markiv_backup import playback
+
+    midi = _midi(tmp_path, 'songs/user/1/Track.mid')
+    audio = _audio(tmp_path, 'songs/user/1/Track.wav')
+    cancel = threading.Event()
+    expected = {'cancel_during_parse': CancelledError, 'interrupted': CancelledError,
+                'keyboard': KeyboardInterrupt, 'system_exit': SystemExit}[failure]
+
+    def fail(*_args):
+        if failure == 'cancel_during_parse':
+            cancel.set()
+            raise mido.KeySignatureError('Malformed key metadata')
+        raise {'interrupted': InterruptedError, 'keyboard': KeyboardInterrupt,
+               'system_exit': SystemExit}[failure]()
+
+    monkeypatch.setattr(playback, '_inspect_sync', fail)
+    with pytest.raises(expected):
+        resolve_playback_pairs(_plan(tmp_path, midi, audio), cancel)
+
+
 def test_cd_track_comes_from_midi_toc_instead_of_album_order(tmp_path):
     midi = _midi(tmp_path, cd_track=3, cd_id='disc', track_number=1)
     wrong = _audio(tmp_path, 'songs/audio/9/track-01.WAV', cd_id='disc', track_number=1)
@@ -445,8 +512,10 @@ def test_missing_catalog_automatically_uses_unique_two_fingerprint_match(fingerp
     assert 'error' in evidence['candidates'][0]
     assert evidence['candidates'][1]['alignment']['head_correlation'] > .98
     assert evidence['candidates'][1]['alignment']['tail_correlation'] > .98
-    assert [event['completed'] for event in progress] == [0, 1, 2]
-    assert all(event['event'] == 'audio_prepare' and event['audio_total'] == 2 for event in progress)
+    candidates = [event for event in progress if 'candidate_index' in event]
+    assert [event['completed'] for event in candidates] == [0, 1, 2]
+    assert all(event['event'] == 'audio_prepare' and event['audio_total'] == 2 for event in candidates)
+    assert progress[-1]['songs_completed'] == progress[-1]['song_total'] == 1
     prepared = prepare_pair(recovered, midi, audio)
     assert prepared.offset_seconds == pytest.approx(.18, abs=.008)
     assert prepared.alignment_details['association_validation'] == evidence

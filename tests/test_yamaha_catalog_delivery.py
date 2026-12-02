@@ -167,28 +167,20 @@ def test_enspire_plain_songs_never_acquire_catalogs(window, tmp_path, image_sour
     assert not list(output.rglob('*.MNG'))
 
 
-@pytest.mark.parametrize('descriptive_names', [False, True])
-def test_enspire_catalog_preservation_is_scoped_to_each_image_folder(window, tmp_path, descriptive_names):
+def test_legacy_catalog_preservation_is_scoped_to_each_image_folder(window, tmp_path):
     _load_nested_catalog_image(window, tmp_path, include_plain=True)
-    _apply(window, 'enspire', 'usb')
-    if descriptive_names:
-        window.pendingFloppyReadLongFilenames = True
-        assert window._apply_pending_floppy_read_long_filenames() == 3
-        assert len(window.pendingImageExportFilenames) == 3
+    _apply(window, 'mark_iv', 'usb')
+    window.settings.setValue('generate_yamaha_catalogs', False)
     payloads = image_catalog_payloads(window)
     _assert_nested_catalogs(payloads, {'A': 'Catalog A', 'B': 'Catalog B'})
     assert len(payloads) == 4
     output = tmp_path / 'export'
     window._export_image_session_files_to_folder(str(output))
-    assert (output / 'PLAIN' / (window.pendingImageExportFilenames['PLAIN/SONG.MID'] if descriptive_names else 'SONG.MID')).is_file()
+    assert (output / 'PLAIN' / 'SONG.MID').is_file()
     assert not list((output / 'PLAIN').glob('*.MNG'))
     for album in ('A', 'B'):
-        if descriptive_names:
-            assert (output / album / window.pendingImageExportFilenames[f'{album}/SONG.MID']).is_file()
-            assert not list((output / album).glob('*.MNG'))
-        else:
-            songs, _title = _read(output / album)
-            assert (output / album / songs[0].filename).is_file()
+        songs, _title = _read(output / album)
+        assert (output / album / songs[0].filename).is_file()
 
 
 @pytest.mark.parametrize('export_name, compatible', [
@@ -196,7 +188,8 @@ def test_enspire_catalog_preservation_is_scoped_to_each_image_folder(window, tmp
 ])
 def test_folder_catalogs_follow_export_names_only_in_the_affected_album(window, tmp_path, export_name, compatible):
     image, original = _load_nested_catalog_image(window, tmp_path)
-    _apply(window, 'enspire', 'usb')
+    _apply(window, 'mark_iv', 'usb')
+    window.settings.setValue('generate_yamaha_catalogs', False)
     window.pendingImageExportFilenames['A/SONG.MID'] = export_name
     output = tmp_path / 'export'
     window._export_image_session_files_to_folder(str(output))
@@ -218,7 +211,8 @@ def test_folder_catalogs_follow_export_names_only_in_the_affected_album(window, 
 
 
 @pytest.mark.parametrize('image_source', [False, True])
-def test_e3_exports_midi_without_source_mng_catalogs(window, tmp_path, image_source):
+@pytest.mark.parametrize('profile', ['e3_850', 'enspire'])
+def test_modern_usb_exports_midi_without_source_mng_catalogs(window, tmp_path, image_source, profile):
     if image_source:
         _load_nested_catalog_image(window, tmp_path)
     else:
@@ -228,8 +222,8 @@ def test_e3_exports_midi_without_source_mng_catalogs(window, tmp_path, image_sou
         catalog.write_bytes(_psong_bytes([('SONG.MID', 'Catalog title')]))
         originals = {path: path.read_bytes() for path in (song, catalog)}
         window._load_regular_files([str(song), str(catalog)], '')
-    _apply(window, 'e3_850', 'usb')
-    # A previous version persisted this as E3's default. It must not re-enable MNG output.
+    _apply(window, profile, 'usb')
+    # A previously saved preference must not re-enable MNG output.
     window.settings.setValue('generate_yamaha_catalogs', True)
     window._refresh_yamaha_catalog_action()
     assert not window.settingsGenerateYamahaCatalogsAction.isEnabled()
@@ -299,12 +293,12 @@ def test_profile_switch_does_not_publish_cached_new_catalogs(window, tmp_path, s
     window.pendingYamahaCatalogPayloads = regular_catalog_payloads(window)
     assert {Path(path).name for path in window.pendingYamahaCatalogPayloads} == {'PSONG.MNG', 'PDISK.MNG'}
     _apply(window, 'enspire', 'usb')
-    assert {Path(path).name for path in regular_catalog_payloads(window)} == ({'PSONG.MNG'} if source_catalog else set())
+    assert regular_catalog_payloads(window) == {}
 
 
 @pytest.mark.parametrize('image_source', [False, True])
 @pytest.mark.parametrize('catalog_name', ['PSONG.MNG', 'PDISK.MNG'])
-@pytest.mark.parametrize('profile', ['mark_ii_xg', 'enspire'])
+@pytest.mark.parametrize('profile', ['mark_ii_xg', 'mark_iv'])
 def test_only_supported_profiles_complete_a_partial_catalog_pair(window, tmp_path, image_source, catalog_name, profile):
     source = tmp_path / 'source'
     source.mkdir()
@@ -322,6 +316,7 @@ def test_only_supported_profiles_complete_a_partial_catalog_pair(window, tmp_pat
     else:
         window._load_regular_files([str(song), str(catalog)], '', prepare_destination=False)
     _apply(window, profile)
+    window.settings.setValue('generate_yamaha_catalogs', profile == 'mark_ii_xg')
     expected = {'PSONG.MNG', 'PDISK.MNG'} if profile == 'mark_ii_xg' else {catalog_name}
     output = tmp_path / 'export'
     if image_source:
@@ -354,7 +349,7 @@ def test_save_creates_catalogs_and_updates_album_even_without_song_edits(window,
     assert _read(tmp_path)[1] == ''
 
 
-@pytest.mark.parametrize('profile', ['mark_ii_xg', 'enspire'])
+@pytest.mark.parametrize('profile', ['mark_ii_xg', 'mark_iv'])
 def test_save_updates_titles_and_renames_in_existing_catalogs_preserving_unlisted_siblings(window, tmp_path, profile):
     song = tmp_path / 'OLD.MID'
     other = tmp_path / 'OTHER.MID'
@@ -380,7 +375,7 @@ def test_save_updates_titles_and_renames_in_existing_catalogs_preserving_unliste
 
 
 @pytest.mark.parametrize('image_source', [False, True])
-@pytest.mark.parametrize('profile', ['mark_ii_xg', 'enspire'])
+@pytest.mark.parametrize('profile', ['mark_ii_xg', 'mark_iv'])
 def test_pianodir_conversion_exports_catalog_titles_and_album(window, tmp_path, image_source, profile):
     source = tmp_path / 'source'
     source.mkdir()

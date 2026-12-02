@@ -318,7 +318,7 @@ def test_preparing_for_selects_output_and_explains_playback_route(tmp_path, qt_a
 @pytest.mark.parametrize("random_suffixes", [False, True])
 @pytest.mark.parametrize("output_format", ["encoded_wav", "midi_mp3"])
 @pytest.mark.parametrize("profile,catalogs,preserve", [
-    ("mark_iii", True, True), ("enspire", False, True), ("midi_export", False, False),
+    ("mark_iii", True, True), ("enspire", False, False), ("e3_850", False, False), ("midi_export", False, False),
 ])
 def test_selected_output_format_is_passed_to_background_preparation(
     dialog, source, tmp_path, monkeypatch, random_suffixes, output_format, profile, catalogs, preserve,
@@ -344,7 +344,7 @@ def test_selected_output_format_is_passed_to_background_preparation(
 
 
 @pytest.mark.parametrize("profile,enabled,preserve", [
-    ("enspire", True, True), ("mark_iii", False, True), ("custom", True, False),
+    ("enspire", True, False), ("e3_850", True, False), ("mark_iii", False, True), ("custom", True, False),
 ])
 def test_preparation_uses_persisted_manual_catalog_setting_and_reads_updates(
         dialog, source, tmp_path, monkeypatch, profile, enabled, preserve):
@@ -368,7 +368,8 @@ def test_preparation_uses_persisted_manual_catalog_setting_and_reads_updates(
         settings.setValue("generate_yamaha_catalogs", not enabled)
         reopened.start_preparation()
         _wait(lambda: not reopened.is_busy)
-        assert [options["generate_yamaha_catalogs"] for options in captured] == [enabled, not enabled]
+        expected = [False, False] if profile in {"enspire", "e3_850"} else [enabled, not enabled]
+        assert [options["generate_yamaha_catalogs"] for options in captured] == expected
         assert all(options["preserve_yamaha_catalogs"] is preserve for options in captured)
     finally:
         if reopened.is_busy:

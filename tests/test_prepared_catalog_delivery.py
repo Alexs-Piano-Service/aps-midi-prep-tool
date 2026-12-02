@@ -43,7 +43,7 @@ def _build(window, monkeypatch, *, carry_catalogs=True, expected_generation=None
         elif window._preparation_profile().key == "enspire":
             assert options["generate_yamaha_catalogs"] is False
         if window._preparation_profile().key == "enspire":
-            assert options["preserve_yamaha_catalogs"] is True
+            assert options["preserve_yamaha_catalogs"] is False
         results.append(emulator_image_builder.build_emulator_disk_images(source, output, **options))
 
     monkeypatch.setattr(window, "_start_emulator_image_build", build)
@@ -62,7 +62,7 @@ def _build(window, monkeypatch, *, carry_catalogs=True, expected_generation=None
     return files
 
 
-@pytest.mark.parametrize("profile_key", ["mark_ii_xg", "enspire"])
+@pytest.mark.parametrize("profile_key", ["mark_ii_xg", "mark_iv"])
 def test_image_delivery_retains_catalog_title_edits_and_opaque_fields_without_rewriting_midi(window, monkeypatch, tmp_path, profile_key):
     source = tmp_path / "album"
     names = ["FIRST.MID", "SECOND.MID", "THIRD.MID"]
@@ -77,7 +77,7 @@ def test_image_delivery_retains_catalog_title_edits_and_opaque_fields_without_re
     original_image = source_image.read_bytes()
     session = FloppyImageSession.load(source_image)
     window._activate_disk_session(session, session.list_entries(), prepare_destination=False)
-    _apply(window, profile_key, "usb" if profile_key == "enspire" else "flashfloppy_img")
+    _apply(window, profile_key, "usb" if profile_key in {"enspire", "mark_iv"} else "flashfloppy_img")
     window._stage_image_title_edit("FIRST.MID", "Catalog edit only")
     window.pendingImageDeletes.add("SECOND.MID")
 
@@ -170,7 +170,7 @@ def test_mixed_album_delivery_keeps_visible_order_catalog_identity_and_ordinary_
 
 
 @pytest.mark.parametrize("image_mode", [False, True])
-@pytest.mark.parametrize("profile_key", ["mark_ii_xg", "enspire"])
+@pytest.mark.parametrize("profile_key", ["mark_ii_xg", "mark_iv"])
 def test_prepared_eseq_conversion_carries_pianodir_and_pending_edits_into_midi_catalogs(window, monkeypatch, tmp_path, image_mode, profile_key):
     source = tmp_path / "ESEQ album"
     _write_eseq_catalog_album(source)
@@ -185,7 +185,7 @@ def test_prepared_eseq_conversion_carries_pianodir_and_pending_edits_into_midi_c
         window._activate_disk_session(session, session.list_entries(), prepare_destination=False)
     else:
         window._load_regular_files([str(source / name) for name in ("FIRST.FIL", "SECOND.FIL")], "", prepare_destination=False)
-    _apply(window, profile_key, "usb" if profile_key == "enspire" else "flashfloppy_img")
+    _apply(window, profile_key, "usb" if profile_key in {"enspire", "mark_iv"} else "flashfloppy_img")
     rows = tuple(window._preparation_song_rows())
     edited_source = rows[0][1]
     edits = window.pendingImageTitleEdits if image_mode else window.pendingEdits
@@ -213,7 +213,7 @@ def test_prepared_plain_midi_with_generation_disabled_does_not_create_catalogs(w
     original = _song("Plain song")
     source.write_bytes(original)
     window._load_regular_files([str(source)], "", prepare_destination=False)
-    _apply(window, profile_key, "usb" if profile_key == "enspire" else "flashfloppy_img")
+    _apply(window, profile_key, "usb" if profile_key in {"enspire", "mark_iv"} else "flashfloppy_img")
     window.settings.setValue(SETTING_GENERATE_YAMAHA_CATALOGS, False)
     window.imagePianodirTitleEdit.setText("A display title is not source metadata")
 
@@ -226,7 +226,7 @@ def test_prepared_plain_midi_with_generation_disabled_does_not_create_catalogs(w
 
 
 @pytest.mark.parametrize("source_catalog", ["PSONG.MNG", "PDISK.MNG"])
-@pytest.mark.parametrize("profile_key", ["enspire", "mark_ii_xg"])
+@pytest.mark.parametrize("profile_key", ["mark_iv", "mark_ii_xg"])
 def test_prepared_generation_disabled_retains_exact_source_catalogs(window, monkeypatch, tmp_path, source_catalog, profile_key):
     source = tmp_path / "album"
     _catalogs(source, ["SONG.MID"])
@@ -237,7 +237,7 @@ def test_prepared_generation_disabled_retains_exact_source_catalogs(window, monk
     original_catalog = (source / source_catalog).read_bytes()
     original_song = song.read_bytes()
     window._load_regular_files([str(song)], '', prepare_destination=False)
-    _apply(window, profile_key, "usb" if profile_key == "enspire" else "flashfloppy_img")
+    _apply(window, profile_key, "usb" if profile_key in {"enspire", "mark_iv"} else "flashfloppy_img")
     window.settings.setValue(SETTING_GENERATE_YAMAHA_CATALOGS, False)
 
     files, = _build(window, monkeypatch, expected_generation=False)
@@ -255,7 +255,7 @@ def test_prepared_generation_disabled_retains_exact_source_catalogs(window, monk
     assert not (source / missing).exists()
 
 
-@pytest.mark.parametrize("profile_key", ["enspire", "midi_export"])
+@pytest.mark.parametrize("profile_key", ["mark_iv", "midi_export"])
 def test_prepared_manual_generation_creates_matching_catalogs_for_other_profiles(window, monkeypatch, tmp_path, profile_key):
     source = tmp_path / "A descriptive song filename.mid"
     original = _song("Manual catalog title")

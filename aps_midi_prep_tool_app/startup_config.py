@@ -56,7 +56,7 @@ BOOLEAN_SETTINGS = frozenset({
     "never_ask_for_review",
     "yamaha_personal_use_notice_shown",
     "yamaha_personal_use_agreed",
-    "markiv_backup_convert_eseq", "markiv_backup_keep_originals",
+    "markiv_backup_archival_mode", "markiv_backup_convert_eseq", "markiv_backup_keep_originals",
 })
 INTEGER_SETTINGS = frozenset({
     "disklavier_wav_balance",

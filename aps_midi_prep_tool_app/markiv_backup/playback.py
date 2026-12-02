@@ -22,6 +22,7 @@ import tempfile
 import mido
 
 from .library import BackupPlan, CancelledError, PlannedFile, check_cancel
+from .progress import ProgressContext
 from ..disklavier_audio import is_pianosmart_message
 from ..midi_playback_validation import validate_playback_smf
 from ..midi_routing import require_single_playback_port
@@ -51,6 +52,7 @@ class PlaybackPairPlan:
     pairs: tuple[PlaybackPair, ...]
     issues: tuple[PlaybackIssue, ...]
     paired_audio_sources: frozenset[str]
+    blocked_audio_sources: frozenset[str] = frozenset()
 
 
 @dataclass(frozen=True)
@@ -170,7 +172,7 @@ def _synchronize_candidate(metadata, candidate, audio_path, cancel, *, work_dir=
 
 
 def resolve_playback_pairs(plan: BackupPlan, cancel=None, *, source_paths=None,
-                           progress=None, work_dir=None) -> PlaybackPairPlan:
+                           progress=None, work_dir=None, excluded_sources=frozenset()) -> PlaybackPairPlan:
     """Resolve candidates without altering files or asserting they are synchronized.
 
     ``paired_audio_sources`` identifies plan source paths claimed by unique
@@ -187,7 +189,7 @@ def resolve_playback_pairs(plan: BackupPlan, cancel=None, *, source_paths=None,
     for temporary PCM and its storage check.
     """
     files = [item for item in plan.files
-             if item.kind not in {'Metadata', 'PianoSoft package'}
+             if item.source not in excluded_sources and item.kind not in {'Metadata', 'PianoSoft package'}
              and PurePosixPath(_original(item)).name.casefold() != 'pianodir.fil'
              and PurePosixPath(_original(item)).parts[:2] != ('songs', 'pspg')]
     by_source = defaultdict(list)
@@ -216,6 +218,7 @@ def resolve_playback_pairs(plan: BackupPlan, cancel=None, *, source_paths=None,
 
     links_by_midi = defaultdict(list)
     issues, seen_issues, pairs = [], set(), []
+    blocked_audio_sources = set()
     audio_tocs = {cd: _relative_cd_toc(cd) for cd, _track in audio_by_cd_track}
     similar_editions = {}
 
@@ -275,8 +278,16 @@ def resolve_playback_pairs(plan: BackupPlan, cancel=None, *, source_paths=None,
                   'The catalog references a MIDI performance absent from this backup; '
                   'the audio was not paired with a substitute.', 'missing_midi')
 
-    for item in midi_items:
+    context = ProgressContext(plan)
+    for song_completed, item in enumerate(midi_items):
         check_cancel(cancel)
+        song_context = context.song(item, 'matching', song_completed + 1,
+                                    len(midi_items), song_completed)
+        if progress:
+            progress({'event': 'audio_prepare',
+                      'message': f'Matching accompaniment for {item.destination}',
+                      'completed': song_completed, 'total': len(midi_items),
+                      'audio_total': len(midi_items), **song_context})
         source = _original(item)
         path = PurePosixPath(source)
         same_stem = list(audio_by_stem.get((str(path.parent), path.stem.casefold()), ()))
@@ -313,11 +324,19 @@ def resolve_playback_pairs(plan: BackupPlan, cancel=None, *, source_paths=None,
                     for message in track):
                 continue  # Audio-only catalog entries can have metadata-only SMF wrappers.
             metadata = parse_sps_midi(data) if has_sync or links or declared_sps else None
-        except (OSError, ValueError, EOFError, KeyError, IndexError, TypeError) as exc:
+        except InterruptedError:
+            raise CancelledError('Cancelled by user') from None
+        except (OSError, ValueError, EOFError, KeyError, IndexError, TypeError, mido.KeySignatureError) as exc:
+            check_cancel(cancel)
             if unassociated and not has_sync:
                 # Standalone MIDI validation and optional E-SEQ conversion
                 # report their own unreadable or unsupported source files.
                 continue
+            # A known accompaniment cannot stand in for the failed MIDI,
+            # even if its audio happens to carry another embedded performance.
+            blocked_audio_sources.update(native)
+            for link in links:
+                blocked_audio_sources.update(audio.source for audio in linked_audio(link))
             issue(source, '', f'Could not validate the MIDI playback metadata: {exc}', 'invalid_midi')
             continue
 
@@ -366,7 +385,9 @@ def resolve_playback_pairs(plan: BackupPlan, cancel=None, *, source_paths=None,
                         progress({'event': 'audio_prepare',
                                   'message': f'Matching accompaniment for {item.destination}',
                                   'completed': completed, 'total': len(to_check),
-                                  'audio_total': len(to_check)})
+                                  'audio_total': len(to_check),
+                                  'candidate_index': completed + 1,
+                                  'candidate_total': len(to_check), **song_context})
                     evidence = {'audio_source': _original(candidate),
                                 'cd_id': candidate.metadata.get('cd_id'),
                                 'track_number': candidate.metadata.get('track_number')}
@@ -394,7 +415,9 @@ def resolve_playback_pairs(plan: BackupPlan, cancel=None, *, source_paths=None,
                     progress({'event': 'audio_prepare',
                               'message': f'Checked accompaniment for {item.destination}',
                               'completed': len(to_check), 'total': len(to_check),
-                              'audio_total': len(to_check)})
+                              'audio_total': len(to_check),
+                              'candidate_index': len(to_check),
+                              'candidate_total': len(to_check), **song_context})
                 if unresolved:
                     details = '; '.join(f"{entry['audio_source']}: {entry['error']}" for entry in unresolved)
                     issue(source, '', 'Could not establish a unique audio companion because some '
@@ -445,7 +468,13 @@ def resolve_playback_pairs(plan: BackupPlan, cancel=None, *, source_paths=None,
         pairs.append(PlaybackPair(item, audio, association, cd_track, tuple(dict(row) for row in links),
                                   association_details))
 
-    return PlaybackPairPlan(tuple(pairs), tuple(issues), frozenset(pair.audio.source for pair in pairs))
+    if progress:
+        progress({'event': 'audio_prepare', 'completed': len(midi_items),
+                  'total': len(midi_items), 'audio_total': len(midi_items),
+                  **context.song(midi_items[-1] if midi_items else None, 'matching',
+                                 len(midi_items), len(midi_items), len(midi_items))})
+    return PlaybackPairPlan(tuple(pairs), tuple(issues), frozenset(pair.audio.source for pair in pairs),
+                            frozenset(blocked_audio_sources))
 
 
 def prepare_pair(pair: PlaybackPair, midi_path, audio_path, *, cancel=None) -> PreparedPair:

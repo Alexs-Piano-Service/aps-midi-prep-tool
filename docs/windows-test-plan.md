@@ -230,7 +230,8 @@ Program Files. Retain asset hashes and package-smoke reports.
   then export with **Save As**. Every song must have a distinct filename and
   retain its own musical content; no song may overwrite another. Repeat with
   E3 and ENSPIRE. Verify catalog-backed titles survive in the MIDI files,
-  E3 output omits MNG catalogs, and any exported MNG records name actual files.
+  both E3 and ENSPIRE output omit MNG catalogs, and older targets' exported
+  MNG records name actual files.
   Long filenames that cannot fit MNG records must not leave incompatible
   catalogs in the output; a destination containing stale catalogs must be
   rejected before any files are written.
@@ -239,8 +240,9 @@ Program Files. Retain asset hashes and package-smoke reports.
   Filenames must use the original disk stems with the required MIDI or FIL
   extension. Undo must restore the descriptive names. Repeat after explicitly
   renaming a song; that chosen name must be retained when compatible.
-- With MIDI songs and valid PDISK/PSONG catalogs loaded, select ENSPIRE and
-  **Name MIDI Files from Song Titles**. Verify the naming prompt's **Do not
+- With MIDI songs and valid PDISK/PSONG catalogs loaded, select **Custom**,
+  enable **Create Missing Yamaha Catalogs**, and select **Name MIDI Files
+  from Song Titles**. Verify the naming prompt's **Do not
   show this dialog again** choice persists only after Yes and is restored by
   **Reset Hidden Dialogs**. Catalog removal must always ask separately.
   Decline removal and check nothing changes; accept, Undo, then repeat and
@@ -249,8 +251,8 @@ Program Files. Retain asset hashes and package-smoke reports.
   long filename edit, including a title edit after catalog removal is staged.
 - Open folders and images with Yamaha catalogs. Verify `PDISK.MNG` and
   `PSONG.MNG` keep those filenames, show Type `DIR`, and have italic status
-  titles. `PIANODIR.FIL` status titles must also be italic. Enable missing
-  catalog generation, edit song/album titles, and Undo: status rows must
+  titles. `PIANODIR.FIL` status titles must also be italic. Select **Custom** and
+  enable missing catalog generation, edit song/album titles, and Undo: status rows must
   follow the save plan without changing the song count or creating files
   before Save.
 - Start with a disposable E-SEQ album containing an album title and catalog

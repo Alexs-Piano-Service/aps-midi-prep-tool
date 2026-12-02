@@ -29,7 +29,7 @@ def _settle_preparation(window):
 def test_removed_catalog_drop_restores_visible_and_saved_catalog(
         window, tmp_path, monkeypatch, filename, image_mode, output_kind):
     originals = _load_album(window, tmp_path, image_mode, catalogs=True)
-    _apply(window, "enspire", "usb")
+    _apply(window, "midi_export", "usb")
     _settle_catalog_refresh(window)
     window.album_subfolder_checkbox.setChecked(False)
     assert window._preparation_layer is not None
@@ -101,7 +101,7 @@ def test_removed_catalog_drop_restores_visible_and_saved_catalog(
 def test_failed_catalog_drop_retains_removal_and_undo_history(
         window, tmp_path, monkeypatch, image_mode, partial_row):
     _load_album(window, tmp_path, image_mode, catalogs=True)
-    _apply(window, "enspire", "usb")
+    _apply(window, "midi_export", "usb")
     _settle_catalog_refresh(window)
     _click_remove(window, "PSONG.MNG")
     signature = window._staged_signature()
@@ -133,7 +133,7 @@ def test_failed_catalog_drop_retains_removal_and_undo_history(
 @pytest.mark.parametrize("image_mode", (False, True), ids=("folder", "image"))
 def test_cancelled_catalog_drop_retains_removal(window, tmp_path, monkeypatch, image_mode):
     _load_album(window, tmp_path, image_mode, catalogs=True)
-    _apply(window, "enspire", "usb")
+    _apply(window, "midi_export", "usb")
     _settle_catalog_refresh(window)
     _click_remove(window, "PSONG.MNG")
     signature = window._staged_signature()

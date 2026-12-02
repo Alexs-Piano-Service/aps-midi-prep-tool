@@ -66,7 +66,7 @@ def test_optional_existing_catalog_x_removal_survives_refresh_undo_and_save_as(
     _settle_catalog_refresh(window)
     names = _export(window, tmp_path / "output", image_mode)
     assert "PSONG.MNG" not in names
-    assert ("PDISK.MNG" in names) is (profile != "e3_850")
+    assert ("PDISK.MNG" in names) is (profile not in {"e3_850", "enspire"})
     assert "SONG.MID" in names
     assert {path: path.read_bytes() for path in originals} == originals
 
@@ -316,7 +316,7 @@ def test_image_song_title_edits_use_embedded_midi_after_only_psong_is_removed(wi
     output = tmp_path / "output"
     names = _export(window, output, True)
     assert "PSONG.MNG" not in names
-    assert "PDISK.MNG" in names
+    assert ("PDISK.MNG" in names) is (profile != "enspire")
     song, = output.rglob("SONG.MID")
     assert main_window.extract_first_title_from_midi(song) == "Edited without PSONG"
     assert {path: path.read_bytes() for path in originals} == originals

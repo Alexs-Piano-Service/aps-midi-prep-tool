@@ -52,24 +52,17 @@ the MIDI catalogs. This applies to Save, folder/ZIP/image exports, emulator disk
 sets, Bulk Extraction, and converted Mark IV backup playback files. Each split
 disk gets a catalog containing only its own songs.
 
-ENSPIRE/DKC-900 preserves and updates existing MIDI catalogs and catalogs
-derived from `PIANODIR.FIL`, but does not create them for songs without source
-catalogs. MIDI playback support alone does not enable new catalog generation.
-If only one MNG file exists, ENSPIRE keeps that file without creating its missing
-companion; a valid `PIANODIR.FIL` conversion may produce both. When descriptive
-filenames are requested, folder exports omit the MNG files for albums whose
-filenames cannot fit their fixed DOS 8.3 fields. Catalog song titles are embedded
-in the exported MIDI files instead. The session retains the source metadata for
-short-name disk/image output.
+ENSPIRE / DKC-900 and E3 / DKC-800 / DKC-850 preparation uses descriptive MIDI
+filenames without `PDISK.MNG` or `PSONG.MNG`, even when the source includes
+them. Catalog creation is disabled for these profiles, including previously
+saved manual overrides. Catalog song titles and PIANODIR playback order are
+still used during preparation. The session retains the source metadata for
+other targets and archival output.
 Exports that omit catalogs require destination folders without existing MNG
 files, so stale catalogs cannot remain beside newly named songs.
 
-E3 / DKC-800 / DKC-850 preparation exports MIDI without MNG catalogs, even when
-the source includes them. Catalog creation is disabled for this profile. Source
-song titles and PIANODIR playback order are still used during preparation.
-
 Use **Settings → Save Options → Create Missing Yamaha Catalogs** to override
-catalog creation manually. The choice is remembered across restarts. Selecting
+catalog creation manually for other targets. The choice is remembered across restarts. Selecting
 a profile applies its default again; **Custom** keeps your current choice.
 Creating catalogs uses DOS 8.3 song filenames. Turning the option off still
 preserves existing catalogs and PIANODIR-derived titles for Yamaha MIDI output.

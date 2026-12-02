@@ -20,7 +20,7 @@ from aps_midi_prep_tool_app.preparation_profile_dialog import PreparationProfile
 from aps_midi_prep_tool_app.preparation_profiles import (
     PIANO_PROFILES, SETTING_PROFILE, SETTING_MEDIUM, SETTING_DISK_FORMAT,
     SETTING_IMAGE_FORMAT, get_preparation_profile, get_preparation_medium,
-    proposed_settings,
+    proposed_settings, generate_yamaha_catalogs_enabled, preserves_yamaha_midi_catalogs,
 )
 
 
@@ -74,6 +74,18 @@ def test_enspire_profile_excludes_eseq_and_floppy_defaults():
     assert settings["long_midi_filenames"] is True
     assert SETTING_DISK_FORMAT not in settings
     assert SETTING_IMAGE_FORMAT not in settings
+
+
+@pytest.mark.parametrize('key', ['e3_850', 'enspire'])
+@pytest.mark.parametrize('manual', [False, True])
+def test_modern_usb_profiles_require_descriptive_names_without_yamaha_catalogs(key, manual):
+    profile = get_preparation_profile(key)
+    settings = _Settings({SETTING_PROFILE: key, 'generate_yamaha_catalogs': manual})
+    defaults = proposed_settings(profile, get_preparation_medium(profile, 'usb'))
+    assert not preserves_yamaha_midi_catalogs(profile)
+    assert not generate_yamaha_catalogs_enabled(settings)
+    assert defaults['long_midi_filenames']
+    assert not defaults['use_dos83_filenames']
 
 
 @pytest.mark.parametrize("key", ("pianodisc_128plus", "pianodisc_228cfx"))

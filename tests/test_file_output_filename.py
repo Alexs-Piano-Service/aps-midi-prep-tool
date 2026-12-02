@@ -10,9 +10,7 @@ from aps_midi_prep_tool_app.eseq_converter import convert_midi_bytes_to_eseq_byt
 from aps_midi_prep_tool_app.dos83_renamer import is_dos83_filename
 from aps_midi_prep_tool_app.eseq_pianodir import PianodirMetadata, PianodirTrackEntry, build_pianodir_bytes
 from aps_midi_prep_tool_app.floppy_image import FloppyImageError
-from aps_midi_prep_tool_app.smart_pianosoft import (
-    parse_smart_pianosoft_disk_title, parse_smart_pianosoft_song_catalog,
-)
+from aps_midi_prep_tool_app.smart_pianosoft import parse_smart_pianosoft_song_catalog
 from aps_midi_prep_tool_app.yamaha_catalog_delivery import image_catalog_payloads
 from aps_midi_prep_tool_app.yamaha_catalogs import yamaha_metadata_from_pianodir_bytes
 from aps_midi_prep_tool_app.preparation_profiles import get_preparation_profile, get_preparation_medium
@@ -175,25 +173,13 @@ def test_floppy_read_naming_option_controls_catalog_backed_folder_export(
     assert window.table.item(row, 3).text() == expected_name
     assert not window.pendingFloppyReadLongFilenames
     assert not window.pendingFloppyReadConvertToMidi
-    # Folder aliases never invalidate catalogs for disk/image delivery.
-    payloads = image_catalog_payloads(window)
-    if profile == "enspire":
-        songs = parse_smart_pianosoft_song_catalog(payloads["PSONG.MNG"])
-        assert songs[0].filename == "SONG.MID"
-    else:
-        assert payloads == {}
+    # Modern USB targets omit management files regardless of filename choice.
+    assert image_catalog_payloads(window) == {}
     output = tmp_path / "yamaha-export"
     exported = window._export_image_session_files_to_folder(str(output))
 
-    keep_catalogs = not long_names and profile == "enspire"
-    assert {Path(path).name for path in exported} == (
-        {expected_name, "PSONG.MNG", "PDISK.MNG"} if keep_catalogs else {expected_name}
-    )
-    if keep_catalogs:
-        songs = parse_smart_pianosoft_song_catalog((output / "PSONG.MNG").read_bytes())
-        assert [(song.filename, song.title) for song in songs] == [(expected_name, "Automatic preparation")]
-        assert (output / songs[0].filename).is_file()
-        assert parse_smart_pianosoft_disk_title((output / "PDISK.MNG").read_bytes()) == "Imported album"
+    assert {Path(path).name for path in exported} == {expected_name}
+    assert main_window.extract_first_title_from_midi(output / expected_name) == 'Automatic preparation'
     assert _digest(source_image) == original_digest
 
 

@@ -51,7 +51,7 @@ def test_malformed_pianodir_does_not_create_song_metadata(tmp_path, payload):
         yamaha_metadata_from_pianodir_bytes(payload)
 
 
-@pytest.mark.parametrize("profile_key", ["mark_ii_xg", "enspire"])
+@pytest.mark.parametrize("profile_key", ["mark_ii_xg", "mark_iv"])
 def test_nested_image_pianodir_titles_follow_their_source_folder(window, tmp_path, profile_key):
     from aps_midi_prep_tool_app import floppy_image
     from aps_midi_prep_tool_app.smart_pianosoft import (
@@ -82,7 +82,7 @@ def test_nested_image_pianodir_titles_follow_their_source_folder(window, tmp_pat
     window._activate_disk_session(session, session.list_entries(), prepare_destination=False)
     assert window.imageFileInfo['A/FIRST.FIL']['title'] == 'A song 1'
     assert window.imageFileInfo['B/FIRST.FIL']['title'] == 'B song 1'
-    _apply(window, profile_key, 'usb' if profile_key == 'enspire' else 'flashfloppy_img')
+    _apply(window, profile_key, 'usb' if profile_key == 'mark_iv' else 'flashfloppy_img')
     window.pendingImageTitleEdits['B/FIRST.FIL'] = 'Edited B song'
     payloads = image_catalog_payloads(window)
     for album in ('A', 'B'):

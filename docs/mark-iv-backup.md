@@ -4,16 +4,20 @@
 
 Use **Utilities → Back Up Mark IV Music...** to back up a Disklavier Mark IV
 music drive or prepare playback files from an existing APS Mark IV backup.
-Choose paired MIDI + MP3 for ENSPIRE USB playback or encoded WAV for a compatible
-audio playback route. APS can use separately stored MIDI and accompaniment,
+By default, APS prepares one folder per album for USB playback, with matching
+MIDI and MP3 files together. Enable **Archival Mode (keep all files)** to retain
+the full archive layout and choose paired MIDI + MP3 or encoded WAV playback
+output. APS can use separately stored MIDI and accompaniment,
 including Smart PianoSoft songs, as well as recoverable Yamaha-encoded audio.
 Pairing runs automatically during playback preparation for both drives and
 existing APS backups; no separate pairing step is needed.
 
-A drive backup copies and verifies the originals into named album folders.
-Preparing an existing backup reads those originals and writes a separate
-playback folder, without copying the entire archive again. An optional step
-also converts supported legacy E-SEQ songs to MIDI.
+USB playback mode includes prepared songs, converts supported legacy E-SEQ
+performances to MIDI, and excludes diagnostics and other original assets.
+Archival Mode copies and verifies the originals from a drive into named album
+folders and optionally converts E-SEQ songs. Preparing an existing backup reads
+its verified originals and writes separate playback output, without copying the
+entire archive again. Both modes leave the source unchanged.
 
 ## Before you start
 
@@ -50,6 +54,30 @@ backup paths, and supporting files. Drag the divider above **Details** to
 resize it relative to the album list. Selecting an album shows its details;
 the operation uses the scanned library.
 
+## Choose USB playback or Archival Mode
+
+**Archival Mode (keep all files)** is off by default. APS remembers this choice.
+When **Preparing for** is **ENSPIRE / DKC-900**, Archival Mode is off and disabled;
+this target always uses the USB playback layout. The saved archival preference
+is retained for other targets.
+
+| Mode | Folder layout and contents |
+| --- | --- |
+| **USB playback** (Archival Mode off) | One folder per album directly inside a new `MarkIV-Prepared-...` output folder. Matching MIDI + MP3, standalone MIDI, and converted E-SEQ performances share the album folder. There are no collection or format wrapper folders. Diagnostics from `songs/diag`, unprepared originals, and supporting archive assets are excluded. |
+| **Archival Mode** | Keeps verified originals and the existing collection/album structure, with separate playback trees such as **Paired MIDI and MP3**, **Encoded WAV**, and **MIDI**. A drive backup retains supporting files and diagnostics too. An existing archive remains intact at its source location. |
+
+USB playback mode selects **Paired MIDI + MP3** and converts supported E-SEQ
+songs automatically. The playback-format and conversion controls are disabled
+in this mode. In Archival Mode, these controls become available and restore
+their archive choices.
+
+Some drives mirror the same factory albums under both Demo and PianoSoft.
+USB preparation consolidates these only when the complete verified file sets
+and playback metadata match. One playback folder is written, and the manifest
+retains both source locations and checksums. Albums with different songs,
+accompaniment, or playback settings stay separate. Archival Mode retains both
+copies.
+
 ## Choose the playback format and start
 
 | Playback format | Result |
@@ -59,52 +87,63 @@ the operation uses the scanned library.
 
 1. Select an **Output destination** outside the source. For a mounted music
    drive, use a separate destination filesystem.
-2. Choose **Playback format**. ENSPIRE / DKC-900 selects paired MIDI + MP3 by
-   default; other targets select
-   encoded WAV. The default is refreshed whenever the utility opens, and you
-   can change it for this operation.
-3. Optionally select **Also convert legacy E-SEQ files to MIDI**. This is off
-   by default, and APS remembers the choice. For a drive backup,
-   **Keep the verified originals and save MIDI copies alongside them** becomes
-   available when conversion is on and is checked by default. Uncheck it to
-   keep only the MIDI version of successfully converted E-SEQ songs in the
-   new backup. Preparing an existing backup always leaves its originals in
-   place, so that retention control is hidden.
-4. Choose **Back up music** for a drive/data folder, or **Prepare playback files**
-   after scanning an existing backup. Progress covers verification and playback
+2. Leave **Archival Mode** off for USB playback, or enable it to retain the
+   complete archive layout. In Archival Mode, choose **Playback format**;
+   its default follows **Preparing for** whenever the utility opens.
+3. In Archival Mode, optionally select **Also convert legacy E-SEQ files to
+   MIDI**. This archive choice is off by default and is remembered. All originals
+   are retained, including E-SEQ files that have MIDI copies. USB playback mode
+   always converts supported E-SEQ songs and leaves their originals at the source.
+4. Choose **Prepare playback files** for USB playback or an existing backup.
+   In Archival Mode with a drive/data folder, choose **Back up music** instead.
+   Progress covers verification and playback
    preparation, plus copying when making a new archive. Check the result and
    **View report...** for unavailable companions or other failures. Use
    **Open output folder** to view the files.
 
-Drive backups create a new, uniquely named `MarkIV-Backup-...` folder in the
-destination. Existing backups are kept. By default, its album folders contain
-original-format music with unchanged file contents, including audio and
-supporting assets. Portable filenames and suffixes handle names that would
-otherwise collide.
+Progress names the current stage, album, and song. **Song X of Y in this stage**
+counts across the songs in that stage, including failed or skipped attempts.
+Accompaniment searches show a separate recording count for the current song;
+that count is not the number of songs exported. Copying and source verification
+use file counts, since those stages also include supporting files.
 
-Preparing an existing backup creates **`MarkIV-Prepared-...`** instead. It
-contains playback output, optional E-SEQ-to-MIDI copies, and a manifest recording
-the verified source files. It does not duplicate or modify the original archive.
+In Archival Mode, drive backups create a new, uniquely named `MarkIV-Backup-...`
+folder in the destination. Its album folders contain original-format music
+with unchanged file contents, including audio and supporting assets. Portable
+filenames and suffixes handle names that would otherwise collide.
+
+USB playback mode creates **`MarkIV-Prepared-...`** for either source type.
+Preparing an existing backup also uses this name in Archival Mode. The new
+folder contains playback output, E-SEQ-to-MIDI copies when enabled, and a
+manifest recording the verified source files. It does not duplicate or modify
+the original archive. Every operation creates a separate output folder and
+preserves earlier results.
 
 Turn off **Settings → Save Options → Add Random Suffixes to Output Names**
 to keep the backup folder's timestamp without a random suffix. If that name
 already exists, APS adds `(2)`, `(3)`, and so on, preserving previous backups.
 
-Protected PianoSoft packages and supporting assets are retained as originals;
-the conversion option does not unlock protected packages. Source files are
-always unchanged.
+Archival Mode retains protected PianoSoft packages and supporting assets as
+originals. USB playback mode omits them. Neither mode unlocks protected packages.
+Source files are always unchanged.
 The archive is a music backup; it does not restore a piano or create a bootable
 drive clone.
 
 ## Check the result or verify it later
 
-APS checks copied originals with SHA-256 checksums, fingerprints of their file
-contents. When preparing an existing backup, it verifies the source files
+APS checks archived originals with SHA-256 checksums, fingerprints of their file
+contents. USB preparation records the verified sources without copying a second
+archive. When preparing an existing backup, it verifies the source files
 against the archive's recorded checksums. Generated playback files and Yamaha
 catalogs receive their own checksums.
 `manifest.json` records original and destination paths, recovered metadata,
 checksums, pairing evidence, timing validation, generated files, and any errors.
-`README.txt` summarizes the result.
+`README.txt` summarizes the files actually included, with separate song and
+playback-file counts. Incomplete results list each reported problem by album
+and song where available; cancelled results explain that preparation stopped.
+These owner-facing notes omit local source locations. A successful file check
+does not mean every song could be prepared; the README keeps that distinction
+visible even when all included files verify correctly.
 
 To check an existing backup:
 
@@ -117,8 +156,9 @@ To check an existing backup:
 Verification checks retained originals, converted MIDI files, both files of
 each generated MIDI/MP3 pair, encoded WAVs, and generated `PDISK.MNG` and
 `PSONG.MNG` files against the manifest. It checks recorded completion status, file sizes, and
-checksums. When an E-SEQ backup copy was intentionally removed, verification
-checks its recorded MIDI replacement. A prepared export can be verified without
+checksums. For older backups where an E-SEQ copy was intentionally removed,
+verification checks its recorded MIDI replacement. A prepared export can be
+verified without
 the original archive: verification checks its output files, while the manifest
 retains the checksums and locations of the source files verified during preparation.
 Checksums confirm file integrity; audition converted songs to assess their
@@ -138,6 +178,13 @@ unfinished work; an `.incomplete` marker identifies an unfinished result.
 Verification continues to report that incomplete status. Starting another
 operation creates a new folder.
 
+An unreadable MIDI song or unsupported key-signature metadata is reported with
+its source path and skipped, while other songs continue. The result remains
+incomplete so the skipped songs are visible in **View report...** and the
+manifest. APS does not guess a replacement key or modify the source MIDI.
+Missing or unreadable source files and catalogs are also reported individually
+without preventing other songs from being prepared.
+
 Keep `manifest.json` and `manifest.journal.jsonl` together if a journal remains
 after interruption. **Verify backup...** uses both to check the saved progress;
 it still reports an unfinished result as incomplete.
@@ -149,9 +196,11 @@ it still reports an unfinished result as incomplete.
 Album and song names come from available Mark IV catalog information, folder
 indexes, and song metadata. When names cannot be recovered, APS uses the
 original folder or filename. Warnings identify missing or unreadable metadata.
-Folder catalogs, including `PIANODIR.FIL`, `PDISK.MNG`, and `PSONG.MNG`, remain
-unchanged in the archived album folders. Database evidence and catalog schemas
-are retained under `_metadata/original/`.
+In Archival Mode, folder catalogs, including `PIANODIR.FIL`, `PDISK.MNG`, and
+`PSONG.MNG`, remain unchanged in the archived album folders. Database evidence
+and catalog schemas are retained under `_metadata/original/`. USB playback
+mode uses this information to prepare songs and any supported playback catalogs,
+without copying original catalog files or the `_metadata/` archive tree.
 
 Valid `PIANODIR.FIL` files supply E-SEQ album titles, song titles, and playback
 order. Available Mark IV database labels take precedence over folder metadata.
@@ -160,19 +209,20 @@ APS reads the saved catalog directly. Catalog decoding supports the inspected
 Mark IV PostgreSQL 7.3 format. Other catalog layouts use available folder indexes
 and filenames.
 
-### Optional MIDI conversion
+### MIDI conversion
 
-When conversion is selected, APS converts supported E-SEQ files from verified
-originals. A drive backup uses its newly copied files; preparation from an
-existing backup reads its verified files in place. Each successful conversion
-creates a verified `.mid` file in the new output folder. If **Keep the verified
-originals** is unchecked, APS removes the backed-up E-SEQ copy only
-after its MIDI file has been saved and verified. Failed or cancelled conversions
-keep their originals. This retention choice applies only to the new drive
-backup; an existing archive is always kept unchanged.
+USB playback mode converts supported E-SEQ performances automatically and puts
+their verified `.mid` files in the same album folders as the other prepared
+songs. It does not copy the E-SEQ originals to the USB output.
 
-When **Preparing for** selects a compatible Yamaha MIDI target—DSR1, Mark II XG,
-Mark III, Mark IV / PRO, or E3 / DKC-800 / DKC-850—the converted
+In Archival Mode, conversion is optional. A drive backup converts its newly
+copied, verified E-SEQ files; preparation from an existing backup reads its
+verified files in place. Each successful conversion creates a verified `.mid`
+file in the new output folder, while all originals are retained. The source
+drive or archive stays unchanged in both modes.
+
+In Archival Mode, when **Preparing for** selects a compatible Yamaha MIDI
+target—DSR1, Mark II XG, Mark III, or Mark IV / PRO—the converted
 files go into **Yamaha MIDI**, with collection and album subfolders. A numbered
 folder variant is used if necessary. Each playback folder receives `PDISK.MNG`
 for its album title and `PSONG.MNG` for song titles and order. Titles recovered
@@ -181,35 +231,35 @@ MNG templates retain their other record fields; the archived catalogs remain
 unchanged. When preparing an existing backup, APS matches these records using
 the original drive filenames, even if the backup renamed the archived files.
 
-For ENSPIRE / DKC-900, this cataloged playback tree is used only for albums
-with existing MIDI catalogs or `PIANODIR.FIL`. Existing catalogs are updated,
-and PIANODIR titles are converted; uncataloged albums do not acquire catalogs.
-Their converted MIDI files use the same album organization as the archived songs.
+ENSPIRE / DKC-900 and E3 / DKC-850 playback output uses descriptive filenames
+and omits `PDISK.MNG` and `PSONG.MNG`, even when those catalogs exist in the
+source. Their metadata still supplies album and song names. Converted MIDI
+stays directly in the prepared USB album folder alongside its other songs.
 
 Cataloged MIDI files use unique DOS 8.3 names, such as `SONG.mid` and
 `SONG~2.mid`, and the song catalog names the actual output files. This playback
-tree contains the converted songs; existing MIDI originals remain in the
-archive. For other preparation profiles, converted MIDI files use the archive’s
-album organization, and filename collisions receive numbered suffixes. When
+tree in Archival Mode contains the converted songs; existing MIDI originals
+remain in the archive. For other archival preparation profiles, converted MIDI
+files use the archive’s album organization, and filename collisions receive numbered suffixes. When
 preparing an existing backup, these copies are written under the new
 `MarkIV-Prepared-...` folder.
 
 Eligible E-SEQ tracks show a conversion note in the album details when
-conversion is enabled. The note follows the retention choice; ordinary MIDI,
+conversion is enabled. The note follows the output mode; ordinary MIDI,
 audio, and protected packages do not receive an E-SEQ conversion note.
 
 ### Free-space checks
 
-Before copying, APS checks free space for originals, the manifest, and optional
-MIDI copies. Its conservative conversion allowance is eight times the eligible
-E-SEQ byte count plus at least 64 KiB per song for metadata and allocation.
-This allowance also applies when originals will be removed, since both versions
-coexist until each MIDI copy is verified. APS rechecks space before converting
-each song and before writing its actual MIDI output. If another program fills
+In Archival Mode, before copying, APS checks free space for originals, the
+manifest, and optional MIDI copies. Its conservative conversion allowance is
+eight times the eligible E-SEQ byte count plus at least 64 KiB per song for
+metadata and allocation. APS rechecks space before converting each song and
+before writing its actual MIDI output. If another program fills
 the destination meanwhile, failed conversions retain their verified originals.
 
 Playback preparation also reserves space for output and temporary PCM audio.
-Preparing an existing backup does not reserve space for a second archive copy.
+USB playback mode and preparation from an existing backup do not reserve space
+for a second archive copy.
 MP3 files can expand considerably while decoding. Audio staging and
 publication recovery copies stay on the destination drive. PCM staging files
 are removed when each song finishes or stops; recovery copies are retained
@@ -270,7 +320,8 @@ exported as MIDI + MP3; new encoded WAVs mix the music to mono to leave a channe
 for piano control.
 
 An audio file with neither a valid control stream nor an available associated
-MIDI performance is skipped. Its original remains in the archive. A skipped
+MIDI performance is skipped. Its original remains at the source and is retained
+in a new backup when Archival Mode is enabled. A skipped
 ordinary WAV is therefore not evidence that its corresponding piano recording
 was lost; check the pairing report for a separately stored or missing MIDI.
 
@@ -297,23 +348,31 @@ music is used.
 
 ### Where playback files go
 
-Prepared songs keep their collection and album organization under **Paired MIDI
+USB playback mode places each album directly inside `MarkIV-Prepared-...`.
+Matching MIDI/MP3 pairs, standalone MIDI performances, and converted E-SEQ songs
+share that album folder. No **Paired MIDI and MP3**, **MIDI**, **Yamaha MIDI**,
+or collection wrapper folders are created. Duplicate album names receive unique
+suffixes, so albums from different collections are kept separate. Diagnostics
+under `songs/diag` are excluded from this playback output.
+
+Archival Mode keeps the collection and album organization under **Paired MIDI
 and MP3** or **Encoded WAV**. A numbered folder variant is used when necessary.
 Each MIDI/MP3 pair has matching filenames, such as `01 - Song.mid` and
 `01 - Song.mp3`. Duplicate names receive the same suffix on both files.
 
-Standalone MIDI performances are copied byte for byte into a separate **MIDI**
-tree with the same album organization, for either playback format. These copies
+In Archival Mode, standalone MIDI performances are copied byte for byte into a
+separate **MIDI** tree with the same album organization, for either playback
+format. USB playback mode puts these copies alongside the album's other prepared
+songs. These copies
 are checksum-verified and included in the prepared-song count. Catalog wrappers
 and MIDI files containing no played notes are omitted. A MIDI whose required
 accompaniment is missing remains in the pairing report rather than being
 presented as a complete standalone performance.
 
-Compatible Yamaha MIDI profiles use DOS 8.3 names and album/song catalogs beside
-paired output and standalone MIDI. ENSPIRE carries existing MNG or PIANODIR-derived catalogs;
-uncataloged albums retain descriptive names. Keep each pair and any catalogs
-together when copying its album folder to an ENSPIRE USB stick. Keep the source
-backup separately.
+Older Yamaha MIDI profiles use DOS 8.3 names and album/song catalogs beside
+paired output and standalone MIDI. ENSPIRE / DKC-900 and E3 / DKC-850 use
+descriptive names without MNG catalogs. Keep each MIDI/MP3 pair together when
+copying its album folder to a USB stick. Keep the source backup separately.
 
 The manifest records pairing evidence, alignment checks, decoder measurements
 where applicable, and checksums for the generated files. The result counts
@@ -338,7 +397,9 @@ write is ignored.
 
 ## Preset these choices for a deployment
 
-Source, destination, last backup folder, and the conversion and retention choices can be
-preset for deployments using the [startup configuration](startup-configuration.md).
-The playback-format default follows the current **Preparing for** profile each
-time the dialog opens; a manual format choice applies to that dialog session.
+Source, destination, last backup folder, Archival Mode, and the archive conversion
+choice can be preset for deployments using the [startup configuration](startup-configuration.md).
+Set `markiv_backup_archival_mode` to `true` for Archival Mode or `false` for USB
+playback (the default). ENSPIRE / DKC-900 always uses USB playback mode. The
+archival playback-format default follows the current **Preparing for** profile
+each time the dialog opens; a manual format choice applies to that dialog session.

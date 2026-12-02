@@ -11,7 +11,7 @@ from PySide6.QtWidgets import (
     QSizePolicy, QSplitter, QTreeWidget, QTreeWidgetItem, QVBoxLayout, QWidget,
 )
 
-from .audio_preparation import AUDIO_OUTPUT_FORMATS, audio_playback_note_key, default_audio_output
+from .audio_preparation import AUDIO_OUTPUT_FORMATS, MIDI_MP3, audio_playback_note_key, default_audio_output
 from .icon_utils import apply_window_icon
 from .helpers.output_names import random_output_suffixes_enabled
 from .markiv_backup.backup import run_backup, verify_backup
@@ -30,6 +30,7 @@ SETTING_SOURCE = "markiv_backup_source"
 SETTING_OUTPUT = "markiv_backup_output"
 SETTING_CONVERT = "markiv_backup_convert_eseq"
 SETTING_KEEP_ORIGINALS = "markiv_backup_keep_originals"
+SETTING_ARCHIVAL = "markiv_backup_archival_mode"
 SETTING_LAST_FOLDER = "markiv_backup_last_folder"
 
 
@@ -50,7 +51,7 @@ class MarkIVBackupWorker(QThread):
     def __init__(self, operation, *, source="", target="", plan=None,
                  convert_eseq=False, keep_originals=True, random_suffixes=True,
                  split_audio=False, audio_output=None, generate_yamaha_catalogs=False,
-                 preserve_yamaha_catalogs=False, parent=None):
+                 preserve_yamaha_catalogs=False, archival_mode=True, parent=None):
         super().__init__(parent)
         self.operation = operation
         self.source = source
@@ -63,6 +64,7 @@ class MarkIVBackupWorker(QThread):
         self.audio_output = audio_output
         self.generate_yamaha_catalogs = generate_yamaha_catalogs
         self.preserve_yamaha_catalogs = preserve_yamaha_catalogs
+        self.archival_mode = archival_mode
         self._cancel = threading.Event()
 
     def cancel(self):
@@ -85,7 +87,8 @@ class MarkIVBackupWorker(QThread):
                                     split_audio=self.split_audio,
                                     audio_output=self.audio_output,
                                     generate_yamaha_catalogs=self.generate_yamaha_catalogs,
-                                    preserve_yamaha_catalogs=self.preserve_yamaha_catalogs)
+                                    preserve_yamaha_catalogs=self.preserve_yamaha_catalogs,
+                                    archival_mode=self.archival_mode)
             elif self.operation == "verify":
                 result = verify_backup(Path(self.target),
                                        progress=self.progressChanged.emit, cancel=self._cancel)
@@ -116,8 +119,7 @@ class MarkIVBackupDialog(QDialog):
         self._closing = False
         self._cancelling = False
         self._operation = ""
-        saved_folder = str(settings.value(SETTING_LAST_FOLDER, "") or "")
-        self.result_folder = Path(saved_folder) if saved_folder else None
+        self.result_folder = None
         self.setWindowTitle(self._t("markiv.title"))
         self.resize(850, 690)
         layout = QVBoxLayout(self)
@@ -155,6 +157,8 @@ class MarkIVBackupDialog(QDialog):
         destination_row.addWidget(self.destination_browse)
         form.addRow(self._t("markiv.destination"), destination_row)
         self.profile = get_preparation_profile(settings.value(SETTING_PROFILE, "unsure"))
+        self._archive_audio_output = default_audio_output(self.profile.key)
+        self._archive_convert_eseq = settings.value(SETTING_CONVERT, False, type=bool)
         self.format_combo = QComboBox()
         self.format_combo.setObjectName("markivBackupOutputFormat")
         self.format_combo.setSizeAdjustPolicy(QComboBox.AdjustToContents)
@@ -169,20 +173,18 @@ class MarkIVBackupDialog(QDialog):
         self.playback_note = self._label("markiv.playback_note")
         self.playback_note.setToolTip(self._t("markiv.solo_note"))
         layout.addWidget(self.playback_note)
-        self._update_format_help()
+
+        self.archival_checkbox = QCheckBox(self._t("markiv.archival_mode"))
+        self.archival_checkbox.setObjectName("markivBackupArchivalMode")
+        self.archival_checkbox.setChecked(
+            self.profile.key != "enspire" and settings.value(SETTING_ARCHIVAL, False, type=bool)
+        )
+        layout.addWidget(self.archival_checkbox)
 
         self.convert_checkbox = QCheckBox(self._t("markiv.convert"))
         self.convert_checkbox.setObjectName("markivBackupConvertEseq")
-        self.convert_checkbox.setChecked(settings.value(SETTING_CONVERT, False, type=bool))
+        self.convert_checkbox.setChecked(self._archive_convert_eseq)
         layout.addWidget(self.convert_checkbox)
-        self.keep_originals_checkbox = QCheckBox(self._t("markiv.conversion_note"))
-        self.keep_originals_checkbox.setObjectName("markivBackupKeepOriginals")
-        self.keep_originals_checkbox.setChecked(settings.value(SETTING_KEEP_ORIGINALS, True, type=bool))
-        self.keep_originals_checkbox.setToolTip(self._t("markiv.keep_originals_tooltip"))
-        keep_row = QHBoxLayout()
-        keep_row.addSpacing(20)
-        keep_row.addWidget(self.keep_originals_checkbox)
-        layout.addLayout(keep_row)
 
         preview_row = QHBoxLayout()
         self.summary_label = self._label("markiv.ready")
@@ -229,7 +231,10 @@ class MarkIVBackupDialog(QDialog):
         self.status_label.setWordWrap(True)
         self.status_label.setTextFormat(Qt.PlainText)
         self.progress_label = QLabel()
-        self.result_label = QLabel(saved_folder)
+        self.progress_label.setWordWrap(True)
+        self.progress_label.setTextFormat(Qt.PlainText)
+        self.progress_label.setTextInteractionFlags(Qt.TextSelectableByMouse)
+        self.result_label = QLabel()
         self.result_label.setWordWrap(True)
         self.result_label.setTextFormat(Qt.PlainText)
         self.result_label.setTextInteractionFlags(Qt.TextSelectableByMouse)
@@ -257,11 +262,11 @@ class MarkIVBackupDialog(QDialog):
         for button in self.findChildren(QPushButton):
             button.setAutoDefault(False)
         self.source_combo.editTextChanged.connect(self._source_changed)
-        self.destination_edit.textChanged.connect(self._update_buttons)
-        self.format_combo.currentIndexChanged.connect(self._update_format_help)
-        self.convert_checkbox.toggled.connect(self._update_buttons)
+        self.destination_edit.textChanged.connect(self._destination_changed)
+        self.archival_checkbox.toggled.connect(self._update_mode)
+        self.format_combo.currentIndexChanged.connect(self._format_changed)
+        self.convert_checkbox.toggled.connect(self._conversion_changed)
         self.convert_checkbox.toggled.connect(self._show_details)
-        self.keep_originals_checkbox.toggled.connect(self._show_details)
         self.album_table.currentItemChanged.connect(self._show_details)
         self.album_table.itemDoubleClicked.connect(self._open_album_details)
         self.report_button.clicked.connect(self._open_report)
@@ -275,7 +280,7 @@ class MarkIVBackupDialog(QDialog):
         self.cancel_button.clicked.connect(self.cancel_operation)
         self.close_button.clicked.connect(self.reject)
         self._set_report([])
-        self._update_buttons()
+        self._update_mode()
         if refresh_on_open:
             QTimer.singleShot(0, self.refresh_drives)
 
@@ -292,9 +297,47 @@ class MarkIVBackupDialog(QDialog):
         return label
 
     def _update_format_help(self, *_args):
-        note = self._t("sps." + audio_playback_note_key(self.profile.key, self.format_combo.currentData()))
+        profile_key = self.profile.key if self.archival_mode else "enspire"
+        note = self._t("sps." + audio_playback_note_key(profile_key, self.format_combo.currentData()))
         self.format_combo.setToolTip(note)
         self.format_combo.setAccessibleDescription(note)
+
+    @property
+    def archival_mode(self):
+        return (self.archival_checkbox.isChecked()
+                and get_preparation_profile(self.settings.value(SETTING_PROFILE, "unsure")).key != "enspire")
+
+    def _update_mode(self, *_args):
+        self.profile = get_preparation_profile(self.settings.value(SETTING_PROFILE, "unsure"))
+        if self.profile.key == "enspire":
+            self.archival_checkbox.blockSignals(True)
+            self.archival_checkbox.setChecked(False)
+            self.archival_checkbox.blockSignals(False)
+        archival = self.archival_mode
+        self.archival_checkbox.setToolTip(self._t(
+            "markiv.archival_unavailable" if self.profile.key == "enspire" else "markiv.archival_note"
+        ))
+        self.convert_checkbox.blockSignals(True)
+        self.convert_checkbox.setChecked(self._archive_convert_eseq if archival else True)
+        self.convert_checkbox.blockSignals(False)
+        self.format_combo.blockSignals(True)
+        self.format_combo.setCurrentIndex(self.format_combo.findData(
+            self._archive_audio_output if archival else MIDI_MP3
+        ))
+        self.format_combo.blockSignals(False)
+        self.playback_note.setText(self._t("markiv.playback_note" if archival else "markiv.usb_note"))
+        self._update_format_help()
+        self._update_buttons()
+        self._show_details()
+
+    def _format_changed(self, *_args):
+        if self.archival_mode:
+            self._archive_audio_output = self.format_combo.currentData()
+        self._update_format_help()
+
+    def _conversion_changed(self, checked):
+        if self.archival_mode:
+            self._archive_convert_eseq = checked
 
     @property
     def is_busy(self):
@@ -305,20 +348,34 @@ class MarkIVBackupDialog(QDialog):
     def _save_settings(self):
         self.settings.setValue(SETTING_SOURCE, self.source_combo.currentText().strip())
         self.settings.setValue(SETTING_OUTPUT, self.destination_edit.text().strip())
-        self.settings.setValue(SETTING_CONVERT, self.convert_checkbox.isChecked())
-        self.settings.setValue(SETTING_KEEP_ORIGINALS, self.keep_originals_checkbox.isChecked())
+        self.settings.setValue(SETTING_CONVERT, self._archive_convert_eseq)
+        if self.profile.key != "enspire":
+            self.settings.setValue(SETTING_ARCHIVAL, self.archival_checkbox.isChecked())
         if self.result_folder is not None:
             self.settings.setValue(SETTING_LAST_FOLDER, str(self.result_folder))
 
     def _source_changed(self, _text=None):
         self.plan = None
-        self._set_report([])
+        self._clear_result()
         self.album_table.clear()
         self.summary_label.setText(self._t("markiv.ready"))
         if not self.is_busy:
-            self.status_label.clear()
             self.details.clear()
         self._update_buttons()
+
+    def _destination_changed(self, _text=None):
+        self._clear_result()
+        self._update_buttons()
+
+    def _clear_result(self):
+        # Saved history is only a picker hint, never the result of a new job.
+        self.result_folder = None
+        self.result_label.clear()
+        self.status_label.clear()
+        self.progress_label.clear()
+        self.progress_bar.setRange(0, 1000)
+        self.progress_bar.setValue(0)
+        self._set_report(self.plan.warnings if self.plan is not None else [])
 
     def _show_details(self, *_args):
         self.details.setPlainText(self._album_text(self.album_table.currentItem()))
@@ -331,10 +388,9 @@ class MarkIVBackupDialog(QDialog):
                     f"{self._t('markiv.files')}: {album.file_count} · {_format_size(album.total_bytes)}"]
         sections.extend(self._metadata_lines(album.metadata, expanded=expanded))
         if expanded:
-            sections.extend([
-                f"{self._t('markiv.source_path')}: {self.plan.source / album.source}",
-                f"{self._t('markiv.backup_path')}: {album.destination}",
-            ])
+            sections.append(f"{self._t('markiv.source_path')}: {self.plan.source / album.source}")
+            if self.archival_mode:
+                sections.append(f"{self._t('markiv.backup_path')}: {album.destination}")
         folder = Path(album.destination)
         files = [file for file in self.plan.files
                  if album.destination and folder in Path(file.destination).parents]
@@ -356,15 +412,13 @@ class MarkIVBackupDialog(QDialog):
             kind = "E-SEQ" if file.convertible_eseq else file.kind
             lines = [f"{prefix}{title} · {self.lt(kind)} · {_format_size(file.size)}"]
             if self.convert_checkbox.isChecked() and file.convertible_eseq:
-                keep_originals = self.keep_originals_checkbox.isChecked() or getattr(self.plan, "source_backup", False)
-                key = "markiv.will_convert_keep" if keep_originals else "markiv.will_convert_replace"
+                key = "markiv.will_convert_keep" if self.archival_mode else "markiv.will_convert_usb"
                 lines.append(self._t(key))
             lines.extend(self._metadata_lines(file.metadata, expanded=expanded))
             if expanded:
-                lines.extend([
-                    f"{self._t('markiv.source_path')}: {file.source}",
-                    f"{self._t('markiv.backup_path')}: {file.destination}",
-                ])
+                lines.append(f"{self._t('markiv.source_path')}: {file.source}")
+                if self.archival_mode:
+                    lines.append(f"{self._t('markiv.backup_path')}: {file.destination}")
             sections.append("\n".join(lines))
         if assets:
             sections.append(f"{self._t('markiv.album_assets')}: {len(assets)}")
@@ -424,14 +478,15 @@ class MarkIVBackupDialog(QDialog):
     def _update_buttons(self, *_args):
         self._update_status_visibility()
         idle = not self.is_busy
+        archival = self.archival_mode
         source_backup = bool(getattr(self.plan, "source_backup", False))
-        self.backup_button.setText(self._t("markiv.prepare" if source_backup else "markiv.backup"))
+        self.backup_button.setText(self._t("markiv.prepare" if source_backup or not archival else "markiv.backup"))
         for widget in (self.source_combo, self.source_browse, self.refresh_button,
-                       self.destination_edit, self.destination_browse, self.convert_checkbox,
-                       self.format_combo, self.verify_button):
+                       self.destination_edit, self.destination_browse, self.verify_button):
             widget.setEnabled(idle)
-        self.keep_originals_checkbox.setVisible(not source_backup)
-        self.keep_originals_checkbox.setEnabled(idle and not source_backup and self.convert_checkbox.isChecked())
+        self.archival_checkbox.setEnabled(idle and self.profile.key != "enspire")
+        self.convert_checkbox.setEnabled(idle and archival)
+        self.format_combo.setEnabled(idle and archival)
         self.scan_button.setEnabled(idle and bool(self.source_combo.currentText().strip()))
         self.backup_button.setEnabled(
             idle and self.plan is not None and bool(self.destination_edit.text().strip())
@@ -460,13 +515,16 @@ class MarkIVBackupDialog(QDialog):
     def _start(self, operation, **kwargs):
         if self.is_busy or self._closing:
             return
+        if operation in ("scan", "backup"):
+            self._clear_result()
         self._save_settings()
         self._operation = operation
         self._cancelling = False
         self.progress_bar.setRange(0, 0)
         self.progress_label.clear()
         status = {"discover": "refresh", "scan": "scanning", "backup": "backing_up", "verify": "verifying"}
-        status_key = "decoding_audio" if operation == "backup" and getattr(self.plan, "source_backup", False) else status[operation]
+        preparing = getattr(self.plan, "source_backup", False) or not self.archival_mode
+        status_key = "decoding_audio" if operation == "backup" and preparing else status[operation]
         self.status_label.setText(self._t("markiv." + status_key))
         self.worker = MarkIVBackupWorker(operation, parent=self, **kwargs)
         self.worker.progressChanged.connect(self._progress)
@@ -486,10 +544,11 @@ class MarkIVBackupDialog(QDialog):
             self._start("scan", source=self.source_combo.currentText().strip())
 
     def start_backup(self):
-        if self.plan is not None and self.destination_edit.text().strip():
+        if not self.is_busy and self.plan is not None and self.destination_edit.text().strip():
+            self._update_mode()
             self._start("backup", plan=self.plan, target=self.destination_edit.text().strip(),
                         convert_eseq=self.convert_checkbox.isChecked(),
-                        keep_originals=self.keep_originals_checkbox.isChecked(),
+                        keep_originals=True, archival_mode=self.archival_mode,
                         random_suffixes=random_output_suffixes_enabled(self.settings),
                         audio_output=self.format_combo.currentData(),
                         generate_yamaha_catalogs=generate_yamaha_catalogs_enabled(self.settings),
@@ -501,7 +560,8 @@ class MarkIVBackupDialog(QDialog):
             return
         path = QFileDialog.getExistingDirectory(
             self, self._t("markiv.choose_backup"),
-            str(self.result_folder or self.destination_edit.text())
+            str(self.result_folder or self.destination_edit.text().strip()
+                or self.settings.value(SETTING_LAST_FOLDER, "") or "")
         )
         if path:
             self.result_folder = Path(path)
@@ -512,15 +572,27 @@ class MarkIVBackupDialog(QDialog):
     def _progress(self, progress):
         if self._cancelling:
             return
-        if progress.get("event") == "error" and progress.get("message"):
-            self._set_report([*self._report_messages, progress["message"]])
+        event = progress.get("event")
+        if event == "error":
+            if progress.get("message"):
+                self._set_report([*self._report_messages, progress["message"]])
+            return
+        phase_key = {
+            "matching": "markiv.progress_matching",
+            "paired": "markiv.progress_paired",
+            "solo": "markiv.progress_solo",
+            "conversion": "markiv.converting",
+            "decode": "markiv.progress_decode",
+            "source_verify": "markiv.progress_source_verify",
+            "source_copy": "markiv.progress_source_copy",
+        }.get(progress.get("phase"))
         completed, total = progress.get("completed", 0), progress.get("total", 0)
-        if progress.get("event") in ("conversion", "convert", "converting"):
+        if event in ("conversion", "convert", "converting"):
             self.status_label.setText(self._t("markiv.converting"))
             completed = progress.get("converted", 0)
             total = progress.get("conversion_total", 0)
             done, size = completed, total
-        elif progress.get("event") in ("audio_decode", "audio_prepare"):
+        elif event in ("audio_decode", "audio_prepare"):
             self.status_label.setText(self._t("markiv.decoding_audio"))
             completed = progress.get("completed", progress.get("decoded", 0))
             total = progress.get("audio_total", 0)
@@ -528,20 +600,41 @@ class MarkIVBackupDialog(QDialog):
         else:
             done = progress.get("bytes_done", completed)
             size = progress.get("bytes_total", total)
+        if phase_key:
+            self.status_label.setText(self._t(phase_key))
+        song_total = progress.get("song_total", 0)
+        if song_total:
+            done, size = progress["songs_completed"], song_total
         if size:
             self.progress_bar.setRange(0, 1000)
             self.progress_bar.setValue(min(1000, int(done * 1000 / size)))
         else:
             self.progress_bar.setRange(0, 0)
-        if total:
-            self.progress_label.setText(self._t("markiv.file_progress", completed=completed, total=total))
-        else:
-            self.progress_label.clear()
+        details = []
+        if song_total:
+            details.append(self._t("markiv.song_progress", current=progress["song_index"], total=song_total))
+        elif progress.get("file_total"):
+            details.append(self._t("markiv.file_progress", completed=progress["files_completed"],
+                                   total=progress["file_total"]))
+        elif total:
+            details.append(self._t("markiv.file_progress", completed=completed, total=total))
+        if progress.get("album_name"):
+            details.append(self._t("markiv.album_progress", album=progress["album_name"]))
+        if progress.get("song_name"):
+            details.append(self._t("markiv.song_name", song=progress["song_name"]))
+        elif progress.get("file_name"):
+            details.append(progress["file_name"])
+        if progress.get("candidate_total"):
+            details.append(self._t("markiv.accompaniment_progress", current=progress["candidate_index"],
+                                   total=progress["candidate_total"]))
+        self.progress_label.setText("\n".join(details))
         self._update_status_visibility()
 
     def _succeeded(self, result):
+        self.progress_label.clear()
         if self._operation == "discover":
-            selected = self.source_combo.currentText()
+            previous_source = self.source_combo.currentText()
+            selected = previous_source
             self.source_combo.blockSignals(True)
             self.source_combo.clear()
             for device in result:
@@ -553,6 +646,8 @@ class MarkIVBackupDialog(QDialog):
                 selected = next((str(device.mountpoint) for device in result if device.is_mark_iv), "")
             self.source_combo.setEditText(selected)
             self.source_combo.blockSignals(False)
+            if selected != previous_source:
+                self._source_changed()
             self.status_label.clear()
         elif self._operation == "scan":
             self.plan = result
@@ -575,7 +670,7 @@ class MarkIVBackupDialog(QDialog):
             self.result_folder = result.folder
             self.result_label.setText(str(result.folder))
             key = {"complete": "complete", "cancelled": "cancelled"}.get(result.status, "incomplete")
-            if getattr(self.plan, "source_backup", False) and key != "cancelled":
+            if (getattr(self.plan, "source_backup", False) or not self.archival_mode) and key != "cancelled":
                 key = "prepared_" + key
             summary = self._t("markiv." + key, verified=result.verified, converted=result.converted)
             summary += " " + self._t("markiv.audio_summary", decoded=result.decoded,

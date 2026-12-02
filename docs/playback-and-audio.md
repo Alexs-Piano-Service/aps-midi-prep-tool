@@ -55,10 +55,9 @@ one catalog explicitly. Use **Save** to write staged song-title changes, or
 unchanged until saving, including its raw and hexadecimal inspection views.
 For compatible Yamaha MIDI destinations, Save also updates `PSONG.MNG` and
 `PDISK.MNG`; exports create or update the catalogs beside the prepared songs.
-ENSPIRE only carries existing catalogs or catalogs derived from `PIANODIR.FIL`;
-it does not generate them for uncataloged songs. Folder exports using long names
-omit incompatible MNG catalogs and embed their song titles in the MIDI files.
-E3 / DKC-800 / DKC-850 exports omit MNG catalogs regardless of filename length.
+ENSPIRE / DKC-900 and E3 / DKC-800 / DKC-850 exports use descriptive filenames
+and omit MNG catalogs. Source catalog titles still supply the song names and
+MIDI titles during preparation.
 
 PDISK and PSONG are supported companion files for MIDI collections. A conversion
 to E-SEQ omits them from the prepared output; it does not delete the original

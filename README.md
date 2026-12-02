@@ -154,8 +154,10 @@ Use **Utilities → Render Audio...** to create WAV or MP3 copies with a SoundFo
 The [playback and audio guide](docs/playback-and-audio.md) explains preview,
 required tools, and overlapping-note choices when merging piano parts.
 
-[Mark IV backup](docs/mark-iv-backup.md) can also extract verified MIDI/music
-pairs from recoverable encoded WAV/MP3 tracks, while retaining the originals.
+[Mark IV import](docs/mark-iv-backup.md) prepares one USB folder per album,
+with MIDI performances and matching MP3 accompaniment together. Enable
+**Archival Mode (keep all files)** to retain the existing backup structure and
+original files. ENSPIRE / DKC-900 always uses the USB playback layout.
 
 [![MIDI notes, channels, tempo, and pedals in File Inspection](docs/images/aps-midi-prep-tool-midi-file-inspection-piano-roll.png)](docs/images/aps-midi-prep-tool-midi-file-inspection-piano-roll.png)
 

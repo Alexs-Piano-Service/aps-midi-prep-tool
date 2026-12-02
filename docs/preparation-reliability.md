@@ -279,8 +279,8 @@ jobs verify generated catalogs as well as songs and
 retain the destination choice when resumed.
 Jobs started before this option was added retain their original archive behavior
 when resumed.
-For ENSPIRE, only existing catalogs or catalogs derived from `PIANODIR.FIL`
-are carried forward. Albums without source catalogs receive none.
+ENSPIRE / DKC-900 and E3 / DKC-850 playback output omits MNG catalogs and uses
+descriptive filenames. Source catalog metadata still supplies titles and order.
 
 ## Resume an interrupted bulk extraction
 

@@ -7,7 +7,7 @@ from pathlib import Path
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 import pytest
-from PySide6.QtCore import QEvent, QObject, Qt, QUrl, Signal
+from PySide6.QtCore import QEvent, QObject, QThread, Qt, QUrl, Signal
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication, QWidget
 
@@ -138,9 +138,14 @@ def dialog_factory(application, monkeypatch):
 
     yield create
     for dialog in dialogs:
-        dialog.preview_render_worker = None
-        dialog.inspection_render_worker = None
+        workers = dialog.findChildren(QThread)
         dialog.close()
+        # Retain worker ownership until cancellation and native finished
+        # delivery complete, including when a test assertion fails mid-render.
+        for worker in workers:
+            assert worker.wait(5000), "Inspection worker did not stop during teardown"
+        application.processEvents()
+        assert not dialog.is_busy
         dialog.deleteLater()
     for parent in parents:
         parent.deleteLater()

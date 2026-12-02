@@ -4,6 +4,7 @@ import errno
 import os
 from pathlib import Path
 import sys
+import threading
 
 import pytest
 
@@ -18,7 +19,7 @@ from test_file_inspection_actions import application, dialog_factory, _item, _mi
     "replaced_during_confirmation", "edited_during_render",
 ])
 def test_selected_action_approves_final_filename_and_keeps_that_approval(
-        dialog_factory, tmp_path, monkeypatch, output_format, decision):
+        application, dialog_factory, tmp_path, monkeypatch, output_format, decision):
     source = tmp_path / "source.mid"
     source.write_bytes(_midi())
     original_midi = source.read_bytes()
@@ -38,7 +39,8 @@ def test_selected_action_approves_final_filename_and_keeps_that_approval(
     dialog.soundfont_combo.setCurrentIndex(dialog.soundfont_combo.count() - 1)
     monkeypatch.setattr(main_window, "_find_fluidsynth_command", lambda: "fluidsynth")
     monkeypatch.setattr(main_window, "_find_lame_command", lambda: "lame")
-    confirmations, starts, successes, failures, warnings, temporary_paths = [], [], [], [], [], []
+    confirmations, render_threads, successes, failures, warnings, temporary_paths = [], [], [], [], [], []
+    gui_thread = threading.get_ident()
 
     def choose(*_args, **kwargs):
         # APS must ask about the resolved name itself, once, rather than
@@ -47,7 +49,7 @@ def test_selected_action_approves_final_filename_and_keeps_that_approval(
         return str(selected), f"{output_format.upper()} Audio (*.{output_format})"
 
     def confirm(_parent, _title, prompt, _buttons, default):
-        assert not starts
+        assert not render_threads
         assert str(destination.parent) in prompt and destination.name in prompt
         assert default == main_window.QMessageBox.No
         confirmations.append(prompt)
@@ -57,6 +59,7 @@ def test_selected_action_approves_final_filename_and_keeps_that_approval(
         return main_window.QMessageBox.No if decision == "decline" else main_window.QMessageBox.Yes
 
     def render(midi_path, _soundfont, wav_path, **_kwargs):
+        render_threads.append(threading.get_ident())
         temporary_paths.extend([Path(midi_path), Path(wav_path)])
         assert Path(midi_path).read_bytes().startswith(b"MThd")
         if decision == "replaced_during_render":
@@ -76,27 +79,34 @@ def test_selected_action_approves_final_filename_and_keeps_that_approval(
         assert Path(output_path) != destination
         Path(output_path).write_bytes(b"complete exported audio")
 
-    def run(worker):
-        starts.append(worker)
-        worker.run()
-        worker.finished.emit()
-
     monkeypatch.setattr(main_window.QFileDialog, "getSaveFileName", choose)
     monkeypatch.setattr(main_window.QMessageBox, "question", confirm)
     monkeypatch.setattr(main_window.QMessageBox, "warning", lambda _parent, _title, message: warnings.append(message))
     monkeypatch.setattr(main_window, "_render_midi_file_to_wav", render)
     monkeypatch.setattr(main_window, "_convert_wav_for_audio_export", convert)
-    monkeypatch.setattr(main_window.InspectionAudioRenderWorker, "start", run)
     monkeypatch.setattr(dialog, "_on_inspection_render_finished", successes.append)
     monkeypatch.setattr(dialog, "_on_inspection_render_failed", failures.append)
 
     dialog.render_selected_song_action.trigger()
 
+    # Exercise native QThread startup and finished delivery. Running run() on
+    # the GUI thread and emitting finished ourselves bypasses Qt's lifecycle.
+    worker = dialog.inspection_render_worker
+    should_render = decision not in {"decline", "replaced_during_confirmation"}
+    assert (worker is not None) == should_render
+    if worker is not None:
+        assert worker.parent() is dialog
+        assert worker.wait(5000), "Audio export worker did not finish"
+        application.processEvents()
+    assert dialog.inspection_render_worker is None
+    assert dialog.render_selected_song_action.isEnabled()
+
     assert len(confirmations) == (1 if decision in {
         "decline", "accept", "replaced_during_render", "replaced_during_confirmation",
         "edited_during_render",
     } else 0)
-    assert len(starts) == (0 if decision in {"decline", "replaced_during_confirmation"} else 1)
+    assert len(render_threads) == int(should_render)
+    assert all(thread_id != gui_thread for thread_id in render_threads)
     expected_success = decision in {"accept", "new"}
     assert successes == ([str(destination)] if expected_success else [])
     assert bool(failures) == (decision in {

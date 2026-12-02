@@ -209,7 +209,7 @@ def preserves_yamaha_midi_catalogs(profile_or_key):
     """Keep source Yamaha catalogs, including translated E-SEQ metadata."""
     profile = (profile_or_key if isinstance(profile_or_key, PianoProfile)
                else get_preparation_profile(profile_or_key))
-    return (profile.key != "e3_850" and profile.category == "disklavier"
+    return (profile.key not in {"e3_850", "enspire"} and profile.category == "disklavier"
             and "midi" in profile.supported_song_formats)
 
 
@@ -217,9 +217,9 @@ def generate_yamaha_catalogs_enabled(settings):
     """Honor destination restrictions, then the manual choice or default."""
     if settings is None:
         return False
-    # E3 USB preparation delivers MIDI files without legacy management files,
+    # Modern USB preparation delivers MIDI files without legacy management files,
     # including installations that saved the previous catalog-enabled default.
-    if settings.value(SETTING_PROFILE, "unsure") == "e3_850":
+    if settings.value(SETTING_PROFILE, "unsure") in {"e3_850", "enspire"}:
         return False
     default = requires_yamaha_midi_catalogs(settings.value(SETTING_PROFILE, "unsure"))
     return settings.value(SETTING_GENERATE_YAMAHA_CATALOGS, default, type=bool)
@@ -251,8 +251,8 @@ def proposed_settings(profile, medium):
     medium = get_preparation_medium(profile, medium.key)
     floppy = medium.key in FLOPPY_MEDIA
     # Destinations that create MIDI management records need DOS 8.3 names,
-    # including USB delivery. Merely preserving source catalogs (ENSPIRE)
-    # must not lock the filename controls for every album.
+    # including USB delivery. Modern USB targets use descriptive filenames
+    # without legacy management files.
     use_dos83 = (floppy and profile.song_format is not None) or requires_yamaha_midi_catalogs(profile)
     changes = {
         "use_dos83_filenames": use_dos83,

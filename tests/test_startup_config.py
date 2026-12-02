@@ -104,6 +104,7 @@ def test_utf8_bom_and_absolute_parent_and_backslash_paths(tmp_path):
 @pytest.mark.parametrize("contents", [
     '{', '[]', 'null', '{"language": "en", "language": "de"}',
     '{"store_backups": "false"}', '{"store_backups": 1}',
+    '{"markiv_backup_archival_mode": "false"}', '{"markiv_backup_archival_mode": 1}',
     '{"emulator_image_starting_number": true}',
     '{"emulator_image_starting_number": "one"}',
     '{"emulator_image_starting_number": -1}',
@@ -151,6 +152,16 @@ def test_config_overrides_saved_preferences_each_launch_and_allows_session_chang
     assert settings.value("language") == "it"
     apply_startup_config(settings, load_startup_config(path))
     assert settings.value("language") == "de"
+
+
+@pytest.mark.parametrize("archival_mode", [False, True])
+def test_markiv_archival_mode_configuration_persists_boolean(tmp_path, settings, archival_mode):
+    path = write_config(tmp_path, {"markiv_backup_archival_mode": archival_mode})
+    apply_startup_config(settings, load_startup_config(path))
+
+    reopened = QSettings(settings.fileName(), QSettings.IniFormat)
+    reopened.setFallbacksEnabled(False)
+    assert reopened.value("markiv_backup_archival_mode", type=bool) is archival_mode
 
 
 @pytest.mark.parametrize("balance", [0, 37, 50, 100])

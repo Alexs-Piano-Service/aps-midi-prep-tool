@@ -14,7 +14,7 @@ from test_prepared_image_delivery import _apply, _song, window
 from test_yamaha_catalog_delivery import _read
 
 
-@pytest.mark.parametrize('profile, default', [('mark_iii', True), ('enspire', False), ('midi_export', False)])
+@pytest.mark.parametrize('profile, default', [('mark_iii', True), ('mark_iv', True), ('midi_export', False)])
 def test_manual_catalog_creation_overrides_profile_and_survives_restart(window, profile, default):
     _apply(window, profile)
     action = window.settingsGenerateYamahaCatalogsAction
@@ -32,17 +32,17 @@ def test_manual_catalog_creation_overrides_profile_and_survives_restart(window, 
 
 
 def test_profile_changes_restore_default_and_custom_keeps_manual_choice(window):
-    _apply(window, 'enspire')
+    _apply(window, 'midi_export')
     window.settingsGenerateYamahaCatalogsAction.trigger()
     _apply(window, 'custom')
     assert window.settingsGenerateYamahaCatalogsAction.isChecked()
-    _apply(window, 'enspire')
+    _apply(window, 'midi_export')
     assert not window.settingsGenerateYamahaCatalogsAction.isChecked()
     _apply(window, 'mark_iii')
     assert window.settingsGenerateYamahaCatalogsAction.isChecked()
 
 
-@pytest.mark.parametrize('profile', ['enspire', 'mark_iii', 'custom'])
+@pytest.mark.parametrize('profile', ['enspire', 'e3_850', 'mark_iii', 'custom'])
 @pytest.mark.parametrize('enabled', [False, True])
 def test_manual_choice_controls_new_catalogs_and_actual_output_names(window, tmp_path, profile, enabled):
     source = tmp_path / 'source'
@@ -56,14 +56,15 @@ def test_manual_choice_controls_new_catalogs_and_actual_output_names(window, tmp
     output = tmp_path / 'export'
     errors, *_ = window._export_regular_files_to_folder(str(output))
     assert not errors
-    assert (output / 'PSONG.MNG').exists() is enabled
-    assert (output / 'PDISK.MNG').exists() is enabled
-    if enabled:
+    expected = enabled and profile not in {'enspire', 'e3_850'}
+    assert (output / 'PSONG.MNG').exists() is expected
+    assert (output / 'PDISK.MNG').exists() is expected
+    if expected:
         songs, _album = _read(output)
         assert len(songs) == 1
         assert (output / songs[0].filename).is_file()
         assert songs[0].title == 'Displayed song title'
-    elif profile in {'enspire', 'custom'}:
+    elif profile in {'enspire', 'e3_850', 'custom'}:
         assert (output / song.name).is_file()
     assert song.read_bytes() == original
 
@@ -84,7 +85,7 @@ def test_undo_catalog_toggle_restores_preference_and_staged_names(window, tmp_pa
 
 @pytest.mark.parametrize('language', [item.code for item in SUPPORTED_LANGUAGES])
 def test_catalog_setting_retranslation_keeps_manual_choice(window, language):
-    _apply(window, 'enspire')
+    _apply(window, 'midi_export')
     window.toggle_yamaha_catalog_generation(True)
     window.currentLanguage = language
     window._refresh_translated_ui()
@@ -106,7 +107,7 @@ def test_catalog_setting_startup_override_precedes_widgets(window, tmp_path, ena
         reopened.close()
 
 
-@pytest.mark.parametrize('profile, enabled', [('enspire', True), ('mark_iii', False)])
+@pytest.mark.parametrize('profile, enabled', [('enspire', True), ('e3_850', True), ('mark_iii', False)])
 def test_bulk_dialog_passes_manual_catalog_choice_to_worker(window, tmp_path, monkeypatch, profile, enabled):
     from PySide6.QtWidgets import QDialogButtonBox
     from aps_midi_prep_tool_app.disk_session_worker import BulkExtractionWorker
@@ -135,12 +136,13 @@ def test_bulk_dialog_passes_manual_catalog_choice_to_worker(window, tmp_path, mo
     monkeypatch.setattr(window, '_show_centered_progress_dialog', lambda *_args: None)
     try:
         _run_dialog(window, monkeypatch, accept_dialog)
-        assert captured == [(enabled, True, enabled)]
+        expected = enabled and profile not in {'enspire', 'e3_850'}
+        assert captured == [(expected, profile == 'mark_iii', expected)]
     finally:
         window._close_bulk_extraction_progress()
 
 
-@pytest.mark.parametrize('profile, enabled', [('enspire', True), ('mark_iii', False)])
+@pytest.mark.parametrize('profile, enabled', [('enspire', True), ('e3_850', True), ('mark_iii', False)])
 def test_emulator_launch_passes_manual_catalog_choice_to_worker(window, tmp_path, monkeypatch, profile, enabled):
     from aps_midi_prep_tool_app.disk_session_worker import EmulatorImageBuildWorker
     from aps_midi_prep_tool_app.floppy_image import DISK_FORMAT_BY_KEY
@@ -162,6 +164,7 @@ def test_emulator_launch_passes_manual_catalog_choice_to_worker(window, tmp_path
             disk_format=DISK_FORMAT_BY_KEY['ibm.1440'], output_ext='img',
             include_subfolders=False, shuffle=False, include_song_lists=False,
         )
-        assert captured == [(enabled, True)]
+        expected = enabled and profile not in {'enspire', 'e3_850'}
+        assert captured == [(expected, profile == 'mark_iii')]
     finally:
         window._close_emulator_image_progress()

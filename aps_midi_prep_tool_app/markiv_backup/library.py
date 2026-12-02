@@ -58,6 +58,7 @@ class BackupPlan:
     scan_errors: list[str] = field(default_factory=list)
     sync_links: list[dict] = field(default_factory=list)
     source_backup: bool = False
+    scan_error_sources: dict[str, str] = field(default_factory=dict)
 
 
 def check_cancel(cancel):
@@ -86,7 +87,12 @@ def _unique(path: Path, used: set[str]) -> Path:
     return result
 
 
-def _walk(root: Path, warnings: list[str], cancel):
+def _walk(root: Path, warnings: list[str], cancel, *, error_sources=None):
+    def report(message, path):
+        warnings.append(message)
+        if error_sources is not None:
+            error_sources[message] = Path(path).relative_to(root).as_posix()
+
     def relevant(path):
         rel = Path(path).relative_to(root)
         # System symlinks and inaccessible program directories aren't music.
@@ -95,14 +101,14 @@ def _walk(root: Path, warnings: list[str], cancel):
                 or rel.parts[:3] == ('local', 'pgsql', 'data'))
     def on_error(error):
         if relevant(error.filename):
-            warnings.append(f'Could not scan {error.filename}: {error.strerror}')
+            report(f'Could not scan {error.filename}: {error.strerror}', error.filename)
     for folder, dirs, files in os.walk(root, followlinks=False, onerror=on_error):
         check_cancel(cancel)
         dirs.sort()
         for name in dirs[:]:
             if is_link(Path(folder) / name):
                 if relevant(Path(folder, name)):
-                    warnings.append(f'Skipped symbolic link: {Path(folder, name).relative_to(root)}')
+                    report(f'Skipped symbolic link: {Path(folder, name).relative_to(root)}', Path(folder, name))
                 dirs.remove(name)
         for name in sorted(files):
             p = Path(folder) / name
@@ -110,11 +116,11 @@ def _walk(root: Path, warnings: list[str], cancel):
                 st = p.lstat()
                 if not stat.S_ISREG(st.st_mode):
                     if relevant(p) and (p.suffix.lower() in MUSIC_EXTENSIONS or p.relative_to(root).parts[0] == 'songs'):
-                        warnings.append(f'Skipped non-regular file: {p.relative_to(root)}')
+                        report(f'Skipped non-regular file: {p.relative_to(root)}', p)
                     continue
                 yield p, st
             except OSError as exc:
-                warnings.append(f'Could not inspect {p.relative_to(root)}: {exc}')
+                report(f'Could not inspect {p.relative_to(root)}: {exc}', p)
 
 
 def _kind(path: Path) -> str:
@@ -156,6 +162,7 @@ def _scan_archive(source: Path, progress, cancel) -> BackupPlan:
     catalog = load_metadata(metadata_root) if metadata_root.is_dir() else None
     warnings = list(catalog.warnings) if catalog else ['No archived Mark IV database found; using backup metadata.']
     scan_errors = []
+    scan_error_sources = {}
     files = []
     seen_sources, seen_destinations, selected_destinations = set(), set(), set()
     replacements = {}
@@ -178,9 +185,17 @@ def _scan_archive(source: Path, progress, cancel) -> BackupPlan:
         seen_destinations.add(destination.casefold())
         # Reject paths that escape the archive or pass through links even when
         # a missing original might otherwise be replaced by a derivative.
-        path = _contained(source, destination)
+        try:
+            path = _contained(source, destination)
+            missing_original = (record.get('status') in {'replaced', 'replacement_pending'}
+                                and not path.exists())
+        except OSError as exc:
+            message = f'{destination}: {exc}'
+            scan_errors.append(message)
+            scan_error_sources[message] = original
+            continue
         chosen = record
-        if not path.exists() and record.get('status') in {'replaced', 'replacement_pending'}:
+        if missing_original:
             replacement = replacements.get(record.get('replacement'), {})
             options = manifest.get('options', {})
             if (not isinstance(options, dict) or options.get('convert_eseq') is not True
@@ -188,11 +203,19 @@ def _scan_archive(source: Path, progress, cancel) -> BackupPlan:
                     or replacement.get('original') != destination
                     or replacement.get('source') != record.get('source')
                     or replacement.get('status') != 'verified'):
-                scan_errors.append(f'{destination}: Original has no verified MIDI replacement')
+                message = f'{destination}: Original has no verified MIDI replacement'
+                scan_errors.append(message)
+                scan_error_sources[message] = original
                 continue
             chosen = replacement
             destination = _archive_relative(chosen.get('destination'))
-            path = _contained(source, destination)
+            try:
+                path = _contained(source, destination)
+            except OSError as exc:
+                message = f'{destination}: {exc}'
+                scan_errors.append(message)
+                scan_error_sources[message] = original
+                continue
         try:
             if chosen.get('status') not in {'verified', 'replaced', 'replacement_pending'}:
                 raise ValueError('File was not verified during backup')
@@ -205,7 +228,9 @@ def _scan_archive(source: Path, progress, cancel) -> BackupPlan:
             if info.st_size != chosen.get('size'):
                 raise ValueError('Size does not match the backup manifest')
         except (OSError, ValueError) as exc:
-            scan_errors.append(f'{destination}: {exc}')
+            message = f'{destination}: {exc}'
+            scan_errors.append(message)
+            scan_error_sources[message] = original
             continue
         if destination.casefold() in selected_destinations:
             raise ValueError(f'Ambiguous shared backup original: {destination}')
@@ -263,7 +288,8 @@ def _scan_archive(source: Path, progress, cancel) -> BackupPlan:
     if progress:
         progress({'event': 'scan_complete', 'message': f'Found {len(albums)} albums and {len(files)} files.',
                   'completed': len(files), 'total': len(files)})
-    return BackupPlan(source, files, albums, warnings, sum(item.size for item in files), scan_errors, links, True)
+    return BackupPlan(source, files, albums, warnings, sum(item.size for item in files), scan_errors, links,
+                      source_backup=True, scan_error_sources=scan_error_sources)
 
 
 def scan_library(source: Path, progress=None, cancel=None) -> BackupPlan:
@@ -293,7 +319,8 @@ def scan_library(source: Path, progress=None, cancel=None) -> BackupPlan:
     check_cancel(cancel)
     evidence = set(catalog.evidence_files)
     scan_errors = []
-    inventory = list(_walk(source, scan_errors, cancel))
+    scan_error_sources = {}
+    inventory = list(_walk(source, scan_errors, cancel, error_sources=scan_error_sources))
     warnings.extend(scan_errors)
     selected = []
     for path, st in inventory:
@@ -432,4 +459,5 @@ def scan_library(source: Path, progress=None, cancel=None) -> BackupPlan:
     if progress:
         progress({'event': 'scan_complete', 'message': f'Found {len(albums)} albums and {len(files)} files.',
                   'completed': len(files), 'total': len(files)})
-    return BackupPlan(source, files, albums, warnings, sum(f.size for f in files), scan_errors, list(catalog.sync_links))
+    return BackupPlan(source, files, albums, warnings, sum(f.size for f in files), scan_errors,
+                      list(catalog.sync_links), scan_error_sources=scan_error_sources)

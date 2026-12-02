@@ -3,7 +3,7 @@
 """Verified copy engine. The source is opened only for reading."""
 from __future__ import annotations
 
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, replace
 from datetime import datetime, timezone
 import hashlib
 import json
@@ -16,10 +16,10 @@ import tempfile
 import time
 import unicodedata
 
-from . import APP_NAME, COMPANY_NAME, __version__
-from .library import BackupPlan, CancelledError, check_cancel, is_conversion_candidate
+from . import APP_NAME, __version__
+from .library import BackupPlan, CancelledError, check_cancel, is_conversion_candidate, safe_name
 from .paths import is_link
-from ..app_info import APP_DISPLAY_VERSION
+from .progress import ProgressContext
 from ..eseq_converter import convert_eseq_bytes_to_midi_bytes
 from ..helpers.output_names import create_output_directory
 from ..helpers.portable_filename import is_windows_device_name
@@ -229,7 +229,7 @@ def _audio_headroom(plan):
 
 
 def _validate_target(plan: BackupPlan, target: Path, *, convert_eseq=False, split_audio=False,
-                     prepare_midi=False) -> Path:
+                     prepare_midi=False, archival_mode=True) -> Path:
     source = plan.source.resolve(strict=True)
     target = target.expanduser().resolve()
     if _within(target, source):
@@ -242,7 +242,7 @@ def _validate_target(plan: BackupPlan, target: Path, *, convert_eseq=False, spli
     # Catch a second mount/bind alias of the source data filesystem too.
     if os.path.ismount(source) and ancestor.stat().st_dev == source.stat().st_dev:
         raise ValueError('The backup destination must be on a different filesystem from the source drive.')
-    required = (0 if plan.source_backup else plan.total_bytes) + _manifest_allowance(plan)
+    required = (plan.total_bytes if archival_mode and not plan.source_backup else 0) + _manifest_allowance(plan)
     if convert_eseq:
         # All originals coexist with derivatives until each conversion is
         # verified, including when the user requests MIDI-only output.
@@ -259,7 +259,6 @@ def _validate_target(plan: BackupPlan, target: Path, *, convert_eseq=False, spli
         raise ValueError('Not enough free space for the backup and its manifest.')
     seen = set()
     for item in plan.files:
-        _contained(source, item.source)
         _contained(target, item.destination)
         key = _path_key(item.destination)
         if key in seen:
@@ -273,6 +272,83 @@ def _validate_target(plan: BackupPlan, target: Path, *, convert_eseq=False, spli
 
 def _path_key(path: Path | str) -> str:
     return unicodedata.normalize('NFC', Path(path).as_posix()).casefold()
+
+
+def _playback_only_plan(plan, cancel=None):
+    """Keep source identities while excluding diagnostic collections from USB output."""
+    from .playback import _source_path
+
+    def diagnostic(value):
+        return tuple(part.casefold() for part in Path(value or '').parts[:2]) == ('songs', 'diag')
+
+    files = []
+    for item in plan.files:
+        check_cancel(cancel)
+        if not diagnostic(item.original_source or item.source):
+            files.append(item)
+    albums = []
+    paths = {}
+    album_paths = {}
+    used = {_path_key(name) for name in (MANIFEST, MANIFEST + '.tmp', JOURNAL, 'README.txt', '.incomplete')}
+
+    def album_path(name):
+        base = safe_name(name)
+        candidate, number = base, 1
+        while _path_key(candidate) in used:
+            number += 1
+            candidate = f'{base} ({number})'
+        used.add(_path_key(candidate))
+        return Path(candidate)
+
+    source_albums = {album.metadata.get('original_source') or album.source: index
+                     for index, album in enumerate(plan.albums)
+                     if album.metadata.get('original_source') or album.source}
+    destination_albums = {album.destination: index for index, album in enumerate(plan.albums)
+                          if album.destination}
+    members_by_album = {}
+    for item in files:
+        check_cancel(cancel)
+        if item.kind == 'Metadata':
+            continue
+        album_index = None
+        for identity, lookup in ((item.original_source or item.source, source_albums),
+                                 (item.destination, destination_albums)):
+            path = Path(identity)
+            album_index = next((lookup[parent.as_posix()] for parent in (path, *path.parents)
+                                if parent.as_posix() in lookup), None)
+            if album_index is not None:
+                break
+        if album_index is not None:
+            members_by_album.setdefault(album_index, []).append(item)
+    for index, album in enumerate(plan.albums):
+        check_cancel(cancel)
+        members = members_by_album.get(index, [])
+        if not members:
+            continue
+        parent = album_path(album.name)
+        album_paths[album.destination] = parent.as_posix()
+        albums.append(replace(album, file_count=len(members), total_bytes=sum(item.size for item in members)))
+        for item in members:
+            paths[item.source] = parent / Path(item.destination).name
+    # Manually supplied or older plans may lack album summaries.
+    remaining = {}
+    for item in files:
+        check_cancel(cancel)
+        if item.kind == 'Metadata' or item.source in paths:
+            continue
+        original_parent = Path(item.destination).parent.as_posix()
+        if original_parent not in remaining:
+            remaining[original_parent] = album_path(item.metadata.get('album') or Path(original_parent).name or 'Music')
+        paths[item.source] = remaining[original_parent] / Path(item.destination).name
+    links = [link for link in plan.sync_links
+             if not diagnostic(_source_path(str(link.get('midi_path') or '').casefold()))]
+    omitted_errors = {message for message, source in plan.scan_error_sources.items() if diagnostic(source)}
+    return replace(plan, files=files, albums=albums, total_bytes=sum(item.size for item in files),
+                   sync_links=links,
+                   scan_errors=[message for message in plan.scan_errors if message not in omitted_errors],
+                   warnings=[message for message in plan.warnings if message not in omitted_errors],
+                   scan_error_sources={message: source for message, source in plan.scan_error_sources.items()
+                                       if message not in omitted_errors}), paths, album_paths
 
 
 def _derivative_path(folder: Path, original: str, reserved: set[str]) -> Path:
@@ -401,6 +477,7 @@ def _split_audio_copies(plan, folder, records, manifest, journal, *, cancel=None
     reserved = set()
     decoded = skipped = failed = completed = 0
     last_emit = 0.0
+    context = ProgressContext(plan)
 
     def emit(message, force=False):
         nonlocal last_emit
@@ -408,10 +485,11 @@ def _split_audio_copies(plan, folder, records, manifest, journal, *, cancel=None
         if progress and (force or now - last_emit > 0.1):
             progress({'event': 'audio_decode', 'message': message, 'completed': completed,
                       'total': len(candidates), 'decoded': decoded, 'audio_total': len(candidates),
-                      'audio_skipped': skipped})
+                      'audio_skipped': skipped,
+                      **context.song(item, 'decode', song_index, len(candidates), completed)})
             last_emit = now
 
-    for index, item, original_record in candidates:
+    for song_index, (index, item, original_record) in enumerate(candidates, 1):
         check_cancel(cancel)
         details = original_record['audio_decode'] = {'status': 'pending'}
         derivative_indices = []
@@ -511,7 +589,8 @@ def _split_audio_copies(plan, folder, records, manifest, journal, *, cancel=None
     return decoded, skipped, failed
 
 
-def _cataloged_source_folders(folder, records, cancel=None):
+def _cataloged_source_folders(folder, records, cancel=None, *, source_paths=None,
+                              on_read_error=None):
     """Find valid source catalogs in verified archival copies, including empty ones."""
     from ..smart_pianosoft import parse_smart_pianosoft_disk_title, parse_smart_pianosoft_song_catalog
     from ..yamaha_catalogs import yamaha_metadata_from_pianodir_bytes
@@ -520,14 +599,21 @@ def _cataloged_source_folders(folder, records, cancel=None):
                'psong.mng': parse_smart_pianosoft_song_catalog,
                'pianodir.fil': yamaha_metadata_from_pianodir_bytes}
     result = {}
-    for record in records:
+    for index, record in enumerate(records):
         source = Path(record['source'])
         reader = readers.get(source.name.casefold())
         if record['status'] not in {'verified', 'referenced'} or reader is None:
             continue
-        payload = _read_conversion_source(
-            _contained(folder, record['destination']), record['sha256'], cancel,
-        )
+        try:
+            payload = _read_conversion_source(
+                source_paths[record['source']] if source_paths is not None else _contained(folder, record['destination']),
+                record['sha256'], cancel,
+            )
+        except (OSError, ValueError) as exc:
+            if on_read_error is None:
+                raise
+            on_read_error(index, record, exc)
+            continue
         try:
             reader(payload)
         except ValueError:
@@ -539,7 +625,8 @@ def _cataloged_source_folders(folder, records, cancel=None):
 
 
 def _write_yamaha_catalogs(plan, folder, records, manifest, journal, cancel=None, *,
-                           cataloged_sources=None, original_root=None):
+                           cataloged_sources=None, original_root=None, source_paths=None,
+                           merge_albums=False):
     """Catalog only verified playback MIDI files; archive catalogs stay intact."""
     from collections import defaultdict
 
@@ -553,14 +640,17 @@ def _write_yamaha_catalogs(plan, folder, records, manifest, journal, cancel=None
     original_root = original_root or folder
     originals = {item.source: item for item in plan.files}
     catalogs = defaultdict(dict)
+    catalogs_by_original = defaultdict(dict)
     for record in records:
         source = Path(record['source'])
         if record['status'] in {'verified', 'referenced'} and source.name.casefold() in {'pdisk.mng', 'psong.mng'}:
             catalogs[source.parent.as_posix()][source.name.casefold()] = record
+            original = Path(record.get('original_source') or record['source'])
+            catalogs_by_original[original.parent.as_posix()][original.name.casefold()] = record
     groups = defaultdict(list)
     for record in manifest['derivatives']:
         if record['status'] == 'verified' and record['kind'] == 'MIDI':
-            if (cataloged_sources is not None
+            if (not merge_albums and cataloged_sources is not None
                     and Path(record['source']).parent.as_posix() not in cataloged_sources):
                 continue
             groups[Path(record['destination']).parent].append(record)
@@ -576,27 +666,46 @@ def _write_yamaha_catalogs(plan, folder, records, manifest, journal, cancel=None
             songs.sort(key=track_order)
             item = originals[songs[0]['source']]
             source_parent = Path(item.source).parent.as_posix()
-            catalog_names = ({'PDISK.MNG', 'PSONG.MNG'} if cataloged_sources is None
-                             else cataloged_sources[source_parent])
-            templates = catalogs[source_parent]
+            source_parents = list(dict.fromkeys(Path(row['source']).parent.as_posix() for row in songs))
+            catalog_names = ({'PDISK.MNG', 'PSONG.MNG'} if cataloged_sources is None else
+                             set().union(*(cataloged_sources.get(source, set()) for source in source_parents)))
+            if not catalog_names:
+                continue
+            templates_by_source = {}
+            songs_by_source = {}
+            source_catalogs = {}
+            for source in source_parents:
+                original_item = next(originals[row['source']] for row in songs
+                                     if Path(row['source']).parent.as_posix() == source)
+                original_parent = Path(original_item.original_source or original_item.source).parent.as_posix()
+                source_catalogs[source] = catalogs_by_original[original_parent] | catalogs[source]
+                data = {}
+                for name, record in source_catalogs[source].items():
+                    data[name] = _read_conversion_source(
+                        source_paths[record['source']] if source_paths is not None else
+                        _contained(original_root, record['destination']), record['sha256'], cancel,
+                    )
+                source_songs = {}
+                if 'psong.mng' in data:
+                    try:
+                        source_songs = smart_pianosoft_catalog_by_filename(data['psong.mng'])
+                    except ValueError:
+                        data.pop('psong.mng')
+                if 'pdisk.mng' in data:
+                    try:
+                        parse_smart_pianosoft_disk_title(data['pdisk.mng'])
+                    except ValueError:
+                        data.pop('pdisk.mng')
+                templates_by_source[source] = data
+                songs_by_source[source] = source_songs
+            # A flat album may merge several original subfolders. Preserve a
+            # compatible album template while matching each song to its own.
             template_data = {}
-            for name, record in templates.items():
-                template_data[name] = _read_conversion_source(
-                    _contained(original_root, record['destination']), record['sha256'], cancel,
-                )
-            source_songs = {}
-            if 'psong.mng' in template_data:
-                try:
-                    source_songs = smart_pianosoft_catalog_by_filename(template_data['psong.mng'])
-                except ValueError:
-                    # An unsupported catalog is still preserved in the archive;
-                    # recovered scan labels can populate a fresh playback copy.
-                    template_data.pop('psong.mng')
-            if 'pdisk.mng' in template_data:
-                try:
-                    parse_smart_pianosoft_disk_title(template_data['pdisk.mng'])
-                except ValueError:
-                    template_data.pop('pdisk.mng')
+            templates = {}
+            for source in source_parents:
+                for name, data in templates_by_source[source].items():
+                    template_data.setdefault(name, data)
+                    templates.setdefault(name, source_catalogs[source][name])
             song_records = []
             for derivative in songs:
                 check_cancel(cancel)
@@ -614,6 +723,7 @@ def _write_yamaha_catalogs(plan, folder, records, manifest, journal, cancel=None
                 # Archive preparation uses descriptive backup paths as sources,
                 # while the archived catalog still names the original files.
                 original_name = Path(item.original_source or item.source)
+                source_songs = songs_by_source[Path(item.source).parent.as_posix()]
                 source_song = source_songs.get(original_name.name.casefold())
                 if source_song is None:
                     # Encoded audio inherits the catalog record of its MIDI
@@ -671,7 +781,7 @@ def run_backup(plan: BackupPlan, target: Path, progress=None, cancel=None, *,
                convert_eseq: bool = False, keep_originals: bool = True,
                random_suffixes: bool = True, split_audio: bool = False,
                generate_yamaha_catalogs: bool = False, preserve_yamaha_catalogs: bool = False,
-               audio_output: str | None = None) -> BackupResult:
+               audio_output: str | None = None, archival_mode: bool = True) -> BackupResult:
     """Create a new archive or prepare playback files from an existing archive.
 
     Completed files are never overwritten. A manifest and .incomplete marker
@@ -688,10 +798,20 @@ def run_backup(plan: BackupPlan, target: Path, progress=None, cancel=None, *,
     trees so archival catalogs retain their original bytes. Preservation-only
     preparation adds playback catalogs only where valid source catalogs exist.
     Source files are never changed.
+
+    With archival_mode=False, create a USB playback collection with one folder
+    per album, omitting diagnostics and archival originals. Inputs are verified
+    in place, and legacy E-SEQ and accompanied songs are prepared as MIDI/MP3.
     """
     check_cancel(cancel)
     from ..audio_preparation import AUDIO_OUTPUT_FORMATS, MIDI_MP3
 
+    output_paths = None
+    album_paths = {}
+    if not archival_mode:
+        plan, output_paths, album_paths = _playback_only_plan(plan, cancel)
+        convert_eseq, keep_originals, audio_output = True, True, MIDI_MP3
+        split_audio = False
     if plan.source_backup and split_audio and audio_output is None:
         audio_output = MIDI_MP3
     if audio_output is not None and audio_output not in AUDIO_OUTPUT_FORMATS:
@@ -699,7 +819,8 @@ def run_backup(plan: BackupPlan, target: Path, progress=None, cancel=None, *,
     prepare_audio = audio_output is not None
     keep_originals = plan.source_backup or not convert_eseq or bool(keep_originals)
     target = _validate_target(plan, Path(target), convert_eseq=convert_eseq,
-                              split_audio=split_audio or prepare_audio, prepare_midi=prepare_audio)
+                              split_audio=split_audio or prepare_audio, prepare_midi=prepare_audio,
+                              archival_mode=archival_mode)
     candidates = _audio_candidates(plan)
     requires_lame = (audio_output == MIDI_MP3 or split_audio
                      or (prepare_audio and any(Path(item.source).suffix.lower() == '.mp3'
@@ -712,18 +833,28 @@ def run_backup(plan: BackupPlan, target: Path, progress=None, cancel=None, *,
                 'LAME is required to prepare MP3 audio. Install LAME before starting the backup.')
     target.mkdir(parents=True, exist_ok=True)
     stamp = datetime.now().strftime('%Y%m%d-%H%M%S')
-    prefix = 'MarkIV-Prepared' if plan.source_backup else 'MarkIV-Backup'
+    reference_sources = plan.source_backup or not archival_mode
+    prefix = 'MarkIV-Prepared' if reference_sources else 'MarkIV-Backup'
     folder = create_output_directory(target, f'{prefix}-{stamp}',
                                      random_suffixes=random_suffixes)
-    original_root = plan.source if plan.source_backup else folder
+    original_root = plan.source if reference_sources else folder
+    # Publish only verified paths to playback consumers. A source which goes
+    # missing or becomes unsafe after scanning fails inside its own record.
+    source_paths = {}
+    reserved_outputs = set()
+    excluded_sources = frozenset()
     (folder / '.incomplete').write_text(
         'Backup has not completed. Verify Backup reads manifest.json and any\n'
         'manifest.journal.jsonl to recover saved progress.\n', encoding='utf-8')
     records = [dict(asdict(item), status='pending') for item in plan.files]
+    album_records = [asdict(album) for album in plan.albums]
+    if output_paths is not None:
+        for album in album_records:
+            album['playback_destination'] = album_paths[album['destination']]
     manifest = {'schema_version': 1, 'application': {'name': APP_NAME, 'version': __version__},
                 'created_at': datetime.now(timezone.utc).isoformat(),
                 'source': str(plan.source), 'status': 'in_progress', 'total_bytes': plan.total_bytes,
-                'albums': [asdict(album) for album in plan.albums], 'warnings': list(plan.warnings),
+                'albums': album_records, 'warnings': list(plan.warnings),
                 'files': records, 'errors': list(plan.scan_errors),
                 'options': {'convert_eseq': bool(convert_eseq), 'keep_originals': keep_originals,
                             'split_audio': bool(split_audio),
@@ -734,10 +865,14 @@ def run_backup(plan: BackupPlan, target: Path, progress=None, cancel=None, *,
         manifest['options']['audio_output'] = audio_output
     if plan.source_backup:
         manifest['options']['source_backup'] = True
+    if not archival_mode:
+        manifest['options']['archival_mode'] = False
     errors = manifest['errors']
     copied = verified = bytes_done = converted = conversion_total = 0
     decoded = audio_skipped = 0
     last_emit = 0.0
+    context = ProgressContext(plan)
+    active_context = {}
 
     def emit(message, event='progress', force=False):
         nonlocal last_emit
@@ -745,8 +880,9 @@ def run_backup(plan: BackupPlan, target: Path, progress=None, cancel=None, *,
         if progress and (force or now - last_emit > 0.1):
             progress({'event': event, 'message': message, 'completed': verified,
                       'total': len(records), 'bytes_done': bytes_done,
-                      'bytes_total': plan.total_bytes * (1 if plan.source_backup else 2),
-                      'converted': converted, 'conversion_total': conversion_total})
+                      'bytes_total': plan.total_bytes * (1 if reference_sources else 2),
+                      'converted': converted, 'conversion_total': conversion_total,
+                      **active_context})
             last_emit = now
 
     def read_chunk(size):
@@ -759,19 +895,31 @@ def run_backup(plan: BackupPlan, target: Path, progress=None, cancel=None, *,
     try:
         for index, (item, record) in enumerate(zip(plan.files, records)):
             check_cancel(cancel)
+            source_phase = 'source_verify' if reference_sources else 'source_copy'
+            active_context = context.file(item, source_phase, index + 1, len(records), index)
+            emit(f'Verifying {item.destination}' if reference_sources else f'Copying {item.destination}',
+                 force=True)
             partial = None
             reserved_destination = False
             try:
                 src = _contained(plan.source, item.source)
-                if plan.source_backup:
-                    # Existing archives are immutable inputs. Validate their
-                    # recorded bytes and create only new playback derivatives.
-                    if src.stat().st_size != item.size:
-                        raise ValueError('Archive source size changed since the scan')
+                if reference_sources:
+                    # Playback-only exports retain provenance without copying
+                    # the archive tree. Each consumer rechecks these bytes.
+                    before = src.stat()
+                    if (before.st_size != item.size or
+                            (not plan.source_backup and item.mtime_ns and before.st_mtime_ns != item.mtime_ns)):
+                        raise ValueError('Source changed since the scan; scan again')
                     checksum = _hash(src, cancel, read_chunk)
-                    if not item.expected_sha256 or checksum != item.expected_sha256:
+                    after = src.stat()
+                    if ((before.st_dev, before.st_ino, before.st_size, before.st_mtime_ns, before.st_ctime_ns)
+                            != (after.st_dev, after.st_ino, after.st_size, after.st_mtime_ns, after.st_ctime_ns)):
+                        raise ValueError('Source changed while it was being verified')
+                    if ((plan.source_backup and not item.expected_sha256)
+                            or (item.expected_sha256 and checksum != item.expected_sha256)):
                         raise ValueError('Archive source SHA-256 checksum does not match its manifest')
                     record.update(status='referenced', sha256=checksum)
+                    source_paths[item.source] = src
                     verified += 1
                     continue
                 dst = _contained(folder, item.destination)
@@ -823,6 +971,7 @@ def run_backup(plan: BackupPlan, target: Path, progress=None, cancel=None, *,
                 os.utime(dst, ns=(before.st_atime_ns, before.st_mtime_ns))
                 sync_directory(dst.parent)
                 record.update(status='verified', sha256=expected)
+                source_paths[item.source] = dst
                 copied += 1
                 verified += 1
             except CancelledError:
@@ -840,24 +989,81 @@ def run_backup(plan: BackupPlan, target: Path, progress=None, cancel=None, *,
                 if reserved_destination:
                     dst.unlink(missing_ok=True)
                 journal.append('files', index, record)
-            emit(f'Verified {verified} of {len(records)} files', force=True)
-        cataloged_sources = (_cataloged_source_folders(original_root, records, cancel)
+                active_context = context.file(item, source_phase, index + 1, len(records), index + 1)
+                emit(f'Verified {verified} of {len(records)} files', force=True)
+
+        def catalog_read_error(index, record, exc):
+            nonlocal status, verified
+            message = f'{record["source"]}: Could not verify source catalog: {exc}'
+            record.update(status='failed', error=str(exc))
+            source_paths.pop(record['source'], None)
+            verified -= 1
+            errors.append(message)
+            status = 'incomplete'
+            journal.append('files', index, record)
+            emit(message, event='error', force=True)
+
+        cataloged_sources = (_cataloged_source_folders(
+                                original_root, records, cancel, source_paths=source_paths,
+                                on_read_error=catalog_read_error)
                              if preserve_yamaha_catalogs else set())
+        if not archival_mode:
+            from .deduplication import find_mirrored_albums
+
+            aliases = find_mirrored_albums(
+                album_records, records, scan_errors=plan.scan_errors,
+                scan_error_sources=plan.scan_error_sources, sync_links=plan.sync_links, cancel=cancel,
+            )
+            if aliases:
+                manifest['duplicate_albums'] = aliases
+                albums_by_destination = {album['destination']: album for album in album_records}
+                source_aliases = {}
+                for alias in aliases:
+                    canonical = albums_by_destination[alias['canonical_album']]
+                    duplicate = albums_by_destination[alias['album']]
+                    duplicate['duplicate_of'] = canonical['destination']
+                    duplicate['playback_destination'] = canonical['playback_destination']
+                    source_aliases.update(alias['sources'])
+                for index, record in enumerate(records):
+                    if record['source'] in source_aliases:
+                        record['playback_duplicate_of'] = source_aliases[record['source']]
+                        journal.append('files', index, record)
+                excluded_sources = frozenset(source_aliases)
+                # Album relationships are snapshot metadata, while individual
+                # file provenance keeps the existing journal indexes intact.
+                journal.snapshot()
+        if not archival_mode and cataloged_sources:
+            # A USB album contains all its playback songs together. If one
+            # original subfolder supplies catalogs, use compatible names and
+            # include the other songs in those same output catalogs.
+            album_catalogs = {}
+            for item in plan.files:
+                names = cataloged_sources.get(Path(item.source).parent.as_posix(), set())
+                if names and item.source in output_paths:
+                    album_catalogs.setdefault(output_paths[item.source].parent, set()).update(names)
+            for item in plan.files:
+                if item.source in output_paths:
+                    names = album_catalogs.get(output_paths[item.source].parent)
+                    if names:
+                        cataloged_sources[Path(item.source).parent.as_posix()] = names
         if prepare_audio:
             from .playback import resolve_playback_pairs
             from .playback_export import prepare_playback_copies
             from .solo_export import prepare_solo_midi_copies
 
             if progress:
-                progress({'event': 'audio_prepare', 'completed': 0, 'total': 0, 'audio_total': 0})
+                progress({'event': 'audio_prepare', 'completed': 0, 'total': 0, 'audio_total': 0,
+                          **context.song(None, 'matching', 0, 0, 0)})
             resolution = resolve_playback_pairs(
                 plan, cancel=cancel, progress=progress, work_dir=folder,
-                source_paths={item.source: _contained(original_root, item.destination) for item in plan.files},
+                source_paths=source_paths, excluded_sources=excluded_sources,
             )
             decoded, audio_skipped, audio_failed = prepare_playback_copies(
                 plan, folder, original_root, records, manifest, journal, audio_output,
                 cancel=cancel, progress=progress, generate_yamaha_catalogs=generate_yamaha_catalogs,
                 cataloged_sources=cataloged_sources, resolution=resolution,
+                source_paths=source_paths, output_paths=output_paths, reserved_paths=reserved_outputs,
+                excluded_sources=excluded_sources,
             )
             if audio_failed:
                 status = 'incomplete'
@@ -865,29 +1071,46 @@ def run_backup(plan: BackupPlan, target: Path, progress=None, cancel=None, *,
                 plan, folder, original_root, records, manifest, journal,
                 cancel=cancel, progress=progress, generate_yamaha_catalogs=generate_yamaha_catalogs,
                 cataloged_sources=cataloged_sources, resolution=resolution,
+                source_paths=source_paths, output_paths=output_paths, reserved_paths=reserved_outputs,
+                excluded_sources=excluded_sources,
             )
             decoded += solos
             if solo_failed:
                 status = 'incomplete'
         if convert_eseq:
-            reserved = {_path_key(item.destination) for item in plan.files}
-            reserved.update(_path_key(parent) for item in plan.files
-                            for parent in Path(item.destination).parents)
+            reserved = reserved_outputs if not archival_mode else {_path_key(item.destination) for item in plan.files}
+            if archival_mode:
+                reserved.update(_path_key(parent) for item in plan.files
+                                for parent in Path(item.destination).parents)
+            paired_midi = {pair.midi.source for pair in resolution.pairs} if prepare_audio else set()
+            unresolved = {issue.midi_source for issue in resolution.issues} if prepare_audio else set()
             candidates = []
             for index, (item, record) in enumerate(zip(plan.files, records)):
                 check_cancel(cancel)
-                if record['status'] not in {'verified', 'referenced'} or Path(item.source).suffix.lower() == '.pspg':
+                if (item.source in excluded_sources or record['status'] not in {'verified', 'referenced'}
+                        or Path(item.source).suffix.lower() == '.pspg'):
                     continue
-                original = _contained(original_root, item.destination)
+                if not archival_mode and (item.source in paired_midi
+                                          or (item.original_source or item.source) in unresolved):
+                    continue
+                original = source_paths[item.source]
                 # Recheck the verified copy instead of trusting the scan flag.
                 if is_conversion_candidate(original, item.kind):
                     candidates.append((index, item, record))
             conversion_total = len(candidates)
             midi_root = (_audio_pair_root(folder, plan, 'Yamaha MIDI')
                          if generate_yamaha_catalogs or cataloged_sources else None)
-            for original_index, item, original_record in candidates:
+            for song_completed, (original_index, item, original_record) in enumerate(candidates):
                 check_cancel(cancel)
-                if generate_yamaha_catalogs or Path(item.source).parent.as_posix() in cataloged_sources:
+                active_context = context.song(item, 'conversion', song_completed + 1,
+                                              conversion_total, song_completed)
+                if not archival_mode:
+                    relative = Path(str(_audio_pair_stem(
+                        folder, Path(), output_paths[item.source], reserved,
+                        short_names=(generate_yamaha_catalogs or Path(item.source).parent.as_posix() in cataloged_sources),
+                        extensions=('.mid',),
+                    )) + '.mid')
+                elif generate_yamaha_catalogs or Path(item.source).parent.as_posix() in cataloged_sources:
                     stem = _short_playback_stem(
                         folder, midi_root / Path(item.destination).parent, Path(item.source).name, reserved,
                     )
@@ -903,7 +1126,7 @@ def run_backup(plan: BackupPlan, target: Path, progress=None, cancel=None, *,
                     check_cancel(cancel)
                     if shutil.disk_usage(folder).free < _midi_conversion_allowance(item) + _manifest_allowance(plan):
                         raise ValueError('Not enough free space for the MIDI conversion and manifest.')
-                    original = _contained(original_root, item.destination)
+                    original = source_paths[item.source]
                     data = _read_conversion_source(original, original_record['sha256'], cancel)
                     title = item.metadata.get('title')
                     if item.metadata.get('metadata_source') == 'Original filename':
@@ -931,6 +1154,8 @@ def run_backup(plan: BackupPlan, target: Path, progress=None, cancel=None, *,
                     emit(message, event='error', force=True)
                 finally:
                     journal.append('derivatives', len(manifest['derivatives']) - 1, record)
+                    active_context = context.song(item, 'conversion', song_completed + 1,
+                                                  conversion_total, song_completed + 1)
                 if record['status'] == 'verified' and not keep_originals:
                     # The verified MIDI and its journal entry are already
                     # durable before removing any copied original. Cancellation
@@ -962,7 +1187,7 @@ def run_backup(plan: BackupPlan, target: Path, progress=None, cancel=None, *,
         if (generate_yamaha_catalogs or cataloged_sources) and _write_yamaha_catalogs(
                 plan, folder, records, manifest, journal, cancel,
                 cataloged_sources=None if generate_yamaha_catalogs else cataloged_sources,
-                original_root=original_root):
+                original_root=original_root, source_paths=source_paths, merge_albums=not archival_mode):
             status = 'incomplete'
         check_cancel(cancel)
     except CancelledError:
@@ -982,41 +1207,12 @@ def run_backup(plan: BackupPlan, target: Path, progress=None, cancel=None, *,
                     copied=copied, verified=verified, converted=converted,
                     decoded=decoded, audio_skipped=audio_skipped)
     journal.finish()
-    conversion_note = (
-        ('Cataloged E-SEQ conversions are additional MIDI files in Yamaha MIDI; other conversions stay beside the originals.\n'
-         if generate_yamaha_catalogs or preserve_yamaha_catalogs else
-         'Optional E-SEQ conversions are additional MIDI files beside the originals.\n')
-        if keep_originals else
-        'Successfully converted E-SEQ copies are replaced by verified MIDI files.\n'
-        'Unconverted originals and files whose conversion failed are retained.\n'
-    )
-    (folder / 'README.txt').write_text(
-        f'{APP_NAME} {APP_DISPLAY_VERSION}\nCreated by a tool from {COMPANY_NAME}.\n\n'
-        f'Status: {status}\nVerified originals: {verified}/{len(records)}\n'
-        f'Converted MIDI copies: {converted}\n'
-        f'Playback format: {audio_output or (MIDI_MP3 if split_audio else "originals")}\n'
-        f'Prepared playback songs: {decoded}; audio files left unchanged: {audio_skipped}\n\n'
-        + (f'Originals remain in the source archive: {plan.source}\n'
-           'This folder contains new playback files and a record of their verified sources.\n'
-           if plan.source_backup else '') +
-        'Retained original-format files have unchanged contents.\n'
-        + conversion_note +
-        'manifest.json records original paths, recovered titles, and SHA-256 checksums.\n'
-        'Its derivatives list records converted MIDI files separately from originals.\n'
-        'Yamaha MIDI contains cataloged E-SEQ conversions when compatible preparation is selected.\n'
-        'PDISK.MNG and PSONG.MNG beside playback MIDI preserve recovered album and song titles.\n'
-        'Playback files are in Paired MIDI and MP3 or Encoded WAV (or a numbered variant).\n'
-        'Standalone MIDI performances are in MIDI, with the same album organization.\n'
-        'For ENSPIRE USB playback, copy each desired album folder from that tree;\n'
-        'keep the matching .mid and .mp3 filenames together. Audio originals stay in the archive.\n'
-        'The control channel is removed only from successfully decoded music copies.\n'
-        'Hardware timing and MP3 decoder delay handling still require a piano playback check.\n'
-        'Replaced original records identify their MIDI replacement.\n'
-        '_metadata/original retains available database and catalog source files.\n'
-        'PianoSoft packages and presentation assets retain their original contents.\n'
-        'This is a music archive, not a bootable disk image or an automatic piano restore.\n', encoding='utf-8')
+    from .readme import build_readme
+
+    (folder / 'README.txt').write_text(build_readme(manifest), encoding='utf-8')
     if status == 'complete':
         (folder / '.incomplete').unlink()
+    active_context = {}
     emit(f'Backup {status}: {verified} files verified', event=status, force=True)
     return BackupResult(folder, status, copied, verified, errors, converted, decoded, audio_skipped,
                         manifest['warnings'])
@@ -1039,7 +1235,8 @@ def verify_backup(folder: Path, progress=None, cancel=None) -> list[str]:
             path = _contained(folder, rel)
             replacement_status = record.get('status') in {'replaced', 'replacement_pending'}
             if index < len(manifest['files']) and record.get('status') == 'referenced':
-                if (manifest.get('options', {}).get('source_backup') is not True
+                if ((manifest.get('options', {}).get('source_backup') is not True
+                     and manifest.get('options', {}).get('archival_mode') is not False)
                         or not re.fullmatch(r'[0-9a-fA-F]{64}', str(record.get('sha256', '')))):
                     raise ValueError('Invalid original archive reference')
                 # Portable playback exports record original provenance. Verify

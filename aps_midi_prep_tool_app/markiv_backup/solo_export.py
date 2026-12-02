@@ -9,6 +9,7 @@ import shutil
 import mido
 
 from .library import CancelledError, check_cancel
+from .progress import ProgressContext
 
 
 def _contains_performance(payload, cancel):
@@ -25,7 +26,8 @@ def _contains_performance(payload, cancel):
 
 def prepare_solo_midi_copies(plan, folder, original_root, records, manifest, journal,
                              *, cancel=None, progress=None, generate_yamaha_catalogs=False,
-                             cataloged_sources=(), resolution=None):
+                             cataloged_sources=(), resolution=None, source_paths=None,
+                             output_paths=None, reserved_paths=None, excluded_sources=frozenset()):
     """Copy playable MIDI whose catalog does not require separate accompaniment.
 
     The source bytes are checked and parsed as one immutable in-memory snapshot.
@@ -38,32 +40,36 @@ def prepare_solo_midi_copies(plan, folder, original_root, records, manifest, jou
     )
     from .playback import resolve_playback_pairs
 
+    if source_paths is None:
+        source_paths = {item.source: _contained(original_root, item.destination) for item in plan.files}
     if resolution is None:
         resolution = resolve_playback_pairs(
             plan, cancel=cancel, progress=progress, work_dir=folder,
-            source_paths={item.source: _contained(original_root, item.destination) for item in plan.files},
+            source_paths=source_paths, excluded_sources=excluded_sources,
         )
     paired = {pair.midi.source for pair in resolution.pairs}
     unresolved = {issue.midi_source for issue in resolution.issues}
     candidates = [
         (index, item, record)
         for index, (item, record) in enumerate(zip(plan.files, records))
-        if item.kind not in {'Metadata', 'PianoSoft package'}
+        if item.source not in excluded_sources and item.kind not in {'Metadata', 'PianoSoft package'}
         and (item.kind == 'MIDI' or Path(item.source).suffix.lower() in {'.mid', '.midi'})
         and PurePosixPath(item.original_source or item.source).parts[:2] != ('songs', 'pspg')
         and item.source not in paired
         and (item.original_source or item.source) not in unresolved
         and record['status'] in {'verified', 'referenced'}
     ]
-    root = _audio_pair_root(folder, plan, 'MIDI')
-    reserved = set()
+    root = Path() if output_paths is not None else _audio_pair_root(folder, plan, 'MIDI')
+    reserved = set() if reserved_paths is None else reserved_paths
     prepared = failed = 0
+    context = ProgressContext(plan)
 
-    def emit(item, completed):
+    def emit(item, song_index, completed):
         if progress:
             progress({'event': 'audio_prepare', 'message': f'Preparing {item.destination}',
                       'completed': completed, 'total': len(candidates),
-                      'audio_total': len(candidates), 'decoded': prepared})
+                      'audio_total': len(candidates), 'decoded': prepared,
+                      **context.song(item, 'solo', song_index, len(candidates), completed)})
 
     for completed, (index, item, record) in enumerate(candidates):
         check_cancel(cancel)
@@ -73,11 +79,11 @@ def prepare_solo_midi_copies(plan, folder, original_root, records, manifest, jou
         derivative = None
         derivative_index = None
         journal.append('files', index, record)
-        emit(item, completed)
+        emit(item, completed + 1, completed)
         try:
             if shutil.disk_usage(folder).free < max(item.size, 64 * 1024) + _manifest_allowance(plan):
                 raise ValueError('Not enough free space for standalone MIDI preparation and the manifest.')
-            original = _contained(original_root, item.destination)
+            original = source_paths[item.source]
             payload = _read_conversion_source(original, record['sha256'], cancel)
             if not _contains_performance(payload, cancel):
                 # Catalog wrappers and setup-only files are preserved in the
@@ -85,7 +91,7 @@ def prepare_solo_midi_copies(plan, folder, original_root, records, manifest, jou
                 details.update(status='not_applicable', reason='The MIDI contains no played notes.')
                 continue
             stem = _audio_pair_stem(
-                folder, root, item.destination, reserved,
+                folder, root, output_paths[item.source] if output_paths is not None else item.destination, reserved,
                 short_names=(generate_yamaha_catalogs or
                              Path(item.source).parent.as_posix() in cataloged_sources),
                 extensions=('.mid',),
@@ -121,5 +127,5 @@ def prepare_solo_midi_copies(plan, folder, original_root, records, manifest, jou
                 progress({'event': 'error', 'message': message})
         finally:
             journal.append('files', index, record)
-            emit(item, completed + 1)
+            emit(item, completed + 1, completed + 1)
     return prepared, failed
