@@ -48,6 +48,12 @@ def qt_application():
 
 @pytest.fixture(autouse=True)
 def _clean_up_test_widgets(qt_application):
+    # Pytest retains fixture values until after teardown. Collect at the next
+    # test's setup, once those references and monkeypatch's saved bound methods
+    # have been released. Otherwise deleted Qt wrapper cycles can be collected
+    # during a later QObject constructor or by a worker thread.
+    gc.collect()
+    QCoreApplication.sendPostedEvents(None, QEvent.DeferredDelete)
     # Broader-scoped fixtures are already initialized. Retaining the wrappers
     # also prevents Python IDs from being reused during this test.
     existing_widgets = set(qt_application.topLevelWidgets())
@@ -67,6 +73,3 @@ def _clean_up_test_widgets(qt_application):
     # loop. Dispatch only deletions here, not timers left behind by a test whose
     # monkeypatches have already been undone.
     QCoreApplication.sendPostedEvents(None, QEvent.DeferredDelete)
-    if created_widgets:
-        gc.collect()
-        QCoreApplication.sendPostedEvents(None, QEvent.DeferredDelete)
