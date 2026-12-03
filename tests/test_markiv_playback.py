@@ -46,7 +46,7 @@ def _midi(root, source='songs/pianosoft/1/01.mid', *, cd_track=None, fingerprint
     midi = mido.MidiFile(type=0, ticks_per_beat=480)
     midi.tracks.append(track)
     midi.save(path)
-    item = PlannedFile(str(path.relative_to(root)), str(path.relative_to(root)), path.stat().st_size,
+    item = PlannedFile(path.relative_to(root).as_posix(), path.relative_to(root).as_posix(), path.stat().st_size,
                        'MIDI', metadata)
     item.original_source = source
     return item
@@ -56,7 +56,7 @@ def _audio(root, source='songs/audio/9/track-03.WAV', *, archive=None, **metadat
     path = root / (archive or source)
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_bytes(b'audio placeholder; resolving does not read PCM')
-    item = PlannedFile(str(path.relative_to(root)), str(path.relative_to(root)), path.stat().st_size,
+    item = PlannedFile(path.relative_to(root).as_posix(), path.relative_to(root).as_posix(), path.stat().st_size,
                        'WAV' if path.suffix.lower() == '.wav' else 'MP3', metadata)
     item.original_source = source
     return item

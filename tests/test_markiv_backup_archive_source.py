@@ -139,7 +139,8 @@ def test_archive_accepts_verified_replacement_only_when_original_was_intentional
 def test_archive_does_not_follow_links(tmp_path, link_parent):
     root = tmp_path / 'backup'
     record = _record(root, 'songs/user/1/song.mid', 'User/Album/song.mid')
-    _manifest(root, [record])
+    good = _record(root, 'songs/user/2/good.mid', 'User/Other/good.mid')
+    _manifest(root, [record, good])
     target = root / ('User/Album' if link_parent else record['destination'])
     outside = tmp_path / ('external' if link_parent else 'external.mid')
     target.rename(outside)
@@ -147,5 +148,51 @@ def test_archive_does_not_follow_links(tmp_path, link_parent):
         target.symlink_to(outside, target_is_directory=link_parent)
     except (OSError, NotImplementedError):
         pytest.skip('Creating symbolic links is not available')
-    with pytest.raises(ValueError, match='Path escapes|Symbolic links'):
-        scan_library(root)
+    plan = scan_library(root)
+    assert [item.original_source for item in plan.files] == [good['source']]
+    assert len(plan.scan_errors) == 1
+    assert 'Symbolic links' in plan.scan_errors[0]
+    assert plan.scan_error_sources == {plan.scan_errors[0]: record['source']}
+
+
+def test_archive_isolates_unsafe_intentional_replacement_with_original_identity(tmp_path):
+    good = _record(tmp_path, 'songs/user/2/good.mid', 'User/Other/good.mid')
+    record = _record(tmp_path, 'songs/diag/1/song.FIL', 'Diagnostics/Album/song.FIL', kind='E-SEQ')
+    (tmp_path / record['destination']).unlink()
+    replacement = _record(tmp_path, record['source'], 'Diagnostics/Album/song.mid')
+    replacement['original'] = record['destination']
+    record.update(status='replaced', replacement=replacement['destination'])
+    _manifest(tmp_path, [record, good], derivatives=[replacement],
+              options={'convert_eseq': True, 'keep_originals': False})
+    path = tmp_path / replacement['destination']
+    path.unlink()
+    try:
+        path.symlink_to(tmp_path / good['destination'])
+    except (OSError, NotImplementedError):
+        pytest.skip('Creating symbolic links is not available')
+
+    plan = scan_library(tmp_path)
+
+    assert [item.original_source for item in plan.files] == [good['source']]
+    assert len(plan.scan_errors) == 1
+    assert plan.scan_error_sources == {plan.scan_errors[0]: record['source']}
+
+
+@pytest.mark.parametrize('field', ('source', 'destination'))
+def test_unsafe_archive_file_cannot_hide_ambiguous_manifest_records(tmp_path, field):
+    bad = _record(tmp_path, 'songs/diag/1/bad.mid', 'Diagnostics/Album/bad.mid')
+    good = _record(tmp_path, 'songs/user/2/good.mid', 'User/Other/good.mid')
+    # A skipped file must still reserve its manifest identity for validation.
+    (tmp_path / bad['destination']).unlink()
+    duplicate = dict(good, **{field: bad[field]})
+    _manifest(tmp_path, [bad, duplicate, good])
+    with pytest.raises(ValueError, match='Ambiguous duplicate'):
+        scan_library(tmp_path)
+
+
+def test_archive_with_no_usable_music_still_rejects_scan(tmp_path):
+    record = _record(tmp_path, 'songs/user/1/song.mid', 'User/Album/song.mid')
+    (tmp_path / record['destination']).unlink()
+    _manifest(tmp_path, [record])
+    with pytest.raises(ValueError, match='No verified music'):
+        scan_library(tmp_path)

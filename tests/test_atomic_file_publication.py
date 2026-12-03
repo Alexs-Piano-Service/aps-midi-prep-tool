@@ -28,6 +28,21 @@ def test_unsupported_links_copy_and_verify_without_consuming_stage(tmp_path, uns
     assert destination.read_bytes() == content
 
 
+def test_fallback_preserves_requested_stage_timestamp_and_returns_valid_receipt(tmp_path, unsupported_links):
+    staged, destination = tmp_path / 'staged.mid', tmp_path / 'output.mid'
+    staged.write_bytes(b'prepared output')
+    os.utime(staged, ns=(1600000000123456700, 1600000000123456700))
+    receipts = []
+
+    atomic_file.publish_new_file(staged, destination, preserve_timestamps=True,
+                                 published_callback=receipts.append)
+
+    assert destination.read_bytes() == staged.read_bytes()
+    assert destination.stat().st_mtime_ns == staged.stat().st_mtime_ns
+    assert len(receipts) == 1
+    assert receipts[0].check_unchanged()
+
+
 def test_destination_created_at_fallback_boundary_is_not_overwritten(tmp_path, monkeypatch):
     staged, destination = tmp_path / "staged.wav", tmp_path / "output.wav"
     staged.write_bytes(b"prepared")

@@ -183,13 +183,13 @@ def _scan_archive(source: Path, progress, cancel) -> BackupPlan:
             raise ValueError(f'Ambiguous duplicate backup file record: {original}')
         seen_sources.add(original)
         seen_destinations.add(destination.casefold())
-        # Reject paths that escape the archive or pass through links even when
-        # a missing original might otherwise be replaced by a derivative.
+        # Isolate unsafe files without substituting generated derivatives.
+        # Manifest syntax and identity checks above remain fatal.
         try:
             path = _contained(source, destination)
             missing_original = (record.get('status') in {'replaced', 'replacement_pending'}
                                 and not path.exists())
-        except OSError as exc:
+        except (OSError, ValueError) as exc:
             message = f'{destination}: {exc}'
             scan_errors.append(message)
             scan_error_sources[message] = original
@@ -211,7 +211,7 @@ def _scan_archive(source: Path, progress, cancel) -> BackupPlan:
             destination = _archive_relative(chosen.get('destination'))
             try:
                 path = _contained(source, destination)
-            except OSError as exc:
+            except (OSError, ValueError) as exc:
                 message = f'{destination}: {exc}'
                 scan_errors.append(message)
                 scan_error_sources[message] = original

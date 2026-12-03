@@ -21,6 +21,7 @@ from .library import BackupPlan, CancelledError, check_cancel, is_conversion_can
 from .paths import is_link
 from .progress import ProgressContext
 from ..eseq_converter import convert_eseq_bytes_to_midi_bytes
+from ..helpers.atomic_file import publish_new_file
 from ..helpers.output_names import create_output_directory
 from ..helpers.portable_filename import is_windows_device_name
 from ..rename_recovery import sync_directory
@@ -51,14 +52,14 @@ def _contained(root: Path, relative: str) -> Path:
     p = Path(relative)
     if p.is_absolute() or not p.parts or '..' in p.parts:
         raise ValueError(f'Unsafe relative path: {relative}')
-    result = root / p
+    result = root
+    # Check from the root outwards, before resolving any symlink target.
+    for component in p.parts:
+        result = result / component
+        if is_link(result):
+            raise ValueError(f'Symbolic links are not followed: {relative}')
     if not _within(result.resolve(), root.resolve()):
         raise ValueError(f'Path escapes its root: {relative}')
-    for parent in [result, *result.parents]:
-        if parent == root:
-            break
-        if is_link(parent):
-            raise ValueError(f'Symbolic links are not followed: {relative}')
     return result
 
 
@@ -387,7 +388,6 @@ def _write_derivative(path: Path, payload: bytes, cancel=None) -> str:
     """Publish a complete, read-back verified derivative with an exclusive name."""
     out_fd, out_name = tempfile.mkstemp(prefix='.convert-', suffix='.partial', dir=path.parent)
     partial = Path(out_name)
-    reserved = False
     try:
         with os.fdopen(out_fd, 'wb') as stream:
             for offset in range(0, len(payload), CHUNK_SIZE):
@@ -398,18 +398,11 @@ def _write_derivative(path: Path, payload: bytes, cancel=None) -> str:
         expected = hashlib.sha256(payload).hexdigest()
         if _hash(partial, cancel) != expected:
             raise ValueError('Converted MIDI SHA-256 read-back verification failed')
-        check_cancel(cancel)
-        with path.open('xb'):
-            pass
-        reserved = True
-        os.replace(partial, path)
-        reserved = False
+        publish_new_file(partial, path, check_cancel=lambda: check_cancel(cancel))
         sync_directory(path.parent)
         return expected
     finally:
         partial.unlink(missing_ok=True)
-        if reserved:
-            path.unlink(missing_ok=True)
 
 
 def _audio_pair_root(folder, plan, name='Paired MIDI and MP3'):
@@ -900,7 +893,6 @@ def run_backup(plan: BackupPlan, target: Path, progress=None, cancel=None, *,
             emit(f'Verifying {item.destination}' if reference_sources else f'Copying {item.destination}',
                  force=True)
             partial = None
-            reserved_destination = False
             try:
                 src = _contained(plan.source, item.source)
                 if reference_sources:
@@ -960,15 +952,11 @@ def run_backup(plan: BackupPlan, target: Path, progress=None, cancel=None, *,
                     raise ValueError('SHA-256 read-back verification failed')
                 if dst.exists() or is_link(dst):
                     raise ValueError('Destination already exists; refusing to overwrite it')
-                # Reserve our name exclusively, then publish the verified bytes.
-                # Unlike hard links this also works on FAT/exFAT backup disks.
-                with dst.open('xb'):
-                    pass
-                reserved_destination = True
-                os.replace(partial, dst)
-                reserved_destination = False
-                partial = None
-                os.utime(dst, ns=(before.st_atime_ns, before.st_mtime_ns))
+                # Set metadata on the private stage, never on a later occupant
+                # of the public path. The helper also supports FAT/exFAT copies.
+                os.utime(partial, ns=(before.st_atime_ns, before.st_mtime_ns))
+                publish_new_file(partial, dst, check_cancel=lambda: check_cancel(cancel),
+                                 preserve_timestamps=True)
                 sync_directory(dst.parent)
                 record.update(status='verified', sha256=expected)
                 source_paths[item.source] = dst
@@ -986,8 +974,6 @@ def run_backup(plan: BackupPlan, target: Path, progress=None, cancel=None, *,
             finally:
                 if partial is not None:
                     partial.unlink(missing_ok=True)
-                if reserved_destination:
-                    dst.unlink(missing_ok=True)
                 journal.append('files', index, record)
                 active_context = context.file(item, source_phase, index + 1, len(records), index + 1)
                 emit(f'Verified {verified} of {len(records)} files', force=True)

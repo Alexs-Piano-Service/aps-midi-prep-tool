@@ -45,6 +45,17 @@ with release sections grouped by version and date.
 
 ### Fixed
 
+- Keep real QObject signal receivers in audio-export action tests and verify
+  that completion and failure notifications run on the GUI thread. Include Qt
+  and binding versions in the pytest header for native-crash diagnosis.
+- Publish Mark IV originals, prepared MIDI, and Yamaha catalogs through the
+  shared exclusive file helper, preserving competing files and reporting
+  retained recovery copies when publication fails or is cancelled.
+- Use portable paths in Mark IV playback test fixtures so Windows progress
+  tests match songs to their albums.
+- Isolate unsafe files already present in an archive as attributed scan errors,
+  allowing USB preparation to skip diagnostic links and recover intact music.
+  Reject links before resolving their targets and retain malformed-manifest checks.
 - Isolate PHP receiver regression tests from host PHP settings and extensions,
   and allow slower CLI startup on Windows CI.
 - Compare Mark IV result-folder paths consistently in regression tests so

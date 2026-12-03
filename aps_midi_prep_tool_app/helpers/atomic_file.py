@@ -219,8 +219,31 @@ def _rename_noreplace(source, destination):
                       os.fsdecode(destination))
 
 
+def _set_file_times(descriptor, atime_ns, mtime_ns):
+    """Set timestamps through the owned handle, never by reopening its path."""
+    if os.name != "nt":
+        os.utime(descriptor, ns=(atime_ns, mtime_ns))
+        return
+    # Python 3.11's Windows utime accepts paths only. Keep the handle from
+    # exclusive creation so a renamed/replaced destination cannot be modified.
+    import msvcrt
+    from ctypes import wintypes
+
+    def filetime(value):
+        ticks = value // 100 + 116444736000000000
+        return wintypes.FILETIME(ticks & 0xffffffff, ticks >> 32)
+
+    atime, mtime = filetime(atime_ns), filetime(mtime_ns)
+    set_times = ctypes.WinDLL("kernel32", use_last_error=True).SetFileTime
+    set_times.argtypes = [wintypes.HANDLE, ctypes.POINTER(wintypes.FILETIME),
+                         ctypes.POINTER(wintypes.FILETIME), ctypes.POINTER(wintypes.FILETIME)]
+    set_times.restype = wintypes.BOOL
+    if not set_times(msvcrt.get_osfhandle(descriptor), None, ctypes.byref(atime), ctypes.byref(mtime)):
+        raise ctypes.WinError(ctypes.get_last_error())
+
+
 def publish_new_file(staged_path, destination, *, check_cancel=None, published_callback=None,
-                     allow_copy=True, consume_staged=False):
+                     allow_copy=True, consume_staged=False, preserve_timestamps=False):
     """Publish an already-verified file without replacing an existing path.
 
     A hard link publishes atomically where supported. FAT/exFAT and other
@@ -237,6 +260,8 @@ def publish_new_file(staged_path, destination, *, check_cancel=None, published_c
     In that mode, ``consume_staged=True`` also permits Linux's atomic exclusive
     rename when links are unavailable. Only private, disposable stages may
     opt in: a successful rename consumes the staged path.
+    ``preserve_timestamps=True`` applies the stage's timestamps to a fallback
+    copy through its exclusive creation handle, before readback verification.
     """
     def check():
         if check_cancel is not None:
@@ -320,6 +345,8 @@ def publish_new_file(staged_path, destination, *, check_cancel=None, published_c
                     digest.update(chunk)
                 outgoing.flush()
                 os.fsync(outgoing.fileno())
+                if preserve_timestamps:
+                    _set_file_times(outgoing.fileno(), source_stat.st_atime_ns, source_stat.st_mtime_ns)
             source_after = os.fstat(incoming.fileno())
             if source_identity != (source_after.st_dev, source_after.st_ino, source_after.st_size,
                                    source_after.st_mtime_ns, source_after.st_ctime_ns):

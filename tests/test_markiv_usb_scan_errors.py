@@ -1,5 +1,6 @@
 """Only scan failures with known diagnostic provenance are omitted from USB work."""
 
+import builtins
 import errno
 import io
 import json
@@ -131,3 +132,64 @@ def test_usb_does_not_suppress_unattributed_errors_that_mention_diagnostics(tmp_
     assert result.status == 'incomplete'
     assert error in result.errors
     assert (result.folder / '.incomplete').exists()
+
+
+@pytest.mark.parametrize('music_failure', (False, True))
+@pytest.mark.parametrize('link_kind', ('outside', 'inside', 'missing', 'loop', 'parent'))
+def test_archive_with_unsafe_diagnostic_files_can_prepare_intact_music(
+        tmp_path, monkeypatch, music_failure, link_kind):
+    source, unavailable = _source(tmp_path, music_failure)
+    archive = backup.run_backup(library.scan_library(source), tmp_path / 'archives')
+    assert archive.status == 'complete', archive.errors
+    manifest = json.loads((archive.folder / 'manifest.json').read_text())
+    bad_files = [archive.folder / row['destination'] for row in manifest['files']
+                 if row['source'] in unavailable]
+    blocked_reads = set()
+    for number, path in enumerate(bad_files):
+        payload = path.read_bytes()
+        path.unlink()
+        target = tmp_path / f'external-{number}.mid'
+        link = path
+        if link_kind == 'parent':
+            link = path.parent
+            link.rmdir()
+            target = tmp_path / f'external-{number}'
+            target.mkdir()
+            (target / path.name).write_bytes(payload)
+            blocked_reads.add(target / path.name)
+        elif link_kind == 'inside':
+            target = archive.folder / f'unlisted-{number}.mid'
+            target.write_bytes(payload)
+        elif link_kind == 'outside':
+            target.write_bytes(payload)
+        elif link_kind == 'loop':
+            target = path
+        try:
+            link.symlink_to(target, target_is_directory=link_kind == 'parent')
+        except (OSError, NotImplementedError):
+            pytest.skip('Creating symbolic links is not available')
+        blocked_reads.update((path, target))
+
+    open_path = Path.open
+    open_builtin = builtins.open
+    open_fd = library.os.open
+
+    def guarded_open(path, *args, **kwargs):
+        assert path not in blocked_reads, f'Unsafe archive file was opened: {path}'
+        return open_path(path, *args, **kwargs)
+
+    def guarded_builtin(path, *args, **kwargs):
+        assert isinstance(path, int) or Path(path) not in blocked_reads
+        return open_builtin(path, *args, **kwargs)
+
+    def guarded_fd(path, *args, **kwargs):
+        assert Path(path) not in blocked_reads
+        return open_fd(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, 'open', guarded_open)
+    monkeypatch.setattr(builtins, 'open', guarded_builtin)
+    monkeypatch.setattr(library.os, 'open', guarded_fd)
+    plan = library.scan_library(archive.folder)
+    assert set(plan.scan_error_sources.values()) == set(unavailable)
+    assert all(item.original_source not in unavailable for item in plan.files)
+    _assert_scan_error_policy(plan, tmp_path, music_failure)

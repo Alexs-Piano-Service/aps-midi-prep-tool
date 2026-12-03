@@ -542,16 +542,16 @@ def test_verification_accepts_original_tool_manifests_without_derivatives(tmp_pa
 
 
 @pytest.mark.parametrize('prefix', ['.copy-', '.convert-'])
-def test_failed_publication_removes_empty_reservation_and_partial(tmp_path, monkeypatch, prefix):
+def test_failed_publication_leaves_no_destination_or_partial(tmp_path, monkeypatch, prefix):
     source = _source(tmp_path, {'songs/user/1/OLD.FIL': _fil()})
-    replace = backup.os.replace
+    publish = backup.publish_new_file
 
-    def fail_publication(src, dst):
+    def fail_publication(src, dst, **kwargs):
         if Path(src).name.startswith(prefix):
             raise PermissionError('Could not publish verified file')
-        return replace(src, dst)
+        return publish(src, dst, **kwargs)
 
-    monkeypatch.setattr(backup.os, 'replace', fail_publication)
+    monkeypatch.setattr(backup, 'publish_new_file', fail_publication)
     result = backup.run_backup(scan_library(source), tmp_path / 'backup', convert_eseq=True)
 
     assert result.status == 'incomplete'

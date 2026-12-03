@@ -39,7 +39,7 @@ def test_selected_action_approves_final_filename_and_keeps_that_approval(
     dialog.soundfont_combo.setCurrentIndex(dialog.soundfont_combo.count() - 1)
     monkeypatch.setattr(main_window, "_find_fluidsynth_command", lambda: "fluidsynth")
     monkeypatch.setattr(main_window, "_find_lame_command", lambda: "lame")
-    confirmations, render_threads, successes, failures, warnings, temporary_paths = [], [], [], [], [], []
+    confirmations, render_threads, notices, warnings, temporary_paths = [], [], [], [], []
     gui_thread = threading.get_ident()
 
     def choose(*_args, **kwargs):
@@ -79,13 +79,24 @@ def test_selected_action_approves_final_filename_and_keeps_that_approval(
         assert Path(output_path) != destination
         Path(output_path).write_bytes(b"complete exported audio")
 
+    def information(parent, _title, message):
+        assert parent is dialog
+        assert threading.get_ident() == gui_thread
+        notices.append(message)
+
+    def warning(parent, _title, message, **kwargs):
+        assert parent is dialog
+        assert threading.get_ident() == gui_thread
+        warnings.append((message, kwargs.get("detailed_text")))
+
+    # Keep the QObject-bound receivers intact. Replacing them with list.append
+    # changes the connection context and bypasses the real GUI-thread handlers.
     monkeypatch.setattr(main_window.QFileDialog, "getSaveFileName", choose)
     monkeypatch.setattr(main_window.QMessageBox, "question", confirm)
-    monkeypatch.setattr(main_window.QMessageBox, "warning", lambda _parent, _title, message: warnings.append(message))
+    monkeypatch.setattr(main_window.QMessageBox, "information", information)
+    monkeypatch.setattr(main_window.QMessageBox, "warning", warning)
     monkeypatch.setattr(main_window, "_render_midi_file_to_wav", render)
     monkeypatch.setattr(main_window, "_convert_wav_for_audio_export", convert)
-    monkeypatch.setattr(dialog, "_on_inspection_render_finished", successes.append)
-    monkeypatch.setattr(dialog, "_on_inspection_render_failed", failures.append)
 
     dialog.render_selected_song_action.trigger()
 
@@ -108,11 +119,20 @@ def test_selected_action_approves_final_filename_and_keeps_that_approval(
     assert len(render_threads) == int(should_render)
     assert all(thread_id != gui_thread for thread_id in render_threads)
     expected_success = decision in {"accept", "new"}
-    assert successes == ([str(destination)] if expected_success else [])
-    assert bool(failures) == (decision in {
+    assert len(notices) == int(expected_success)
+    if expected_success:
+        assert str(destination) in notices[0]
+        assert dialog.preview_progress_label.text() == f"Rendered song: {destination}"
+    render_failed = decision in {
         "appears_during_render", "replaced_during_render", "edited_during_render",
-    })
-    assert bool(warnings) == (decision == "replaced_during_confirmation")
+    }
+    assert len(warnings) == int(render_failed or decision == "replaced_during_confirmation")
+    if render_failed:
+        assert warnings[0][1], "Publication failure must retain its error details"
+        assert dialog.preview_progress_label.text() == "Song render failed."
+    elif warnings:
+        assert "The output changed" in warnings[0][0]
+        assert warnings[0][1] is None
     expected_audio = (
         b"complete exported audio" if expected_success else
         original_audio if decision == "decline" else competing_audio

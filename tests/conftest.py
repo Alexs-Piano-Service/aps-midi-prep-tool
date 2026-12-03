@@ -13,9 +13,20 @@ if sys.platform == "win32" and os.environ["QT_QPA_PLATFORM"].split(":", 1)[0] ==
     # Without this it measures placeholder boxes instead of real text.
     os.environ.setdefault("QT_QPA_FONTDIR", str(Path(os.environ.get("WINDIR", "C:/Windows")) / "Fonts"))
 
-from PySide6.QtCore import QCoreApplication, QEvent
+import PySide6
+import shiboken6
+from PySide6.QtCore import QCoreApplication, QEvent, qVersion
 from PySide6.QtGui import QFont, QFontDatabase
 from PySide6.QtWidgets import QApplication
+
+
+def pytest_report_header():
+    # Keep native-crash reports useful even when pytest cannot finish its XML.
+    return (
+        f"Qt runtime: PySide6 {PySide6.__version__}, Qt {qVersion()}, "
+        f"shiboken6 {shiboken6.__version__}; "
+        f"QT_QPA_PLATFORM={os.environ['QT_QPA_PLATFORM']}"
+    )
 
 
 @pytest.fixture(scope="session")
