@@ -7099,10 +7099,17 @@ class FileInspectionDialog(QDialog):
             channel_used = channel in used_channels
             if channel_used:
                 row, column = channel_positions[channel]
-                self.channel_grid.addWidget(checkbox, row, column)
-                self.channel_grid.addWidget(program_combo, row, column + 1)
-                self.channel_grid.addWidget(slider, row, column + 2)
-                self.channel_grid.addWidget(value_label, row, column + 3)
+                for offset, widget in enumerate((checkbox, program_combo, slider, value_label)):
+                    index = self.channel_grid.indexOf(widget)
+                    target_column = column + offset
+                    if self.channel_grid.getItemPosition(index) == (row, target_column, 1, 1):
+                        continue
+                    # addWidget() deletes an existing widget's QLayoutItem.
+                    # PySide can retain its wrapper with a dangling C++ pointer,
+                    # which can later collide with a new QObject (e.g. QThread).
+                    # Move the owned item itself so its wrapper stays valid.
+                    item = self.channel_grid.takeAt(index)
+                    self.channel_grid.addItem(item, row, target_column)
             if program_combo is not None:
                 programs = info.get("programs") or []
                 if len(programs) == 1:
