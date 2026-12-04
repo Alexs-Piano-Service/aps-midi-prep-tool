@@ -45,6 +45,15 @@ with release sections grouped by version and date.
 
 ### Fixed
 
+- Use consistent capitalization for the **Reset Preparation** menu command.
+- Restore selected File Inspection instruments and channel levels after MIDI
+  receiver resets, including resets later in SoundFont exports.
+- Reject USB MIDI playback that uses multiple MIDI ports before opening the
+  output, including files whose additional ports carry only controllers.
+- Keep scanned E-SEQ songs in Mark IV conversion work when their source later
+  disappears or changes, reporting incomplete preparation while intact songs finish.
+- Validate standalone Mark IV MIDI timing before publishing playback copies,
+  rejecting zero or malformed tempo events while preserving archival originals.
 - Keep real QObject signal receivers in audio-export action tests and verify
   that completion and failure notifications run on the GUI thread. Include Qt
   and binding versions in the pytest header for native-crash diagnosis.

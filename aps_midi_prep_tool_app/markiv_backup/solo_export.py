@@ -8,11 +8,16 @@ import shutil
 
 import mido
 
+from ..midi_playback_validation import validate_playback_smf
 from .library import CancelledError, check_cancel
 from .progress import ProgressContext
 
 
 def _contains_performance(payload, cancel):
+    # Check the entire source before Mido normalizes fixed-size metadata or a
+    # note-on short-circuits the scan. Standalone copies preserve SysEx packets.
+    validate_playback_smf(payload, check_cancel=lambda: check_cancel(cancel),
+                          require_complete_sysex=False)
     midi = mido.MidiFile(file=io.BytesIO(payload))
     if midi.type not in (0, 1) or midi.ticks_per_beat <= 0:
         raise ValueError('Standalone playback requires type 0 or 1 MIDI with beat-based timing.')

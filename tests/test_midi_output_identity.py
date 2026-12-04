@@ -32,7 +32,10 @@ class _Dialog(QWidget):
     t = staticmethod(lambda text: text)
     _on_output_changed = lambda self: None
     _available_preview_channels = lambda self: {1}
-    _filtered_midi_bytes_for_preview = lambda self, **kwargs: b"test fixture"
+    _filtered_midi_bytes_for_preview = lambda self, **kwargs: (
+        b"MThd\x00\x00\x00\x06\x00\x00\x00\x01\x01\xe0"
+        b"MTrk\x00\x00\x00\x08\x00\x90\x3c\x64\x00\xff\x2f\x00"
+    )
     _slider_base_seconds = lambda self: 0
     _preview_tempo_percent = lambda self: 100
     _effective_channel_program_overrides = lambda self, channels: {}

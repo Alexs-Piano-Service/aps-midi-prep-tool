@@ -6,7 +6,7 @@ from .midi_type0_converter import (
 from .smf import parse_smf_layout
 
 
-def validate_playback_smf(payload, *, check_cancel=None):
+def validate_playback_smf(payload, *, check_cancel=None, require_complete_sysex=True):
     """Require events that can safely become complete, timed wire messages.
 
     Mido represents both SMF F0 starts and F7 continuation/escape packets as
@@ -15,6 +15,8 @@ def validate_playback_smf(payload, *, check_cancel=None):
     is lost, and before ticks are converted into elapsed time. Timed split
     SysEx and standalone F7 escapes need a packet-aware playback/export path;
     rejecting them leaves their original message boundaries and timing intact.
+    Byte-for-byte standalone copies can retain those packets by setting
+    require_complete_sysex=False, while still validating timing and metadata.
     """
     _header, chunks, _end = parse_smf_layout(payload)
     for chunk in chunks:
@@ -35,7 +37,7 @@ def validate_playback_smf(payload, *, check_cancel=None):
                 raise ValueError("Invalid MIDI tempo: expected exactly 3 bytes and a nonzero value.")
             if raw[:2] == b"\xff\x21" and _midi_port_number(raw) is None:
                 raise ValueError("Invalid MIDI-port metadata: a port declaration must contain exactly one byte.")
-            if raw[0] in (0xF0, 0xF7):
+            if require_complete_sysex and raw[0] in (0xF0, 0xF7):
                 size, _start = _parse_vlq(raw, 1, len(raw))
                 if raw[0] == 0xF7 or not size or raw[-1] != 0xF7:
                     raise ValueError(

@@ -101,7 +101,7 @@ _add(
     "保留当前工作和设置",
 )
 _add(
-    "Reset preparation",
+    "Reset Preparation",
     "Restablecer preparación|"
     "Réinitialiser la préparation|"
     "Vorbereitung zurücksetzen|"

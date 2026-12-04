@@ -1679,14 +1679,32 @@ def _filter_midi_bytes_to_channels(
     # Initialize actual receivers, not implicit port zero before the source's
     # first port declaration. Type 2 tracks retain independent sequence state.
     destinations = {}
+    routed_events = list(_events_with_midi_ports(timeline))
     if levels or overrides:
         first_track = next(iter(parsed_tracks), None)
-        for (_tick, track_index, _order, raw), port in _events_with_midi_ports(timeline):
+        for (_tick, track_index, _order, raw), port in routed_events:
             channel = _channel_event_channel(raw)
             if channel not in levels and channel not in overrides:
                 continue
             owner = track_index if format_type == 2 else first_track
             destinations.setdefault(owner, {}).setdefault(port, set()).add(channel)
+
+    def receiver_settings(receiver_channels):
+        events = _channel_program_override_events({
+            channel: overrides[channel] for channel in receiver_channels if channel in overrides
+        }) + _channel_level_events({
+            channel: levels[channel] for channel in receiver_channels if channel in levels
+        })
+        return [raw for _tick, _order, raw in sorted(events)]
+
+    reset_settings = {}
+    if destinations:
+        for (_tick, track_index, order, raw), port in routed_events:
+            if _is_midi_system_reset(raw):
+                owner = track_index if format_type == 2 else first_track
+                reset_settings[track_index, order] = receiver_settings(
+                    destinations.get(owner, {}).get(port, ())
+                )
 
     rebuilt = bytearray(midi_bytes[:header_end])
     for track_index, chunk in enumerate(chunks):
@@ -1701,12 +1719,7 @@ def _filter_midi_bytes_to_channels(
             if port != current_port:
                 initialization.append(b"\xFF\x21\x01" + bytes([port]))
                 current_port = port
-            receiver_events = _channel_program_override_events({
-                channel: overrides[channel] for channel in receiver_channels if channel in overrides
-            }) + _channel_level_events({
-                channel: levels[channel] for channel in receiver_channels if channel in levels
-            })
-            initialization.extend(raw for _tick, _order, raw in sorted(receiver_events))
+            initialization.extend(receiver_settings(receiver_channels))
         if current_port:
             # Original events begin with their original implicit port, even
             # when their first explicit declaration appears later in the track.
@@ -1726,6 +1739,11 @@ def _filter_midi_bytes_to_channels(
             ):
                 continue
             events_to_write.append((tick, order, _scale_channel_volume_event(raw, levels)))
+            # A receiver reset erases the initial instrument and volume. Restore
+            # them on the reset's own track/port before the next source event,
+            # including resets later in the song and on conductor tracks.
+            events_to_write.extend((tick, order, setting)
+                                   for setting in reset_settings.get((track_index, order), ()))
 
         filtered_track = bytearray()
         prev_tick = 0
@@ -2718,8 +2736,8 @@ def _find_soundfont_file_in_directory(directory):
     return candidates[0][1]
 
 
-def _validate_soundfont_midi_ports(midi_bytes):
-    """Reject receiver state that a single FluidSynth context cannot isolate."""
+def _used_midi_ports(midi_bytes):
+    """Count receivers addressed by messages, ignoring unused declarations."""
     _header_end, _format_type, _declared_tracks, chunks = _parse_midi_chunks(midi_bytes)
     timeline = []
     for track_index, chunk in enumerate(chunks):
@@ -2727,10 +2745,15 @@ def _validate_soundfont_midi_ports(midi_bytes):
             continue
         events, _end_tick = _parse_track_events(midi_bytes[chunk["data_start"]:chunk["data_end"]])
         timeline.extend((tick, track_index, order, raw) for tick, order, raw in events)
-    used_ports = {
+    return {
         port for event, port in _events_with_midi_ports(timeline)
         if (raw := event[-1]) and (0x80 <= raw[0] <= 0xEF or raw[0] in (0xF0, 0xF7))
     }
+
+
+def _validate_soundfont_midi_ports(midi_bytes):
+    """Reject receiver state that a single FluidSynth context cannot isolate."""
+    used_ports = _used_midi_ports(midi_bytes)
     if len(used_ports) > 1:
         ports = ", ".join(str(port) for port in sorted(used_ports))
         raise RuntimeError(
@@ -3523,6 +3546,14 @@ class MidiOutputWorker(QThread):
         output = None
         output_verified = False
         try:
+            used_ports = _used_midi_ports(self.midi_bytes)
+            if len(used_ports) > 1:
+                ports = ", ".join(str(port) for port in sorted(used_ports))
+                raise RuntimeError(
+                    f"USB MIDI playback does not support multiple used MIDI ports ({ports}). "
+                    "Notes, controllers, and SysEx on separate ports need independent receivers; "
+                    "select a file using one MIDI port for this output."
+                )
             import rtmidi
             events = _midi_output_events(self.midi_bytes)
             output = (
@@ -10113,7 +10144,7 @@ class MidiTitleWindow(SelfUpdateMixin, PendingChangesMixin, CatalogActionsMixin,
         self.editReviewChangesAction = QAction(self._lt("Review Changes..."), self)
         self.editReviewChangesAction.triggered.connect(self.show_pending_changes)
         self.editMenu.addAction(self.editReviewChangesAction)
-        self.editResetPreparationAction = QAction(self._lt("Reset preparation"), self)
+        self.editResetPreparationAction = QAction(self._lt("Reset Preparation"), self)
         self.editResetPreparationAction.triggered.connect(self.reset_preparation)
         self.editMenu.addAction(self.editResetPreparationAction)
 
@@ -11047,7 +11078,7 @@ class MidiTitleWindow(SelfUpdateMixin, PendingChangesMixin, CatalogActionsMixin,
             custom_button.setVisible(active)
         reset_action = getattr(self, "editResetPreparationAction", None)
         if reset_action is not None:
-            reset_action.setText(self._lt("Reset preparation"))
+            reset_action.setText(self._lt("Reset Preparation"))
             reset_action.setToolTip(self._lt("Remove automatic preparation changes and keep manual edits and settings."))
             reset_action.setStatusTip(reset_action.toolTip())
         for name in ("preparationButton", "preparationAction"):
@@ -11666,7 +11697,7 @@ class MidiTitleWindow(SelfUpdateMixin, PendingChangesMixin, CatalogActionsMixin,
             {"id": "edit.undo", "category": "Edit", "label": "Undo", "action": "editUndoAction", "default": "Ctrl+Z"},
             {"id": "edit.undo_all", "category": "Edit", "label": "Undo All", "action": "editUndoAllAction", "default": ""},
             {"id": "edit.review", "category": "Edit", "label": "Review Changes...", "action": "editReviewChangesAction", "default": ""},
-            {"id": "edit.reset_preparation", "category": "Edit", "label": "Reset preparation", "action": "editResetPreparationAction", "default": ""},
+            {"id": "edit.reset_preparation", "category": "Edit", "label": "Reset Preparation", "action": "editResetPreparationAction", "default": ""},
             {"id": "file.new_image", "category": "File", "label": "New Image...", "action": "fileNewImageAction", "default": "Ctrl+N"},
             {"id": "file.open_folder", "category": "File", "label": "Open MIDI Folder...", "action": "fileOpenFolderAction", "default": "Ctrl+O"},
             {"id": "file.open_image", "category": "File", "label": "Open Image...", "action": "fileOpenImageAction", "default": "Ctrl+Shift+O"},
@@ -14122,7 +14153,7 @@ class MidiTitleWindow(SelfUpdateMixin, PendingChangesMixin, CatalogActionsMixin,
             ("editUndoAction", "Undo", "U"),
             ("editUndoAllAction", "Undo All", "A"),
             ("editReviewChangesAction", "Review Changes...", "R"),
-            ("editResetPreparationAction", "Reset preparation", "P"),
+            ("editResetPreparationAction", "Reset Preparation", "P"),
             ("fileNewImageAction", "New Image...", "N"),
             ("fileOpenFolderAction", "Open MIDI Folder...", "F"),
             ("fileOpenImageAction", "Open Image...", "O"),

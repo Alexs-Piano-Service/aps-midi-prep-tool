@@ -1079,9 +1079,10 @@ def run_backup(plan: BackupPlan, target: Path, progress=None, cancel=None, *,
                 if not archival_mode and (item.source in paired_midi
                                           or (item.original_source or item.source) in unresolved):
                     continue
-                original = source_paths[item.source]
-                # Recheck the verified copy instead of trusting the scan flag.
-                if is_conversion_candidate(original, item.kind):
+                # A scanned conversion remains required even if the source has
+                # disappeared or changed. Read and verify it inside the per-song
+                # error handler so it cannot silently vanish from the result.
+                if item.convertible_eseq or is_conversion_candidate(source_paths[item.source], item.kind):
                     candidates.append((index, item, record))
             conversion_total = len(candidates)
             midi_root = (_audio_pair_root(folder, plan, 'Yamaha MIDI')
