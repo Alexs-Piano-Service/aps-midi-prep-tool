@@ -4,28 +4,24 @@ Thanks for helping improve APS MIDI Prep Tool.
 
 ## Ground Rules
 
-- Test with copies whenever possible. Do not risk the only copy of a floppy,
-  disk image, or customer file.
-- Do not upload copyrighted disks, commercial MIDI libraries, proprietary
-  firmware, private customer files, or other material you do not have the right
-  to share.
-- Keep bug reports focused on reproducible behavior. If a sample file is needed,
-  use a public-domain or self-created file, or coordinate privately first.
-- Be careful with physical floppy operations. Formatting and writing can destroy
-  data on the selected disk.
-- Refer to third-party products, formats, and trademarks only for compatibility
-  or preservation context. Do not imply endorsement or affiliation with their
-  owners.
+- Test with copies. Don't risk the only copy of a disk or customer file.
+- Share only files you have permission to share. Keep commercial libraries,
+  proprietary firmware, copyrighted disks, and private customer files out of uploads.
+- Make bugs reproducible. Use original or public-domain samples, or arrange a
+  private exchange first.
+- Check the target drive before formatting or writing: both can destroy its data.
+- Mention third-party names only to explain compatibility or preservation,
+  without implying endorsement or affiliation.
 
 ## Scope of the 0.9.x (Ankylosaurus) branch
 
-The 0.9.x (Ankylosaurus) branch is exclusively for bug fixes, reliability
-improvements, regression coverage, and polish of existing workflows. Do not add
-major features on this branch. The aim is to prepare for a stable 1.0 release;
-there is no scheduled 1.0 release date.
+Keep 0.9.x changes to bug fixes, reliability, regression tests, and polish.
+Major new features are out of scope as we work toward 1.0, which has no release
+date yet.
 
-Version 0.9.1 (Ankylosaurus) is currently an unreleased candidate. A version bump or
-successful build does not mark it ready for release.
+This checkout is **0.9.2, unreleased**. The latest release is 0.9.1, published
+December 4, 2026 (UTC). See [release status and requirements](docs/release-process.md)
+before preparing a release.
 
 ## Development Setup
 
@@ -48,22 +44,20 @@ python -m pip install -r requirements-test.txt
 make release-check
 ```
 
-This also runs the full automated test suite and validates release-version and
-translation-catalog consistency. When changing floppy, image, E-SEQ, or MIDI
-conversion behavior, test with copies of representative files and note what
-workflow you verified.
+This runs the full test suite and checks release metadata and translations.
+For floppy, image, E-SEQ, or MIDI conversion changes, also try representative
+files and describe what you tested. Use copies.
 
-Qt tests share the application and widget cleanup in `tests/conftest.py`.
-Closing a widget hides it, and calling `processEvents()` alone does not finish
-queued `deleteLater()` calls outside Qt's main event loop. The shared teardown
-deletes each test's remaining windows and flushes deferred deletions before the
-next test, while preserving widgets owned by longer-lived fixtures. Keep worker
-shutdown and other resource cleanup in the fixtures that create them.
-Widget events also trigger collection of Python wrapper cycles at the next test
-boundary, after pytest releases fixture values. Pure Python tests skip that full
-garbage collection. The event tracking includes hidden widgets and widgets that
-tests delete themselves. Use `@pytest.mark.qt_gc` for QObject-only tests that
-need the same collection boundary without creating widgets.
+Qt tests share an application and cleanup code in `tests/conftest.py`. Closing
+a widget only hides it; `processEvents()` alone won't finish queued
+`deleteLater()` calls outside Qt's main loop. Teardown deletes leftover windows
+and flushes deferred deletions, preserving widgets from longer-lived fixtures.
+Fixtures must still stop their own workers and release other resources.
+
+Tests that use widgets also trigger Python wrapper-cycle collection at the next
+test boundary, after pytest releases fixture values. This includes hidden and
+already-deleted widgets. Pure Python tests skip that collection. Use
+`@pytest.mark.qt_gc` when a QObject-only test needs it.
 
 To profile tests without changing their coverage, record setup, execution, and
 teardown totals by test file:
@@ -72,10 +66,9 @@ teardown totals by test file:
 python -m pytest -q tests --durations=20 --timing-report=test-results/timings.json
 ```
 
-CI uploads these JSON timings alongside its logs and JUnit results. Both
-platforms retain the full serial suite, including cumulative Qt lifetime checks;
-the job timeout is temporarily 120 minutes while these measurements establish
-the remaining runtime after removing unnecessary garbage collection.
+CI uploads timings with its logs and JUnit results. Both platforms run the full
+serial suite, including cumulative Qt lifetime checks. The timeout is temporarily
+120 minutes while we measure runtime after reducing garbage collection.
 
 ### E-SEQ conversion playback checks
 
@@ -85,40 +78,36 @@ Run the developer-only audio tests to verify that converted MIDI makes sound:
 python -m pytest -q tests/audio --audio-require-tools
 ```
 
-These tests convert handcrafted Disklavier FIL, Q11, and Clavinova MDA files
-through the normal file converter, then render the resulting MIDI with real
-FluidSynth. They measure sound levels and expected pitches during several notes,
-quiet rests, tempo changes, and startup/intentional volume mutes. A deliberately
-silent conversion must fail the same musical-output check. Fixtures are original
-test phrases; no customer music or copyrighted song library is included.
+These tests convert original Disklavier FIL, Q11, and Clavinova MDA test phrases,
+then render the MIDI with FluidSynth. They check volume and pitch across notes,
+rests, tempo changes, and startup or intentional mutes. A deliberately silent
+conversion must fail. The fixtures contain no customer music or commercial library.
 
 Install FluidSynth and a General MIDI piano SoundFont (on Debian/Ubuntu,
 `sudo apt-get install fluidsynth timgm6mb-soundfont`). To use other installations,
 set `APS_TEST_FLUIDSYNTH` to the executable and `APS_TEST_SOUNDFONT` to the
-SoundFont file. Rendering runs offline without speakers or a MIDI device, and
-temporary MIDI/WAV files stay in pytest's temporary directory. No playback test
-is added to the end-user application.
+SoundFont file. Tests render offline into pytest's temporary directory, without
+speakers or a MIDI device. They are developer tools, separate from the app.
 
-The ordinary suite skips these checks if tools are unavailable; the command
-above fails in that case. Linux CI installs the tools and requires the checks
-using `APS_REQUIRE_AUDIO_TESTS=1`. Passing verifies these known musical phrases;
-it does not certify every external E-SEQ file or a physical piano's response.
+The ordinary suite skips these checks when tools are missing; the command above
+fails instead. Linux CI installs the tools and sets `APS_REQUIRE_AUDIO_TESTS=1`.
+These tests cover the supplied phrases; other files and physical pianos still
+need playback checks.
 
 ## CI and release tags
 
-Both local Windows builds and the signed workflow invoke
-`build/build_windows_main.ps1`. The script requires all five mtools executables
+Local and signed Windows builds use `build/build_windows_main.ps1`. It requires
+all five mtools executables
 (`mformat`, `mcopy`, `mdir`, `mdel`, `mren`) on PATH or in the bundled mtools
-folder. PyInstaller collects their DLL dependencies. The workflow obtains
-mtools from the MSYS2 setup action's reported `msys2-location`, never a presumed
-`C:\msys64` path. Run `python scripts/check_mtools.py` before testing.
+folder. PyInstaller bundles their DLLs. Use the MSYS2 action's `msys2-location`
+to find mtools; don't assume `C:\msys64`. Run `python scripts/check_mtools.py`
+before testing.
 
-HFE support is required. `scripts/stage_windows_hfe_tool.ps1` downloads the
-pinned, SHA-256-verified standalone Greaseweazle archive and records all extracted
-runtime files. The shared build verifies that receipt and includes the complete
-library, DLLs, and licenses. With no `APS_WINDOWS_GW_DIR` or
-`-GreaseweazleDirectory`, local builds run the same staging script automatically.
-A lone `gw.exe` or an incomplete/modified stage fails the build.
+HFE support is required. `scripts/stage_windows_hfe_tool.ps1` downloads a pinned
+Greaseweazle archive, verifies its SHA-256, and records the extracted files.
+The build checks that record and bundles the library, DLLs, and licenses.
+Local builds stage these automatically unless you set `APS_WINDOWS_GW_DIR` or
+`-GreaseweazleDirectory`. A lone `gw.exe` or incomplete or modified files fail the build.
 
 LAME uses the complete runtime and documentation staged by
 `scripts/stage_windows_lame.ps1`, including mpg123 for LAME 4. Staging and builds
@@ -130,67 +119,64 @@ special-purpose development builds, which cannot pass release acceptance.
 `-OneFile -Name APSMIDIPrepTool` selects the signed workflow's EXE layout;
 the default local layout remains a folder named `APS MIDI Prep Tool`.
 
-The **CI** workflow runs the full suite on Linux and Windows for every branch
-push and pull request. Both jobs install mtools and Greaseweazle so disk-image
-regression tests exercise actual images. Linux also installs the Qt Multimedia
-runtime dependencies, including `libpulse0`. Configure branch protection to require **Tests
-(ubuntu-latest)** and **Tests (windows-latest)** before merging.
+**CI** runs the full suite on Linux and Windows for every branch push and pull
+request. Both jobs install mtools and Greaseweazle to test real images. Linux
+also installs Qt Multimedia dependencies, including `libpulse0`. Require both
+**Tests (ubuntu-latest)** and **Tests (windows-latest)** in branch protection.
 
-In `Alexs-Piano-Service/aps-midi-prep-tool`, successful push CI on `main`
-automatically starts **Release Windows (Signed)** for the same commit. Download
-`APSMIDIPrepTool-windows-signed` from that run's Artifacts section for the signed
-EXE and Windows manual test kit. The workflow also exercises the signed EXE's
-window, IMG creation/reopening, HFE round trip, and built-in piano MP3 rendering
-with development tools removed from PATH. Its `windows-package-smoke` artifact
-records the EXE hash and results. This is still a hosted runner, so clean Windows
-10 and 11 acceptance remains required. Automatic signing uses the public
-repository's Azure configuration and is skipped for other repositories and PRs.
+In `Alexs-Piano-Service/aps-midi-prep-tool`, passing push CI on `main` starts
+**Release Windows (Signed)** for the same commit. Its
+`APSMIDIPrepTool-windows-signed` artifact contains the signed EXE and manual test
+kit. The workflow tests the EXE's window, IMG creation/reopening, HFE round trip,
+and built-in piano MP3 rendering with development tools removed from PATH.
+`windows-package-smoke` records the hash and results. Clean Windows 10 and 11
+acceptance is still required. Signing uses the public repository's Azure setup
+and is skipped for other repositories and PRs.
 
-`packaging/release.json` declares the version, publication status/date, and exact
-required package filenames. Version 0.9.0 (Ankylosaurus) is published; its history
-and published tag remain unchanged. This checkout is version 0.9.1 (Ankylosaurus)
-with `status: unreleased`, no publication date, and a dated AppStream development
-snapshot. The `v0.9.1`
-commands below describe a future release and must wait for acceptance. Before
-tagging, set the actual
-UTC release date and `status: ready`, change the README to `Current version`,
-date the changelog entry, and set AppStream's matching stable release date.
-Remove release-candidate wording from the README and AppStream description.
-Do this in one commit, push it, and wait for both
-CI jobs. The tagging helper rejects version/tag mismatches and unreleased or
-inconsistent metadata in addition to missing, failed, or skipped CI:
+`packaging/release.json` defines the version, status, date, and required package
+filenames. Keep it in sync with the app, README, changelog, and AppStream.
+Preserve published tags and assets, including 0.9.0 and 0.9.1.
+
+Before tagging, complete [release acceptance](docs/release-process.md), then:
+
+1. Set `status: ready` and the actual UTC release date in the manifest.
+2. Change the README label to `Current version` and date the changelog entry.
+3. Set AppStream to a stable release with the same date. Remove candidate and
+   planned-change wording from the README and AppStream description.
+4. Commit these changes together, push, and wait for both CI jobs to pass.
+
+Replace `vNEXT_VERSION` below with the accepted version. The tagging helper
+checks version consistency and rejects unreleased metadata or missing, failed,
+or skipped CI:
 
 ```bash
-python scripts/tag_release.py v0.9.1 --repo OWNER/REPOSITORY
-git push RELEASE_REMOTE v0.9.1
+python scripts/tag_release.py vNEXT_VERSION --repo OWNER/REPOSITORY
+git push RELEASE_REMOTE vNEXT_VERSION
 ```
 
 The helper creates a local annotated tag and records its CI URL. It does not
 push. Packaging validates the same metadata, including tags supplied directly
 to the workflow. Use `GH_TOKEN` or `GITHUB_TOKEN` for private Actions access.
 
-Prepare a **draft** and publish after every intended package is uploaded and
-accepted. The Windows workflow no longer runs on `release: published`; a manual
-run's optional `release_tag` stages its signed EXE, installer, and test kit in a
-draft. It does not produce a portable ZIP or Linux AppImage: build/stage whichever
-additional packages the release manifest requires, and reconcile their exact names
-before tagging. Already accepted build artifacts can be staged directly without
-rebuilding:
+Stage packages in a **draft** and publish only after all uploads pass acceptance.
+The Windows workflow's optional `release_tag` stages the signed EXE, installer,
+and test kit during a manual run; publication does not trigger it. Build and
+stage any required portable ZIP or Linux AppImage separately. Set exact filenames
+in the manifest before tagging. You can stage accepted artifacts without rebuilding:
 
 ```bash
-python scripts/release_assets.py stage v0.9.1 --repo OWNER/REPOSITORY --files dist/PACKAGE
-python scripts/release_assets.py publish v0.9.1 --repo OWNER/REPOSITORY --acceptance dist/release-acceptance.json
+python scripts/release_assets.py stage vNEXT_VERSION --repo OWNER/REPOSITORY --files dist/PACKAGE
+python scripts/release_assets.py publish vNEXT_VERSION --repo OWNER/REPOSITORY --acceptance dist/release-acceptance.json
 ```
 
-Future releases must use this gated `publish` command; do not bypass it with
-direct GitHub UI/API publication. Publication checks the exact remote tag and CI
-commit, every declared asset, and clean-machine acceptance tied to each uploaded
-package's SHA-256.
+Use this `publish` command for future releases. It checks the remote tag, CI
+commit, required assets, and clean-machine results against each package's SHA-256.
 See [release evidence](docs/release-process.md) for the record format and
-[Windows acceptance](docs/windows-test-plan.md) for the actual tests.
-Both staging and the legacy signing workflow refuse to modify a published
-release. Repository administrators can still bypass helpers using GitHub's UI
-or API; restrict release/tag permissions if that must be prevented.
+[Windows acceptance](docs/windows-test-plan.md) for the tests.
+
+Staging and the legacy signing workflow refuse to modify published releases.
+Administrators can bypass these helpers through GitHub, so restrict release/tag
+permissions if needed. Don't bypass the checks to publish a release.
 
 The gate uses GitHub [workflow run](https://docs.github.com/en/rest/actions/workflow-runs#list-workflow-runs-for-a-workflow)
 and [workflow job](https://docs.github.com/en/rest/actions/workflow-jobs#list-jobs-for-a-workflow-run)
@@ -198,16 +184,14 @@ APIs to check commit identity and both test results.
 
 ## Documentation
 
-For Windows IMG/HFE changes, run the native suite and the packaged-release
-acceptance checks in [Windows test plan](docs/windows-test-plan.md). CI publishes
-a portable fixture kit and JUnit results; testers need only the packaged EXE
-and Windows PowerShell on a clean machine. Missing real tools must fail the
-automated release run (`--windows-require-tools`), not silently skip it.
+For Windows IMG/HFE changes, follow the [Windows test plan](docs/windows-test-plan.md)
+for native tests and package acceptance. CI provides a portable fixture kit and
+JUnit results. Testers need the packaged EXE and Windows PowerShell on a clean
+machine. Use `--windows-require-tools` so missing tools fail the release run.
 
 Keep `README.md` user-focused, keep `CHANGELOG.md` updated, and update
 `aps_midi_prep_tool_app/eseq_reference.md` when E-SEQ behavior changes.
 
 ## License
 
-By contributing, you agree that your contribution is provided under the Apache
-License, Version 2.0.
+By contributing, you agree to license your work under the Apache License, Version 2.0.

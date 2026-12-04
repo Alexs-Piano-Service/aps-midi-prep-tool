@@ -5,7 +5,9 @@ All notable changes to APS MIDI Prep Tool will be recorded here.
 This project follows a practical changelog format inspired by Keep a Changelog,
 with release sections grouped by version and date.
 
-## [0.9.1] (Ankylosaurus) - Unreleased
+## [0.9.2] (Ankylosaurus) - Unreleased
+
+## [0.9.1] (Ankylosaurus) - 2026-12-04
 
 ### Changed
 

@@ -1,36 +1,37 @@
 # Release packages and acceptance evidence
 
-Keep `packaging/release.json` consistent with the application version, README,
-changelog, and AppStream metadata. `unreleased` has no publication date;
-`development_date` dates only the AppStream development snapshot. On release
-day, use `ready`, set `date` to the actual UTC release date, and update the matching
-documentation. The tagging helper and packaging workflow check this identity.
+Keep the app version, `packaging/release.json`, README, changelog, and AppStream
+in sync. An `unreleased` version has no publication date; `development_date`
+dates its AppStream snapshot. On release day, set `status: ready` and `date` to
+the actual UTC release date. Tagging and packaging check these values.
 
-The current checkout is a **0.9.1 (Ankylosaurus) release candidate**. The previous
+This checkout is **0.9.2 (Ankylosaurus), unreleased**, with a development snapshot
+dated `2026-12-04`.
+
+The latest published release is
+[0.9.1 (Ankylosaurus)](https://github.com/Alexs-Piano-Service/aps-midi-prep-tool/releases/tag/v0.9.1),
+published on December 3, 2026 in America/New_York (December 4 at 03:42:43 UTC).
+The changelog and stable AppStream entry use `2026-12-04`. The previous
 [0.9.0 (Ankylosaurus)](https://github.com/Alexs-Piano-Service/aps-midi-prep-tool/releases/tag/v0.9.0)
 was published on November 26, 2026 in America/New_York (November 27 UTC).
-Its Windows installer and standalone EXE omitted NumPy. Version 0.9.1 (Ankylosaurus)
-includes the packaging correction and subsequent reliability fixes. The candidate
-retains unreleased metadata until its packages complete release acceptance;
-source tests and Wine checks alone do not make it ready to publish. Preserve the
-published `v0.9.0` tag and assets.
+Its Windows packages omitted NumPy; 0.9.1 includes it, along with reliability improvements.
+Preserve the published `v0.9.0` and `v0.9.1` tags and assets. Metadata corrections
+don't prove that a package passed acceptance.
 
-The 0.9.x (Ankylosaurus) branch is reserved for bug fixes, reliability, and polish
-of existing workflows, with no
-major feature additions, in preparation for a stable 1.0 release. No 1.0 release
-date is scheduled. The example release commands and acceptance record below
-describe the proposed 0.9.1 (Ankylosaurus) release; they do not mark it ready for
-publication.
+The [0.9.x branch scope](../CONTRIBUTING.md#scope-of-the-09x-ankylosaurus-branch)
+covers fixes and polish ahead of 1.0. In the examples, replace `vNEXT_VERSION`
+with the version you're preparing. Source tests and Wine checks alone aren't
+enough to publish.
 
-Before tagging, remove release-candidate wording from the README and AppStream
-description, as well as changing the README's version label. Remove any
-planned-changes wording; the metadata check rejects a released README that still
-calls its changes planned. After publication, update the version badge, latest-version
-text, release date, and release-notes link on the
-[download page](https://www.alexanderpeppe.com/aps-midi-prep-tool/) together.
-Check them against the published GitHub release, then advance this checkout to
-the next development version with a new unreleased changelog section. Do not move an
-already published tag to repair its documentation.
+Before tagging, follow the [metadata checklist](../CONTRIBUTING.md#ci-and-release-tags).
+Remove candidate and planned-change wording; the validator rejects a released
+README that still describes planned changes. After publication, update the
+[download page](https://www.alexanderpeppe.com/aps-midi-prep-tool/): its badge,
+version, date, and release-notes link must match GitHub. Start the next development
+cycle with a version bump and an unreleased changelog section. Never move a
+published tag to fix documentation.
+
+## Historical release metadata
 
 [v0.8.9](https://github.com/Alexs-Piano-Service/aps-midi-prep-tool/releases/tag/v0.8.9)
 was published on October 19, 2026 at 00:07:29 UTC. Its current three assets are:
@@ -39,70 +40,65 @@ was published on October 19, 2026 at 00:07:29 UTC. Its current three assets are:
 - `APSMIDIPrepTool.exe` — standalone Windows executable.
 - `APSMidiPrepTool-0.8.9-x86_64.AppImage` — Linux AppImage.
 
-The historical 0.8.9 changelog and AppStream entries retain its publication date.
-The published tag retains its original source, including the stale development
-metadata; do not move it or republish v0.8.9 to apply this correction. This
-reconciliation does not retroactively establish clean-machine acceptance or
-make the original tagged revision pass the release gate. A portable ZIP and
-Windows test kit were not published and are not required v0.8.9 release assets.
+The 0.8.9 changelog and AppStream entries use its publication date. Its tag still
+contains the original development metadata; don't move it or republish the
+release. These corrections don't establish clean-machine acceptance or make
+the tagged revision pass the release gate. No portable ZIP or Windows test kit
+was published or required for 0.8.9.
 
-For future releases, decide the package set and filenames in the validated
-release commit before tagging. The standalone EXE is the Windows self-update
-payload and must be present even when an installer or ZIP is offered. Preserve
-`APSMIDIPrepTool.exe` when supporting v0.8.7 clients whose installed updater does
-not recognize `APS.MIDI.Prep.Tool.exe`; the newer updater accepting both names
-does not change old clients. Upload only one accepted standalone name, since
-multiple candidates are rejected as ambiguous. Filename compatibility does not
-replace the native old-client update acceptance checks below.
+## Build and test packages
 
-The signed Windows workflow produces `APSMIDIPrepTool.exe`, an installer, and a
-test kit, retains them as CI artifacts, and stages all three when a release tag
-is supplied. The installer contains the already-tested signed standalone EXE
-under the existing installed filename, `APS MIDI Prep Tool.exe`; it does not
-freeze a separate dependency bundle. The installer is then signed and its
-installed payload must pass the same smoke checks with an identical EXE hash.
-The runner needs Inno Setup 6 (`ISCC.exe`). It does not produce a portable ZIP
-or Linux AppImage. Build and
-stage every package declared for the next release. The test kit can be an
-optional upload without being listed as a required release asset.
-An incomplete draft remains private if a build or acceptance test fails.
+Choose packages and exact filenames in the validated commit before tagging.
+Always include the standalone EXE: Windows self-updates need it, even when an
+installer or ZIP is available. Use `APSMIDIPrepTool.exe` to support v0.8.7, whose
+updater doesn't recognize `APS.MIDI.Prep.Tool.exe`. Upload only one supported
+standalone filename; multiple candidates are rejected as ambiguous. Test updates
+from old clients as described below, even when the filename matches.
 
-Use accepted artifacts for the validated commit where available. Test the final
-signed/archived packages; rebuilding or signing after testing changes their
-hashes and requires acceptance again. Run each offered installer or portable
-package on clean Windows 10 and Windows 11 machines, and the AppImage on clean Linux.
-Include the standalone EXE in Windows 10 and Windows 11 acceptance records.
-Follow the complete Windows test plan, including MP3 rendering, and retain its
-results and environment records. For Linux, verify launch, IMG creation and
-reopening, an HFE round trip, MP3 rendering, and refusal to overwrite an image
-changed outside the app, without development tools.
+The signed Windows workflow saves `APSMIDIPrepTool.exe`, an installer, and a test
+kit as CI artifacts, and stages them when given a release tag. The installer
+uses the tested EXE as `APS MIDI Prep Tool.exe`, with the same dependencies.
+After signing, the installed EXE must have the same hash and pass the same smoke
+checks. The runner needs Inno Setup 6 (`ISCC.exe`).
 
-The Linux build script runs `--aps-package-smoke` from the completed AppImage
-before writing its checksum. Its `image_source_changes` case adds a file to an
-already-open disposable IMG, checks that saving refuses without changing the
-newer image, then checks recovery to a new file and saving after reload. This
-guards against distributing an older binary even when source tests pass.
-Results and a SHA-256 of the complete AppImage are retained under
-`build/appimage/acceptance-VERSION-*/`. A failure stops the build before it
-creates a release checksum. These local checks do not establish clean-machine
-acceptance or change an unreleased version's publication status.
+Build portable ZIPs and Linux AppImages separately if the manifest requires them.
+Stage every required package; the test kit can be optional. Failed builds or
+acceptance tests leave the draft private.
 
-The default package checks cover seven cases: `ui`, `img`, `disk_loading`,
-`image_source_changes`, `hfe`, `mp3`, and `smart_pianosoft`. The disk-loading
-check uses the normal reader with a synthetic protected block-device fixture,
-requires consent, and compares songs and catalog bytes. It does not establish
-physical floppy acceptance. The UI check requires
-the restored Smart PianoSoft utility. Its workflow check uses an original
-synthetic recording and MIDI fingerprints to check the loaded song-list path,
-source preservation, synchronization, and encoded WAV channels without a CD
-drive or commercial music. The former `--include-smart-pianosoft` and Windows
-`-IncludeSmartPianoSoft` flags remain accepted for compatibility; this case runs
-with or without them. Linux builds include the CD reader by default
-(`BUNDLE_CDDA=1`); development builds can opt out with `BUNDLE_CDDA=0`.
-Physical Disklavier playback remains a future
-[hardware acceptance check](playback-and-audio.md#smart-pianosoft-beta).
+Reuse accepted artifacts from the validated commit when available. Test the final
+signed or archived files: rebuilding or signing changes their hashes and requires
+another acceptance run.
 
-For an offline rebuild with the existing, populated build environment:
+- On clean Windows 10 and 11 machines, test every installer, portable package,
+  and standalone EXE. Follow the full Windows test plan, including MP3 rendering,
+  and keep results and environment records.
+- On clean Linux without development tools, test AppImage launch, IMG creation
+  and reopening, an HFE round trip, MP3 rendering, and refusal to overwrite an
+  image changed outside the app.
+
+The Linux build runs `--aps-package-smoke` from the finished AppImage before
+writing its checksum. The `image_source_changes` case modifies an open disposable
+IMG externally, checks that saving leaves it untouched, then tests saving to a
+new file and saving after reload. This checks the packaged binary as well as
+the source. Results and the AppImage's SHA-256 go under
+`build/appimage/acceptance-VERSION-*/`. Failure stops checksum creation. These
+local tests don't replace clean-machine acceptance or mark a version released.
+
+Package checks cover `ui`, `img`, `disk_loading`, `image_source_changes`, `hfe`,
+`mp3`, and `smart_pianosoft`. The disk-loading test requires consent and compares
+songs and catalog bytes using a synthetic protected device. Physical floppies
+still need separate testing.
+
+The UI test checks that Smart PianoSoft is available. Its workflow test uses an
+original synthetic recording and MIDI fingerprints to check song-list input,
+source preservation, synchronization, and encoded WAV channels. It needs no CD
+drive or commercial music. The old `--include-smart-pianosoft` and Windows
+`-IncludeSmartPianoSoft` flags still work, but the test now always runs. Linux
+builds include the CD reader (`BUNDLE_CDDA=1`); development builds can set
+`BUNDLE_CDDA=0` to omit it. Physical Disklavier playback still needs
+[hardware testing](playback-and-audio.md#smart-pianosoft-beta).
+
+To rebuild offline with dependencies already installed:
 
 ```bash
 PIP_NO_INDEX=1 GREASEWEAZLE_REQUIREMENT=greaseweazle==1.23 ./scripts/build_appimage.sh
@@ -121,9 +117,8 @@ check locally on Windows with:
 ./scripts/test_windows_package.ps1 -ExecutablePath dist/APSMIDIPrepTool.exe -OutputDirectory C:/Temp/aps-package-smoke
 ```
 
-The build script checks NumPy (including native FFT execution) in the same
-Python interpreter that runs PyInstaller and explicitly collects its runtime.
-A requirements declaration alone is not evidence that a package contains it.
+The build checks NumPy's native FFT in PyInstaller's Python interpreter and
+bundles its runtime. Listing NumPy as a dependency alone isn't enough.
 
 Test the installer itself with `scripts/test_windows_installer.ps1`, passing
 `-InstallerPath`, `-StandalonePath`, `-OutputDirectory`, and `-ExpectedVersion`.
@@ -132,22 +127,23 @@ runs all seven checks from that folder. Keep native standard-user tests from
 Program Files and the known-good protected Yamaha floppy in the acceptance
 record; Wine and synthetic fixtures do not establish either result.
 
-The standalone runner removes development tools from PATH, enforces a deadline, and records the
-actual executable hash. Passing on a development machine or hosted CI runner
-does not establish clean-machine acceptance.
+The standalone runner removes development tools from PATH, enforces a timeout,
+and records the EXE hash. A pass on a developer machine or CI runner still needs
+clean-machine testing.
 
-Save a release acceptance record outside tracked source (for example,
-`dist/release-acceptance.json`). Use the **package asset's** SHA-256 for each
-record, including the ZIP hash when testing an extracted portable distribution.
-Keep the executable hash in the linked Windows environment record as well.
-Provide one record per package/platform; test kits need no separate acceptance.
-Any extra uploaded EXE, ZIP, or AppImage also needs acceptance. This example is
-for the proposed v0.9.1 (Ankylosaurus) release; it is not acceptance evidence for
-any package.
+## Record acceptance and publish
+
+Save acceptance results outside tracked source, such as
+`dist/release-acceptance.json`. Record the **uploaded package's** SHA-256; for an
+extracted ZIP, use the ZIP's hash. Also keep the EXE hash in the linked Windows
+environment record. Add one record per package/platform, including extra EXE,
+ZIP, or AppImage uploads. Test kits need no separate acceptance.
+
+Fill in this template with actual results:
 
 ```json
 {
-  "tag": "v0.9.1",
+  "tag": "vNEXT_VERSION",
   "commit": "FULL_VALIDATED_COMMIT_SHA",
   "packages": [
     {
@@ -168,17 +164,16 @@ any package.
 }
 ```
 
-Repeat for `windows-10` and each other Windows package; use `linux` for the
-AppImage. Enter PASS only after performing the checks. The helper validates
-the recorded identity, completeness, and asset digests; it relies on the tester
-for truthful evidence. Retain this record with the release evidence.
+Repeat for `windows-10` and each Windows package; use `linux` for the AppImage.
+Enter PASS only after running the checks, and keep the supporting results.
+The helper checks identities, completeness, and hashes; testers are responsible
+for accurate evidence.
 
-Future releases must pass the existing gate before publication. Stage packages
-with `scripts/release_assets.py stage`, then publish only through its explicit
-`publish` command as shown in CONTRIBUTING. Staging creates or updates a draft;
-publication refuses missing uploads, incomplete metadata, wrong tag/commit,
-missing CI, or mismatched/absent clean-machine evidence. Existing assets are
-not silently replaced. Update release notes while still in draft if needed.
+Stage with `scripts/release_assets.py stage`, then use `publish` as shown in
+[CONTRIBUTING](../CONTRIBUTING.md#ci-and-release-tags). Future releases must use
+this gate. It rejects missing uploads, incomplete metadata, wrong tags or commits,
+missing CI, and absent or mismatched clean-machine evidence. Staging updates a
+draft without silently replacing assets. Edit release notes before publishing.
 
 The helpers use GitHub's documented [draft release commands](https://cli.github.com/manual/gh_release_create)
 and [explicit publication command](https://cli.github.com/manual/gh_release_edit).
@@ -187,60 +182,58 @@ controls remain the boundary for who can publish.
 
 ## Self-update publication and acceptance
 
-Build using `build/build_windows_main.ps1 -OneFile -Name APSMIDIPrepTool` or
-`scripts/build_appimage.sh`. These scripts embed `build-info.json` alongside
-the application's Python modules with `package_kind` (`windows-onefile` or
-`linux-appimage`) and `architecture` (`x86_64` or `aarch64`). Windows folder
-builds embed `windows-onedir` and use manual updates. Source builds and
-unsupported packages also use manual updates. A build that includes the updater
-but lacks markers can qualify when runtime packaging evidence identifies a
-supported standalone Windows EXE or AppImage; a filename alone is insufficient.
-Copies predating the updater still need one manual replacement first. Do not
-copy a marker from another build. The legacy `write_build_info.py DESTINATION`
-command continues to write source identity alone; repository build scripts
-always pass an explicit package kind and embed the full identity.
+Build with `build/build_windows_main.ps1 -OneFile -Name APSMIDIPrepTool` or
+`scripts/build_appimage.sh`. Both embed `build-info.json` beside the Python
+modules, with `package_kind` (`windows-onefile` or `linux-appimage`) and
+`architecture` (`x86_64` or `aarch64`). Windows folder builds use `windows-onedir`
+and need manual updates, as do source builds and unsupported packages.
 
-Sign the Windows payload through the existing Trusted Signing workflow. The
-running EXE and replacement must both have a valid Authenticode signature from
-the same publisher. A publisher identity change needs a manual transition;
-do not bypass that check. Publish the exact accepted bytes under the stable
+An updater-enabled build without these markers can qualify if runtime checks
+identify a supported standalone EXE or AppImage. A filename alone isn't enough;
+never copy another build's marker. The legacy `write_build_info.py DESTINATION`
+command writes only source identity; the build scripts pass a package kind to
+include the full identity.
+
+Use the Trusted Signing workflow for Windows. The installed and replacement
+EXEs must have valid Authenticode signatures from the same publisher. Changing
+publishers requires a manual transition; don't bypass the check. Publish the
+exact tested files under the stable
 `vVERSION` tag in `Alexs-Piano-Service/aps-midi-prep-tool`, with a GitHub asset
 SHA-256 digest. AppImages use the digest from the official release over HTTPS;
 this repository does not provide detached AppImage signatures. See the
 [updater trust contract](self-updates.md#verification-and-trust).
 
-Only after the stable GitHub release is public and all required assets are
-available, set `latest_version` in the separately maintained
-`https://www.alexanderpeppe.com/aps-midi-prep-tool-data/update.json` to that exact
-version (without `v`). Keep its release-notes/download links consistent with
-the published release. The feed announces a version; it cannot supply an
-arbitrary executable URL. Drafts, prereleases, and incomplete assets are not
-eligible for automatic installation. Changing the feed is a separate website
-publication step; the repository's build and test commands do not do it.
+Once the stable release is public and all required assets are available, set
+`latest_version` in `https://www.alexanderpeppe.com/aps-midi-prep-tool-data/update.json`
+to that version without `v`. Match its download and release-notes links to the
+release. This is a separate website update; builds and tests don't publish it.
+The feed announces a version, not an arbitrary executable URL. Drafts,
+prereleases, and releases with missing assets can't install automatically.
 
-Before announcing the first updater release and every packaging change, test
-an update from the previous supported signed EXE or AppImage on a removable
-drive. Keep a copy renamed by the user and verify the same path and filename
-restart, startup JSON and music files remain byte-for-byte unchanged, preferences
-survive, and the previous executable remains available. Also test download
-cancellation/failure, invalid digest, invalid/mismatched Windows signer,
-insufficient space or write permission, unsaved edits, active disk work, and
-replacement/restart failure with recovery. Include native Windows 10/11 and
-Linux results in the retained acceptance evidence. Existing copies built
-before updater support require one manual replacement to gain this feature.
+Before announcing the first updater release or a packaging change, test an update
+from the previous supported signed EXE or AppImage on a removable drive:
 
-For the v0.8.7 transition, start with the actual released signed executable,
-not a rebuilt copy of its source. Test both its original local filename and a
-renamed copy in a USB folder containing spaces. Record the old and new hashes,
-downloaded asset name, restart path, and displayed application version. Source
-tests and a new executable's own updater cannot establish old-client acceptance.
+- Rename a copy and check that it restarts at the same path and filename.
+- Check that startup JSON and music files are byte-for-byte unchanged,
+  preferences survive, and the previous executable remains available.
+- Test cancelled and failed downloads, invalid hashes, invalid or mismatched
+  Windows signers, insufficient space or permissions, unsaved edits, active disk
+  work, and recovery from replacement or restart failures.
 
-Run several successive successful updates and verify that each leaves exactly
-one current `.previous` recovery copy and no completed `.aps-update-*` directory.
-Backups left by older updater versions may remain; record them before testing.
-Cancel a download and exercise read-only, full, and disconnected disposable
-destinations. The working executable and adjacent customer files must remain
-intact, or recovery must be clearly reported and retained when the drive is
-unavailable. Failed/unfinished update directories must not be removed by the
-successful-update retention policy. Never simulate drive failures on customer
-media. These native checks remain unperformed until their evidence is recorded.
+Keep native Windows 10/11 and Linux results with the acceptance record. Copies
+that predate updater support need one manual replacement first.
+
+For v0.8.7, use the released signed EXE. Test its original filename and a renamed
+copy in a USB folder with spaces. Record old and new hashes, the downloaded asset
+name, restart path, and displayed version. Rebuilding old source or testing only
+the new updater doesn't verify updates from the released app.
+
+Run several successful updates in a row. Each must leave one current `.previous`
+recovery copy and no completed `.aps-update-*` directory. Record any older backups
+before testing; those may remain.
+
+Cancel a download and try read-only, full, and disconnected disposable drives.
+The app and adjacent customer files must stay intact. If the drive is unavailable,
+recovery must be clearly reported and retained. Successful-update cleanup must
+keep failed or unfinished update directories. Never simulate drive failures on
+customer media. Record evidence before marking these native checks complete.

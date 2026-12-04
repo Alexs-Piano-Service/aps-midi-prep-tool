@@ -27,9 +27,15 @@
   <url type="homepage">https://www.alexanderpeppe.com/</url>
   <content_rating type="oars-1.1"/>
   <releases>
-    <release version="0.9.1" type="development" date="2026-11-28">
+    <release version="0.9.2" type="development" date="2026-12-04">
       <description>
-        <p>0.9.1 (Ankylosaurus) release candidate improving disk reading, capture retention, Windows
+        <p>0.9.2 (Ankylosaurus) development snapshot for continued bug fixes,
+        reliability improvements, and polish.</p>
+      </description>
+    </release>
+    <release version="0.9.1" type="stable" date="2026-12-04">
+      <description>
+        <p>0.9.1 (Ankylosaurus) improves disk reading, capture retention, Windows
         packaging, image-opening options, filename preparation, and dialog reliability.</p>
       </description>
     </release>

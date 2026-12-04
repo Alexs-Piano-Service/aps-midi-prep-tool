@@ -2,7 +2,7 @@
 
 import argparse
 import ast
-from datetime import date
+from datetime import date, datetime, timezone
 import json
 from pathlib import Path
 import re
@@ -41,13 +41,14 @@ def validate_release_metadata(root=ROOT, *, tag=None, require_ready=False):
         if metadata["status"] not in {"unreleased", "ready"}:
             raise ReleaseMetadataError("Release status must be unreleased or ready.")
         release_date = metadata.get("date")
+        today_utc = datetime.now(timezone.utc).date()
         if ready:
-            if date.fromisoformat(release_date) > date.today():
+            if date.fromisoformat(release_date) > today_utc:
                 raise ReleaseMetadataError("Release date cannot be in the future.")
         elif release_date is not None:
             raise ReleaseMetadataError("An unreleased version must not claim a publication date.")
         appstream_date = release_date if ready else metadata["development_date"]
-        if date.fromisoformat(appstream_date) > date.today():
+        if date.fromisoformat(appstream_date) > today_utc:
             raise ReleaseMetadataError("AppStream build date cannot be in the future.")
         label = "Current" if ready else "Development"
         if not re.search(rf"^{label} version: `{re.escape(version)}`(?: \([^()\n]+\))?$", readme, re.MULTILINE):

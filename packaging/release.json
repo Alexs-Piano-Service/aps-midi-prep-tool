@@ -1,11 +1,11 @@
 {
-  "version": "0.9.1",
+  "version": "0.9.2",
   "status": "unreleased",
   "date": null,
-  "development_date": "2026-11-28",
+  "development_date": "2026-12-04",
   "required_assets": [
-    "APS-MIDI-Prep-Tool-Setup-0.9.1.exe",
+    "APS-MIDI-Prep-Tool-Setup-0.9.2.exe",
     "APSMIDIPrepTool.exe",
-    "APSMidiPrepTool-0.9.1-x86_64.AppImage"
+    "APSMidiPrepTool-0.9.2-x86_64.AppImage"
   ]
 }

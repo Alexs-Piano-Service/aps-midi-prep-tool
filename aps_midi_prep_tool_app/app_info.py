@@ -1,5 +1,5 @@
 APP_NAME = "APS MIDI Prep Tool"
-APP_VERSION = "0.9.1"
+APP_VERSION = "0.9.2"
 
 
 def display_version(version):

@@ -1,10 +1,11 @@
 """Release identity must agree before tagging or packaging can proceed."""
 
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta, timezone
 import json
 
 import pytest
 
+from scripts import release_metadata
 from scripts.release_metadata import ReleaseMetadataError, validate_release_metadata
 
 
@@ -115,12 +116,31 @@ def test_ready_release_requires_a_valid_date(ready_release, release_date):
 
 
 def test_future_publication_date_is_refused_even_if_documents_match(ready_release):
-    future = (date.today() + timedelta(days=1)).isoformat()
+    future = (datetime.now(timezone.utc).date() + timedelta(days=1)).isoformat()
     _change_metadata(ready_release, date=future)
     for filename in ("CHANGELOG.md", APPSTREAM):
         _replace(ready_release, filename, RELEASE_DATE, future)
     with pytest.raises(ReleaseMetadataError, match="future"):
         validate_release_metadata(ready_release, require_ready=True)
+
+
+@pytest.mark.parametrize("ready", (False, True))
+def test_utc_release_day_is_accepted_before_local_midnight(tmp_path, monkeypatch, ready):
+    class LocalDate(date):
+        @classmethod
+        def today(cls):
+            return cls(2020, 1, 1)
+
+    class ReleaseTime(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            instant = cls(2020, 1, 2, 3, 42, tzinfo=timezone.utc)
+            return instant.astimezone(tz or timezone(timedelta(hours=-5)))
+
+    monkeypatch.setattr(release_metadata, "date", LocalDate)
+    monkeypatch.setattr(release_metadata, "datetime", ReleaseTime)
+    root = _write_release(tmp_path, ready=ready)
+    assert validate_release_metadata(root, require_ready=ready)["version"] == VERSION
 
 
 def test_unreleased_version_cannot_claim_a_publication_date(tmp_path):

@@ -2,16 +2,15 @@
 
 [All user guides](README.md) · [Project overview](../README.md)
 
-APS MIDI Prep Tool opens songs or disk images, stages your edits, and writes
-them when you save. For your first session, export to a new folder so you can
-compare the result with the originals.
+Open songs or a disk image, make your edits, then save. Start by exporting to a
+new folder so you can compare your results with the originals.
 
 ## Download and open the app
 
 Choose a package for your operating system from the
 [latest release](https://github.com/Alexs-Piano-Service/aps-midi-prep-tool/releases/latest).
-Use the app packages listed in that release, rather than GitHub's **Source code**
-archives. Packaged releases do not require a separate Python installation.
+Download an app package; GitHub's **Source code** archives are for developers.
+You don't need to install Python to use a packaged release.
 
 | Package, when offered | How to open it |
 | --- | --- |
@@ -26,15 +25,13 @@ Menu names in these guides use English. Change the app's language under
 
 ## Choose your piano first
 
-For most tasks, start with **Preparing for...** above the song list. Select your
-piano under **Preparing for** and how you will deliver the songs under
-**Delivery**, then choose **Apply**. The app sets the song format and preparation
-defaults; songs you open afterward follow that choice automatically.
+Start with **Preparing for...** above the song list. Choose your piano and
+**Delivery** method, then **Apply**. The app uses those settings to prepare
+songs you open afterward.
 
-If you do not know the controller, choose **I'm not sure**. You can change the
-destination after loading songs, too. **Details** shows the settings that will
-apply. See [Preparing for your piano](preparation-profiles.md) for controller
-choices and delivery methods.
+Choose **I'm not sure** if you don't know your controller. You can change the
+destination after loading songs and check its settings under **Details**.
+See [Preparing for your piano](preparation-profiles.md) for help choosing.
 
 ## Open your songs
 
@@ -57,10 +54,10 @@ Open one disk image at a time, separately from loose song files. A ZIP containin
 multiple images, or an image alongside songs, is rejected without importing
 anything. Extract it first, then open one image or select the songs separately.
 
-ZIP extraction is temporary. Save wanted songs to a permanent folder before
-clearing the list or closing the app. The original ZIP stays unchanged. APS
-removes temporary contents once the list, undo history, and any image session no
-longer need them. Retained ZIP contents share a 1 GiB / 10,000-file limit.
+Songs opened from a ZIP are temporary: save them to a permanent folder before
+clearing the list or closing the app. The ZIP stays unchanged. The app removes
+temporary files when the song list, undo history, and image session no longer
+need them. All retained ZIP contents share a 1 GiB / 10,000-file limit.
 
 If a floppy drive is missing, connect it, insert a disk, and choose **Refresh**.
 If the selected drive disappears, explicitly select a drive again before
@@ -68,10 +65,9 @@ continuing. See [floppy and image recovery](disk-recovery.md) for damaged media.
 
 ## Review your songs
 
-Check the song list after preparation. Click a song's **Title** or double-click
-its **Filename** to edit it. **Edit → Review Changes...** compares original and
-proposed titles, filenames, formats, and playback order, with conversion details
-available for review.
+Check the prepared song list. Click a **Title** or double-click a **Filename** to
+edit it. **Edit → Review Changes...** shows changes to titles, filenames, formats,
+and playback order, along with conversion details.
 
 For manual preparation, the destination row's **Custom** button turns
 off automatic preparation while keeping your preferences and staged changes.
@@ -83,9 +79,8 @@ These commands do not reverse changes already written to disk.
 
 ## Choose how to save
 
-Use **Save As** below the song list to export copies to a new folder, or
-**Save As Image** to create an IMG/HFE image. These are the simplest choices for
-keeping your original files separate from the prepared songs.
+Use **Save As** to export copies to a new folder or **Save As Image** to create
+an IMG/HFE image. Both let you keep the originals separate.
 
 | Command | Result |
 | --- | --- |
@@ -111,10 +106,10 @@ there before starting. Boot-sector repair changes the selected image in place.
 Backups are optional for all formats, including HFE, and are created only when
 **Create a backup before repairing** is checked.
 
-After saving, check the result and play it on the intended controller. A verified
-file copy does not establish playback compatibility. If a folder save fails or
-is cancelled, keep the session open and use **Save** again to retry unfinished
-work. See [Review, save, verify, and resume](preparation-reliability.md).
+After saving, try the result on your piano: a verified copy still needs a
+playback check. If a folder save fails or you cancel it, keep the session open
+and choose **Save** again to retry unfinished work. See
+[Review, save, verify, and resume](preparation-reliability.md).
 
 ## Customize the interface
 

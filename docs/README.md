@@ -2,10 +2,10 @@
 
 [Project overview and download](../README.md) · [Release notes](../CHANGELOG.md)
 
-Start with [Getting started](getting-started.md) to open songs, edit titles, and
-save your first copies. These guides describe the development checkout; the
-[README](../README.md) identifies its version. If a control is missing from your
-installed release, check that release's notes and **Help → Check for Updates...**.
+New here? [Getting started](getting-started.md) covers opening songs, editing
+titles, and saving copies. These guides follow the development version listed
+in the [README](../README.md). If your app is missing a control, check its release
+notes or choose **Help → Check for Updates...**.
 
 ## Prepare and use your music
 
@@ -31,14 +31,14 @@ installed release, check that release's notes and **Help → Check for Updates..
 | A filename rename was interrupted | [Rename recovery](rename-recovery.md) |
 | A floppy read or bulk extraction stopped partway through | [Preserve recovery and extraction work](preparation-reliability.md#preserve-recovery-and-extraction-work) |
 
-For a problem you cannot resolve, choose **Help → Report a Bug...**. Include the
-task, the exact error, and the app version from **Help → About APS MIDI Prep Tool**.
+Still stuck? Choose **Help → Report a Bug...**. Include what you tried, the exact
+error, and the version from **Help → About APS MIDI Prep Tool**.
 Use **Help → Send Feedback...** for suggestions.
 
 ## Illustrated website tutorials
 
-These articles provide additional walkthroughs. Screenshots and menu positions
-may reflect an earlier release; use the guides above for the current workflow.
+These walkthroughs may show older menus and screenshots. Use the guides above
+for current instructions.
 
 - [Convert MIDI files and create PIANODIR.FIL](https://www.alexanderpeppe.com/eseq-and-pianodir-fil/)
 - [Extract MIDI files from a Yamaha floppy disk](https://www.alexanderpeppe.com/extracting-midi-files-from-a-yamaha-floppy-disk-with-aps-midi-prep-tool/)
@@ -49,9 +49,8 @@ may reflect an earlier release; use the guides above for the current workflow.
 
 ## Technical references and research
 
-These explain format behavior and compatibility evidence. They are not required
-for ordinary preparation. Some research notes refer to local recordings or
-analysis files that are not distributed with the repository.
+For a closer look at formats and compatibility, see the references below. Some
+research notes cite local recordings or analysis files that aren't in this repository.
 
 - [PianoDisc and QRS controller evidence](controller-compatibility-research.md)
 - [Yamaha E-SEQ format reference](../aps_midi_prep_tool_app/eseq_reference.md)
@@ -65,7 +64,7 @@ analysis files that are not distributed with the repository.
 ## Development and release maintenance
 
 - [Run from source](../README.md#run-from-source) and [contribute changes](../CONTRIBUTING.md)
-- [Smart PianoSoft synchronization](playback-and-audio.md#smart-pianosoft-synchronized-piano-and-music) — target-based encoded WAV or paired MIDI/MP3 output in the development build.
+- [Smart PianoSoft synchronization](playback-and-audio.md#smart-pianosoft-synchronized-piano-and-music) — prepare encoded WAV or paired MIDI/MP3 for your piano.
 - [Release packages and acceptance evidence](release-process.md)
 - [Optional GitHub bug-report forwarding](bug-report-github.md)
 - [Windows release acceptance tests](windows-test-plan.md)

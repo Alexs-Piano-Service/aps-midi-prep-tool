@@ -21,20 +21,16 @@
   · <a href="CHANGELOG.md">Changelog</a>
 </p>
 
-Development version: `0.9.1` (Ankylosaurus)
+Development version: `0.9.2` (Ankylosaurus)
 
-This checkout is the 0.9.1 (Ankylosaurus) release candidate. The 0.9.x (Ankylosaurus)
-branch focuses on bug fixes, reliability, and polish in preparation for a stable
-1.0 release. No major feature additions are planned for this branch, and 1.0 has no
-scheduled release date.
+The latest release is [0.9.1 (Ankylosaurus)](https://github.com/Alexs-Piano-Service/aps-midi-prep-tool/releases/tag/v0.9.1),
+published December 4, 2026 (UTC). The 0.9.x branch focuses on fixes, reliability,
+and polish ahead of 1.0, with no major new features planned. There is no release
+date for 1.0 yet.
 
-See the [v0.9.0 (Ankylosaurus) release notes](https://github.com/Alexs-Piano-Service/aps-midi-prep-tool/releases/tag/v0.9.0)
-for downloads and shipped features.
-
-APS MIDI Prep Tool is a desktop app for Yamaha Disklavier and other legacy
-player-piano workflows. Use it to recover songs from old floppies, organize your
-music, and prepare compatible files or disk images. A disk image is a file that
-holds the contents of a floppy disk.
+Use APS MIDI Prep Tool to recover songs from old floppies, organize your music,
+and prepare files for Yamaha Disklavier and other player pianos. It also works
+with disk images: files that hold the contents of a floppy disk.
 
 ## Quick start
 
@@ -53,9 +49,8 @@ holds the contents of a floppy disk.
 5. Use the **Save As** button to export copies to a new folder, or **Save As Image**
    to create an IMG/HFE image. Check the result on your player.
 
-Edits in the song list wait until you save. **Save** updates the current source
-where supported; **Save As** exports copies. For a first attempt, choose a new
-output folder.
+Song-list edits take effect when you save. **Save** updates the source where
+supported; **Save As** exports copies. Start with a new output folder.
 
 ## Find the right guide
 
@@ -81,10 +76,10 @@ remaining space, then export songs to a folder or ZIP.
 
 [![A Yamaha E-SEQ floppy image with editable song titles](docs/images/aps-midi-prep-tool-yamaha-eseq-floppy-image-editor.png)](docs/images/aps-midi-prep-tool-yamaha-eseq-floppy-image-editor.png)
 
-For damaged disks, image repair, partial captures, and bulk extraction, follow
-the [recovery guide](docs/disk-recovery.md). Boot-sector repair changes the
-selected image in place. Enable **Create a backup before repairing** to retain
-the original image, including HFE. No backup is created when this option is off.
+See the [recovery guide](docs/disk-recovery.md) for damaged disks, image repair,
+partial captures, and bulk extraction. Boot-sector repair changes the image in
+place. To keep the original, including HFE images, enable **Create a backup
+before repairing**. Otherwise, no backup is made.
 
 ## Convert and organize your music
 
@@ -107,8 +102,8 @@ to stage the conversions required by your piano.
   inputs. See [Smart PianoSoft preparation](docs/playback-and-audio.md#smart-pianosoft-synchronized-piano-and-music)
   for output folders, CD-reading requirements, and playback limits.
 
-Review the proposed changes before saving. Conversion reports compare notes,
-duration, channels, pedals, titles, and removed metadata. See
+Before saving, review the conversion report for changes to notes, duration,
+channels, pedals, titles, and metadata. See
 [reviewing and saving changes](docs/preparation-reliability.md).
 
 <table>
@@ -128,31 +123,29 @@ duration, channels, pedals, titles, and removed metadata. See
 
 ## Listen to songs and create audio copies
 
-Open **Utilities → File Inspection...** to view notes on a piano roll and listen
-through your computer or a connected MIDI device. Preview mix and tempo changes
-leave the saved song unchanged. The dialog also offers conversion and piano-merge
-buttons, which stage edits for saving.
-PDISK.MNG and PSONG.MNG catalogs have graphical album and song-table views.
-Use **Apply album title** or **Apply song titles** to copy their metadata into
-the current list. Dropping catalogs together with their MIDI files applies
-them automatically. Song-title changes remain staged until Save and can be
-reverted with Undo. E-SEQ conversion omits these MIDI companion catalogs from
-the output while preserving the original files.
+Open **Utilities → File Inspection...** to see a piano roll and listen through
+your computer or a MIDI device. Preview mix and tempo changes leave the song
+unchanged; conversion and piano-merge buttons stage edits for saving.
+
+You can also inspect PDISK.MNG and PSONG.MNG catalogs. Choose **Apply album title**
+or **Apply song titles** to use their titles, or drop catalogs alongside their
+MIDI files to apply them automatically. Song-title edits wait until **Save** and
+support **Undo**. E-SEQ exports leave out these MIDI companion catalogs and keep
+the originals intact.
 
 Use **Utilities → Disklavier Audio Player...** to hear encoded Disklavier WAV or
 MP3 audio, or a MIDI file with a same-name WAV or MP3 in the same folder. The
-player finds the companion automatically and offers a shared piano roll/waveform timeline
-and Piano/Accompaniment balance. Opening guidance is available in tooltips.
-The player provides listening and timing checks without offering MIDI export
-in normal use.
+player finds the companion automatically, with a shared piano roll/waveform
+timeline and Piano/Accompaniment balance. Hover over controls for help.
+Use it to check sound and timing; MIDI export is unavailable in normal use.
 
 In Admin Mode, **Utilities → Decode Audio for ENSPIRE...** accepts individual
 WAV/MP3 files or folders, including their subfolders. It saves recovered MIDI
 and clean accompaniment MP3 pairs in a new output folder and keeps the originals.
 
 Use **Utilities → Render Audio...** to create WAV or MP3 copies with a SoundFont.
-The [playback and audio guide](docs/playback-and-audio.md) explains preview,
-required tools, and overlapping-note choices when merging piano parts.
+See [playback and audio](docs/playback-and-audio.md) for setup and options,
+including how to handle overlapping notes when merging piano parts.
 
 [Mark IV import](docs/mark-iv-backup.md) prepares one USB folder per album,
 with MIDI performances and matching MP3 accompaniment together. Enable
@@ -174,7 +167,7 @@ Follow the [disk-set guide](docs/emulator-disk-sets.md) for numbering, song list
 and title choices. Keep the setup files from an existing emulator USB stick and
 follow its manufacturer's setup instructions.
 
-<sub>Screenshots show the real app with self-created demonstration files.</sub>
+<sub>Screenshots use original demonstration files.</sub>
 
 ## Protect your originals
 
@@ -182,18 +175,18 @@ follow its manufacturer's setup instructions.
 - Use **File → Write-Protect Original** to prevent **Save**
   from overwriting the open image or floppy. You can still export copies.
 - Backups are enabled by default under
-  **Settings → Save Options → Back Up Before Saving**; an existing saved
-  preference is respected. Title and order updates are checked in a temporary
-  file before replacing their destination.
+  **Settings → Save Options → Back Up Before Saving**, unless you previously
+  turned them off. The app checks title and order edits in a temporary file
+  before replacing the destination.
 - Emulator disk builds reopen their final images and verify delivered file
   contents. Enable **Settings → Floppy Settings → Verify Floppy Contents After Writing**
-  for physical readback. These checks verify delivery; test playback on your player too.
+  to check a physical disk after writing. Test playback on your player too.
 - If your operating system offers to format an old piano disk, cancel that
   prompt and open the disk through APS MIDI Prep Tool instead.
 
 ## Compatibility and optional tools
 
-The main editing workflow supports Standard MIDI (`.mid`, `.midi`), Yamaha
+The editor supports Standard MIDI (`.mid`, `.midi`), Yamaha
 E-SEQ (`.FIL`, `.MDA`), and Yamaha-compatible floppy media. Disklavier E-SEQ
 uses DOS 8.3 filenames, titles of up to 32 characters, and no more than 60
 cataloged songs per disk.
@@ -202,11 +195,9 @@ The app also imports or converts supported PianoDisc System 3, Akai MPC,
 Yamaha V50/SY77, PSR-600, and Electone MDR data. Some of these formats are
 import-only or read-only conversion sources.
 
-Basic title editing and built-in piano preview do not need the tools below.
-Some other tasks need additional software or hardware; availability varies by
-release package. Windows release builds include mtools, Greaseweazle, and LAME;
-standard AppImage builds include them by default. See your release notes if the
-app reports a missing tool.
+Basic title editing and built-in piano preview need no extra tools. Other tasks
+may need the software or hardware below. Windows releases and standard AppImages
+include mtools, Greaseweazle, and LAME. If a tool is missing, check your release notes.
 
 | To… | You may need… |
 | --- | --- |
@@ -220,8 +211,8 @@ app reports a missing tool.
 
 ## Guides and support
 
-The [user guide index](docs/README.md) groups instructions by task, with separate
-links for troubleshooting, advanced configuration, and technical research.
+Browse the [guides](docs/README.md) for instructions, troubleshooting, and
+technical references.
 
 Use **Help → Send Feedback...** for suggestions or **Help → Report a Bug...**
 for problems. Include what you were doing, the exact error, and your app version
@@ -235,9 +226,8 @@ Use **Help → Check for Updates...** to look for a new release. See
 
 ## Run from source
 
-Packaged releases are the easiest way to get started. To run from source, use
-Python 3.10 or newer, PySide6, and certifi. On Linux, run these commands from the project
-folder:
+To run from source, install Python 3.10 or newer. On Linux, run these commands
+from the project folder to install the dependencies and launch the app:
 
 ```bash
 python3 -m venv .venv
