@@ -30,6 +30,7 @@ def receiver(monkeypatch):
 
 
 def _wait(worker, application):
+    """Wait for a test-owned worker that has no automatic deletion handler."""
     deadline = time.monotonic() + 5
     while worker.isRunning() and time.monotonic() < deadline:
         QTest.qWait(10)
@@ -64,9 +65,13 @@ def test_play_action_reports_routing_error_and_restores_controls(
     dialog.output_combo.setCurrentIndex(1)
     assert dialog.output_combo.currentData() == ("midi", BACKEND, "Test receiver")
     dialog.play_button.click()
-    worker = dialog.midi_output_worker
-    assert isinstance(worker, main_window.MidiOutputWorker)
-    _wait(worker, application)
+    assert isinstance(dialog.midi_output_worker, main_window.MidiOutputWorker)
+    # The finished handler clears this reference and schedules worker deletion.
+    # qWait can process that deletion, so don't poll a retained worker wrapper.
+    deadline = time.monotonic() + 5
+    while dialog.midi_output_worker is not None and time.monotonic() < deadline:
+        QTest.qWait(10)
+    assert dialog.midi_output_worker is None, "MIDI output cleanup did not finish"
     assert not outputs
     assert warnings and "multiple used MIDI ports" in warnings[0]
     assert dialog.play_button.isEnabled() and dialog.output_combo.isEnabled()
