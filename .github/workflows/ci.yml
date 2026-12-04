@@ -17,9 +17,9 @@ jobs:
   tests:
     name: Tests (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
-    # The full Windows suite reached 96% at the previous 40-minute limit.
-    # Include installation, both suites, and upload time without skipping checks.
-    timeout-minutes: 60
+    # Temporary headroom while timing artifacts establish the cost after
+    # removing per-test GC overhead. Keep all regression and native checks.
+    timeout-minutes: 120
     strategy:
       fail-fast: false
       matrix:
@@ -92,7 +92,7 @@ jobs:
           set -o pipefail
           mkdir -p test-results
           python -m pip freeze > test-results/dependencies.txt
-          python -u -m pytest -x -vv --capture=tee-sys --ignore=tests/windows --durations=20 --full-trace -o faulthandler_timeout=120 --junitxml=test-results/regression.xml 2>&1 | tee test-results/regression.log
+          python -u -m pytest tests -x -vv --capture=tee-sys --ignore=tests/windows --durations=20 --full-trace -o faulthandler_timeout=120 --junitxml=test-results/regression.xml --timing-report=test-results/regression-timings.json 2>&1 | tee test-results/regression.log
       - name: Run automated tests on Windows
         if: runner.os == 'Windows'
         # Git Bash enables backup/restore privileges, bypassing Windows ACL checks.
@@ -104,14 +104,14 @@ jobs:
           New-Item -ItemType Directory -Force -Path test-results | Out-Null
           python -m pip freeze | Set-Content -Encoding utf8 -Path test-results/dependencies.txt
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          python -u -m pytest -x -vv --capture=tee-sys --ignore=tests/windows --durations=20 --full-trace -o faulthandler_timeout=120 --junitxml=test-results/regression.xml 2>&1 | Tee-Object -FilePath test-results/regression.log
+          python -u -m pytest tests -x -vv --capture=tee-sys --ignore=tests/windows --durations=20 --full-trace -o faulthandler_timeout=120 --junitxml=test-results/regression.xml --timing-report=test-results/regression-timings.json 2>&1 | Tee-Object -FilePath test-results/regression.log
           exit $LASTEXITCODE
       - name: Run native Windows image, audio, and process tests
         if: runner.os == 'Windows'
         shell: pwsh
         run: |
           New-Item -ItemType Directory -Force -Path test-results | Out-Null
-          python -u -m pytest -q tests/windows --windows-require-tools -o faulthandler_timeout=120 --junitxml=test-results/windows.xml 2>&1 | Tee-Object -FilePath test-results/windows.log
+          python -u -m pytest -q tests/windows --windows-require-tools -o faulthandler_timeout=120 --junitxml=test-results/windows.xml --timing-report=test-results/windows-timings.json 2>&1 | Tee-Object -FilePath test-results/windows.log
           exit $LASTEXITCODE
       - name: Build portable Windows manual test kit
         if: runner.os == 'Windows'

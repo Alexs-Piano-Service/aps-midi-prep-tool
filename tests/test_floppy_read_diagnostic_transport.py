@@ -89,6 +89,7 @@ def test_read_diagnostics_do_not_change_specialized_failure_type(monkeypatch, di
         assert detailed[0]["reason"] == "format_mismatch"
 
 
+@pytest.mark.qt_gc
 @pytest.mark.parametrize("result", ["success", "listing_failure", "cancelled"])
 def test_load_worker_retains_session_record_through_listing_and_cancellation(monkeypatch, diagnostics, result):
     listing = object()

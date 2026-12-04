@@ -59,6 +59,23 @@ queued `deleteLater()` calls outside Qt's main event loop. The shared teardown
 deletes each test's remaining windows and flushes deferred deletions before the
 next test, while preserving widgets owned by longer-lived fixtures. Keep worker
 shutdown and other resource cleanup in the fixtures that create them.
+Widget events also trigger collection of Python wrapper cycles at the next test
+boundary, after pytest releases fixture values. Pure Python tests skip that full
+garbage collection. The event tracking includes hidden widgets and widgets that
+tests delete themselves. Use `@pytest.mark.qt_gc` for QObject-only tests that
+need the same collection boundary without creating widgets.
+
+To profile tests without changing their coverage, record setup, execution, and
+teardown totals by test file:
+
+```bash
+python -m pytest -q tests --durations=20 --timing-report=test-results/timings.json
+```
+
+CI uploads these JSON timings alongside its logs and JUnit results. Both
+platforms retain the full serial suite, including cumulative Qt lifetime checks;
+the job timeout is temporarily 120 minutes while these measurements establish
+the remaining runtime after removing unnecessary garbage collection.
 
 ### E-SEQ conversion playback checks
 

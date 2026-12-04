@@ -28,7 +28,7 @@ jobs:
     runs-on: windows-latest
     # Windows source tests alone can exceed 40 minutes; leave time for signing
     # and acceptance of both the standalone EXE and its installer.
-    timeout-minutes: 60
+    timeout-minutes: 120
 
     steps:
       - name: Checkout

@@ -190,6 +190,7 @@ def application():
     return QApplication.instance() or QApplication([])
 
 
+@pytest.mark.qt_gc
 def test_preservation_only_policy_reaches_real_worker(application, tmp_path):
     from aps_midi_prep_tool_app.smart_pianosoft import parse_smart_pianosoft_song_catalog
     from test_emulator_image_builder import _write_eseq_catalog_album

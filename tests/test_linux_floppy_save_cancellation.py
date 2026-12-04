@@ -96,6 +96,7 @@ def test_cancellation_at_completion_keeps_saved_contents_and_success_state(
         assert window.pendingImageReplacements == operations["replacements"]
 
 
+@pytest.mark.qt_gc
 @pytest.mark.parametrize("worker_kind", ["commit", "write_target"])
 @pytest.mark.parametrize("cancel_at", ["after_delete", "restore_verification"])
 def test_worker_cancellation_preserves_original_files_and_recovery_diagnostics(

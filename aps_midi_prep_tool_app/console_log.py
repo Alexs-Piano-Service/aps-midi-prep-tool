@@ -4,7 +4,7 @@ import os
 import sys
 import threading
 
-from PySide6.QtCore import QObject, Qt, Signal
+from PySide6.QtCore import QObject, Qt, QtMsgType, Signal, qFormatLogMessage, qInstallMessageHandler
 from PySide6.QtGui import QColor, QFont, QTextCharFormat, QTextCursor
 from PySide6.QtWidgets import (
     QCheckBox,
@@ -37,8 +37,11 @@ class ConsoleLogBus(QObject):
             "stdout": "OUT",
             "stderr": "ERR",
             "event": "APP",
+            "debug": "DEBUG",
+            "info": "INFO",
             "warning": "WARN",
             "error": "ERROR",
+            "fatal": "FATAL",
         }.get(str(stream_name or "").strip().lower(), str(stream_name or "LOG").upper()[:8])
 
     @staticmethod
@@ -301,6 +304,38 @@ def _install_fd_capture(fd, stream_name, bus, encoding):
     return True
 
 
+def _capture_qt_message(message_type, context, message):
+    # Qt sends even informational multimedia diagnostics to stderr. Capture
+    # their actual severity before the generic console stream loses it.
+    stream_name = {
+        QtMsgType.QtDebugMsg: "debug",
+        QtMsgType.QtInfoMsg: "info",
+        QtMsgType.QtWarningMsg: "warning",
+        QtMsgType.QtCriticalMsg: "error",
+        QtMsgType.QtFatalMsg: "fatal",
+    }.get(message_type, "error")
+    text = qFormatLogMessage(message_type, context, message)
+    if not text:
+        return
+    text += "\n"
+    try:
+        get_console_log_bus().append(stream_name, text)
+    except Exception:
+        pass
+
+    # Keep terminal diagnostics, bypassing our stderr capture so each message
+    # appears once in the live log and retains its severity there.
+    try:
+        original_fd = _original_fds.get("stderr")
+        if original_fd is not None:
+            os.write(original_fd, text.encode(_stream_encoding(_original_stderr), errors="replace"))
+        elif _original_stderr is not None:
+            _original_stderr.write(text)
+            _original_stderr.flush()
+    except Exception:
+        pass
+
+
 def install_console_capture():
     global _capture_installed, _original_stdout, _original_stderr
     bus = get_console_log_bus()
@@ -322,6 +357,7 @@ def install_console_capture():
         sys.stdout = ConsoleCaptureStream(_original_stdout, "stdout", bus)
     if not stderr_captured:
         sys.stderr = ConsoleCaptureStream(_original_stderr, "stderr", bus)
+    qInstallMessageHandler(_capture_qt_message)
     _capture_installed = True
     return bus
 
@@ -455,7 +491,7 @@ class ConsoleLogDialog(QDialog):
     def _stream_format(self, stream_name):
         fmt = QTextCharFormat()
         stream_name = str(stream_name or "").lower()
-        if stream_name in {"stderr", "error"}:
+        if stream_name in {"stderr", "error", "fatal"}:
             fmt.setForeground(QColor("#FCA5A5"))
         elif stream_name == "warning":
             fmt.setForeground(QColor("#FDE68A"))

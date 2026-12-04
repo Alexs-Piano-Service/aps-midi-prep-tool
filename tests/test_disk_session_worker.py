@@ -3,6 +3,7 @@ import pytest
 from aps_midi_prep_tool_app import disk_session_worker
 
 
+@pytest.mark.qt_gc
 def test_emulator_build_worker_keeps_retirement_details_in_confirmation(qt_application):
     from aps_midi_prep_tool_app.emulator_image_builder import EmulatorOutputChanges
 

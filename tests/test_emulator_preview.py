@@ -141,6 +141,7 @@ def test_preview_requires_repacking_after_title_order_or_exclusion_edits():
         dialog.close()
 
 
+@pytest.mark.qt_gc
 def test_worker_preview_handshake_passes_decision_and_honors_cancellation():
     worker = EmulatorImageBuildWorker(
         "source", "output", prefix="DSKA", starting_number=1, safety_margin_bytes=0,
