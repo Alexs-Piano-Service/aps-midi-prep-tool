@@ -3,7 +3,7 @@
 import os
 from functools import wraps
 
-from PySide6.QtCore import QCollator, Qt
+from PySide6.QtCore import Qt
 from PySide6.QtGui import QColor
 from PySide6.QtWidgets import QTableWidgetItem
 
@@ -27,9 +27,10 @@ class FileTableItem(QTableWidgetItem):
             if order is None and table is not None:
                 order = table.horizontalHeader().sortIndicatorOrder()
             return directory if order == Qt.DescendingOrder else not directory
-        # Preserve Qt's locale-aware text order. Calling its virtual operator
-        # through super() can dispatch back into this override on PySide.
-        return QCollator().compare(self.text(), other.text()) < 0
+        # Use Qt's native comparison for platform-specific text ordering and
+        # typed display values. Plain copies avoid PySide dispatching the
+        # virtual operator back into this override through super().
+        return QTableWidgetItem(self) < QTableWidgetItem(other)
 
     def clone(self):
         return FileTableItem(self)

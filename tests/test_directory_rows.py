@@ -7,6 +7,7 @@ from PySide6.QtCore import QLocale, Qt
 from PySide6.QtWidgets import QTableWidgetItem
 
 from aps_midi_prep_tool_app import directory_rows, main_window
+from aps_midi_prep_tool_app.drop_table_widget import DropTableWidget
 from aps_midi_prep_tool_app.eseq_converter import (
     ESEQ_CONTAINER_CLAVINOVA_MDA, convert_midi_bytes_to_eseq_bytes,
 )
@@ -27,6 +28,42 @@ def test_song_sorting_retains_native_text_order(locale):
                 assert (directory_rows.FileTableItem(first) < directory_rows.FileTableItem(second)) == (
                     QTableWidgetItem(first) < QTableWidgetItem(second)
                 )
+    finally:
+        QLocale.setDefault(original)
+
+
+@pytest.mark.parametrize("locale", ("C", "en_US", "de_DE"))
+@pytest.mark.parametrize("values", (
+    ("A", "z", "a", "Ä", "a2", "a10"),
+    (10, 2, -1, 2.5, 10.5),
+), ids=("text", "numbers"))
+def test_table_sorting_retains_native_order_with_directories_last(locale, values):
+    original = QLocale()
+    try:
+        QLocale.setDefault(QLocale(locale))
+        table = DropTableWidget(len(values) * 2, 1)
+        native_items = []
+        for index, value in enumerate(values):
+            native = QTableWidgetItem()
+            native.setData(Qt.DisplayRole, value)
+            native_items.append(native)
+            for offset, directory in enumerate((True, False)):
+                item = directory_rows.FileTableItem()
+                item.setData(Qt.DisplayRole, value)
+                item.setData(directory_rows.DIRECTORY_ROW_ROLE, directory)
+                table.setItem(index * 2 + offset, 0, item)
+
+        for order in (Qt.AscendingOrder, Qt.DescendingOrder):
+            expected = sorted(native_items, reverse=order == Qt.DescendingOrder)
+            table.sortItems(0, order)
+            assert [
+                (table.item(row, 0).data(directory_rows.DIRECTORY_ROW_ROLE),
+                 table.item(row, 0).data(Qt.DisplayRole))
+                for row in range(table.rowCount())
+            ] == [
+                (directory, item.data(Qt.DisplayRole))
+                for directory in (False, True) for item in expected
+            ]
     finally:
         QLocale.setDefault(original)
 

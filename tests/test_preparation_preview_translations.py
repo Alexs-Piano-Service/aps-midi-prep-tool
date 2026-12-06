@@ -70,13 +70,16 @@ def test_profile_dialog_uses_selected_language_for_controls_and_compact_summary(
         assert dialog.details_button.text() == translate_text("Details", language)
         assert dialog.details_widget.isHidden()
         labels = [dialog.changes_table.item(row, 0).text() for row in range(dialog.changes_table.rowCount())]
-        assert translate_text("Filenames", language) in labels
-        assert translate_text("Song format", language) in labels
-        assert translate_text("Convert songs", language) in labels
+        assert labels == [translate_text(source, language) for source in (
+            "Song format", "Filenames", "Disk size", "Image type", "Convert songs",
+            "Format for Disklavier screen", "Trim Title Spaces",
+        )]
         assert dialog.changes_table.item(1, 2).text() == translate_text("DOS 8.3 · {count} to rename", language, count=1)
+        trim_row = labels.index(translate_text("Trim Title Spaces", language))
+        assert dialog.changes_table.item(trim_row, 1).text() == translate_text("Off", language)
+        assert dialog.changes_table.item(trim_row, 2).text() == translate_text("Off", language)
         assert not hasattr(dialog, "guidance_label")
         assert not hasattr(dialog, "evidence_label")
-        assert dialog.changes_table.rowCount() == 6
         assert "2026-09-07" not in dialog.source_label.text()
         assert translate_text("APS Disklavier Compatibility Table", language) in dialog.source_label.text()
         assert settings.allKeys() == []
