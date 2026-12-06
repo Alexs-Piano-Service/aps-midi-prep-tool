@@ -239,9 +239,21 @@ def get_preparation_medium(profile, key):
     return MEDIA_BY_KEY[key]
 
 
+def uses_disklavier_screen(profile):
+    """These presets use the Disklavier's two 16-character title rows."""
+    return profile.key in {"mark_i", "mark_ii", "mark_ii_xg", "mark_iii"}
+
+
+def title_space_cleanup_requirement(profile):
+    """Return a destination requirement, or None for the user's preference."""
+    if uses_disklavier_screen(profile):
+        return False
+    return True if profile.trim_title_spaces else None
+
+
 def bulk_title_space_cleanup_default(profile):
-    """Keep the original title spacing for these older Disklavier displays."""
-    return profile.key not in {"mark_ii", "mark_ii_xg", "mark_iii"}
+    """Keep the original title spacing for older Disklavier displays."""
+    return not uses_disklavier_screen(profile)
 
 
 def proposed_settings(profile, medium):
@@ -262,7 +274,7 @@ def proposed_settings(profile, medium):
         "bulk_extraction_long_midi_filenames": not use_dos83,
         "bulk_extraction_trim_title_spaces": bulk_title_space_cleanup_default(profile),
         SETTING_GENERATE_YAMAHA_CATALOGS: requires_yamaha_midi_catalogs(profile),
-        "format_disklavier_screen": profile.key in {"mark_i", "mark_ii", "mark_ii_xg", "mark_iii"},
+        "format_disklavier_screen": uses_disklavier_screen(profile),
     }
     if profile.song_format is not None:
         changes["emulator_image_content"] = profile.song_format

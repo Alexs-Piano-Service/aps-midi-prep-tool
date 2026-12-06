@@ -1444,6 +1444,112 @@ def _image_files(image_path):
         session.cleanup()
 
 
+@pytest.mark.parametrize("source_kind,output_kind,preserve_catalog_midi", (
+    ("midi", "midi", False),
+    ("midi", "midi", True),
+    ("midi", "eseq", False),
+    ("eseq", "midi", False),
+    ("eseq", "eseq", False),
+))
+@pytest.mark.parametrize("revise", (False, True))
+def test_catalog_title_spaces_survive_emulator_preparation_and_rebuilt_output(
+    tmp_path, source_kind, output_kind, preserve_catalog_midi, revise,
+):
+    source = tmp_path / "Album"
+    source.mkdir()
+    midi = source / "SONG.MID"
+    midi.write_bytes(_midi_bytes("Embedded source"))
+    title = "  Moon    River"
+    song_path = midi
+    if source_kind == "midi":
+        _write_mng_catalogs(source, "Album", [(midi.name, title)])
+    else:
+        song_path = source / "SONG.FIL"
+        convert_midi_file_to_eseq_path(midi, song_path)
+        midi.unlink()
+        payload = bytearray(build_pianodir_bytes([
+            PianodirTrackEntry(song_path.name, str(song_path), "Embedded source"),
+        ]))
+        offset = len(PIANODIR_HEADER) + 0x30
+        payload[offset:offset + 0x20] = title.encode("ascii").ljust(0x20, b" ")
+        (source / PIANODIR_FILENAME).write_bytes(payload)
+    originals = {path: path.read_bytes() for path in source.iterdir()}
+    revised_title = "   Edited    River"
+    previews = []
+
+    def review(preview):
+        previews.append(preview)
+        expected = title if len(previews) == 1 else revised_title
+        assert preview.disks[0].songs[0].title == expected
+        if revise and len(previews) == 1:
+            return {
+                "action": "revise", "included_folders": [str(source)],
+                "album_titles": {str(source): "Reviewed album"},
+                "title_overrides": {str(song_path): revised_title},
+            }
+        return {"action": "build"}
+
+    result = build_emulator_disk_images(
+        source, tmp_path / "images", output_ext="img", output_content=output_kind,
+        disk_layout="folders", disk_format=_disk_format(), review_callback=review,
+        generate_yamaha_catalogs=output_kind == "midi", preserve_catalog_midi=preserve_catalog_midi,
+    )
+    expected = revised_title if revise else title
+    assert result.contents_verified
+    assert len(previews) == (2 if revise else 1)
+    session = FloppyImageSession.load(result.output_paths[0])
+    try:
+        entries = session.list_entries().entries
+        song = next(entry for entry in entries if entry.name.upper().endswith(
+            ".MID" if output_kind == "midi" else ".FIL"
+        ) and entry.name.upper() != PIANODIR_FILENAME)
+        if output_kind == "midi":
+            catalog = parse_smart_pianosoft_song_catalog(
+                Path(session.extract_file("PSONG.MNG")).read_bytes(),
+            )
+            assert [entry.title for entry in catalog] == [expected]
+            assert extract_first_title_from_midi(session.extract_file(song.path)) == (
+                "Embedded source" if preserve_catalog_midi else expected
+            )
+        else:
+            assert extract_eseq_title_from_file(session.extract_file(song.path)) == expected
+            payload = Path(session.extract_file(PIANODIR_FILENAME)).read_bytes()
+            offset = len(PIANODIR_HEADER) + 0x30
+            assert payload[offset:offset + 0x20] == expected.encode("ascii").ljust(0x20, b" ")
+    finally:
+        session.cleanup()
+    assert {path: path.read_bytes() for path in originals} == originals
+
+
+@pytest.mark.parametrize("output_kind", ("midi", "eseq"))
+@pytest.mark.parametrize("index_title,expected", (
+    ("  Index    Song", "  Index    Song"),
+    ("   \t ", "Embedded source"),
+))
+def test_index_title_preserves_spacing_and_blank_override_keeps_embedded_title(
+    tmp_path, output_kind, index_title, expected,
+):
+    source = tmp_path / "Album"
+    source.mkdir()
+    song = source / "SONG.MID"
+    original = _midi_bytes("Embedded source")
+    song.write_bytes(original)
+    _write_index_csv(source, [{"output_file": song.name, "title": index_title}])
+    result = build_emulator_disk_images(
+        source, tmp_path / "images", output_ext="img", output_content=output_kind,
+        disk_format=_disk_format(),
+    )
+    session = FloppyImageSession.load(result.output_paths[0])
+    try:
+        entry = next(entry for entry in session.list_entries().entries
+                     if entry.name.upper() != PIANODIR_FILENAME)
+        reader = extract_first_title_from_midi if output_kind == "midi" else extract_eseq_title_from_file
+        assert reader(session.extract_file(entry.path)) == expected
+    finally:
+        session.cleanup()
+    assert song.read_bytes() == original
+
+
 @pytest.mark.parametrize("damaged_name, content", (
     ("song", "midi"), ("PSONG.MNG", "midi"), ("PIANODIR.FIL", "eseq"),
 ))

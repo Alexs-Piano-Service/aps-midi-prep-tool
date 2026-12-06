@@ -252,6 +252,7 @@ def test_details_combine_related_defaults_and_keep_required_counts(application, 
             ("Starting disk number", "12", "0"),
             ("Convert songs", "—", "3 · MIDI → E-SEQ (staged)"),
             ("Format for Disklavier screen", "Current default", "On"),
+            ("Trim Title Spaces", "Off", "Off"),
         ]
         assert {key: settings.value(key) for key in settings.allKeys()} == before
         labels = [label.text() for label in dialog.findChildren(QLabel)]
@@ -270,7 +271,7 @@ def test_emulator_numbering_is_reviewable_in_collapsed_details(application, tmp_
     try:
         assert [row[0] for row in _rows(dialog)] == [
             "Song format", "Filenames", "Disk size", "Image type", "Image prefix",
-            "Starting disk number", "Format for Disklavier screen",
+            "Starting disk number", "Format for Disklavier screen", "Trim Title Spaces",
         ]
         assert ("Image prefix", "Current default", "DSKA") in _rows(dialog)
         assert ("Starting disk number", "12", "0") in _rows(dialog)
@@ -295,7 +296,7 @@ def test_summary_represents_mixed_existing_defaults_once(application, tmp_path):
         assert rows["Disk size"] == ("Mixed", "1.44 MB (2HD)")
         assert rows["Image type"] == ("Mixed", "IMG")
         assert rows["Filenames"] == ("Mixed", "DOS 8.3")
-        assert len(rows) == 5
+        assert len(rows) == 6
     finally:
         dialog.close()
 
@@ -319,12 +320,49 @@ def test_usb_summary_omits_disk_defaults_but_shows_required_eseq_conversion(appl
         dialog.close()
 
 
+@pytest.mark.parametrize("current_profile,screen,manual_trim,current_trim", (
+    ("custom", False, False, False),
+    ("custom", False, True, True),
+    ("custom", True, True, False),
+    ("mark_ii", False, True, False),
+    ("enspire", False, False, True),
+    ("enspire", True, True, False),
+))
+def test_preview_shows_effective_import_title_spacing_for_every_profile(
+    application, tmp_path, current_profile, screen, manual_trim, current_trim,
+):
+    settings = QSettings(str(tmp_path / "title-spacing.ini"), QSettings.IniFormat)
+    settings.setValue(SETTING_PROFILE, current_profile)
+    settings.setValue("format_disklavier_screen", screen)
+    settings.setValue("read_floppy_trim_titles", manual_trim)
+    before = {key: settings.value(key) for key in settings.allKeys()}
+    for profile in profiles_module.PIANO_PROFILES:
+        dialog = PreparationProfileDialog(settings, profile.key)
+        try:
+            if profile.key == "custom":
+                assert not _rows(dialog)
+                continue
+            if profile.key in {"mark_i", "mark_ii", "mark_ii_xg", "mark_iii"}:
+                proposed_trim = False
+            elif profile.key in {"e3_850", "enspire", "midi_export"}:
+                proposed_trim = True
+            else:
+                proposed_trim = manual_trim
+            assert (
+                "Trim Title Spaces", "On" if current_trim else "Off",
+                "On" if proposed_trim else "Off",
+            ) in _rows(dialog)
+            assert {key: settings.value(key) for key in settings.allKeys()} == before
+        finally:
+            dialog.close()
+
+
 def test_summary_retains_separate_required_clavinova_container_conversion(application, tmp_path):
     settings = QSettings(str(tmp_path / "profile.ini"), QSettings.IniFormat)
     dialog = PreparationProfileDialog(settings, "mark_ii", "original", song_counts={"clavinova": 1})
     try:
-        assert _rows(dialog)[-2] == ("Convert songs", "—", "1 · Clavinova MDA → Disklavier E-SEQ (staged)")
-        assert dialog.changes_table.rowCount() == 6
+        assert ("Convert songs", "—", "1 · Clavinova MDA → Disklavier E-SEQ (staged)") in _rows(dialog)
+        assert dialog.changes_table.rowCount() == 7
     finally:
         dialog.close()
 

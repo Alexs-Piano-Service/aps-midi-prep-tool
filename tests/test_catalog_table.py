@@ -151,10 +151,39 @@ def test_translated_catalog_status_sorting_does_not_create_staged_changes(window
     _settle_catalog_refresh(window)
 
     after_order = [window.table.item(row, 3).text() for row in range(window.table.rowCount())]
-    assert before_order != after_order
+    assert before_order == after_order == ["SONG.MID", "PDISK.MNG", "PSONG.MNG"]
     assert window._staged_signature() == signature
     assert not window._can_undo_staged_changes()
     _assert_status(window, "Present", language="de")
+
+
+@pytest.mark.parametrize("image_mode", (False, True), ids=("folder", "image"))
+@pytest.mark.parametrize("catalogs", (False, True), ids=("planned", "existing"))
+def test_catalogs_stay_below_songs_when_sorting_and_restoring(window, tmp_path, image_mode, catalogs):
+    originals = _load_album(window, tmp_path, image_mode, catalogs=catalogs)
+    _apply(window)
+    _settle_catalog_refresh(window)
+    snapshot = window._capture_staged_state()
+    try:
+        window._restore_staged_snapshot(snapshot)
+    finally:
+        snapshot["assets"].cleanup()
+    _settle_catalog_refresh(window)
+    window.table.setSortingEnabled(True)
+
+    for column in (0, 2, 3, 4, 5, 6):
+        for order in (Qt.DescendingOrder, Qt.AscendingOrder):
+            window.table.sortItems(column, order)
+            # Also exercise the header-driven sorting used by a mouse click.
+            window.table.horizontalHeader().setSortIndicator(column, order)
+            assert window.table.item(0, 3).text() == "SONG.MID"
+            assert set(_catalog_rows(window).values()) == {1, 2}
+            for row in _catalog_rows(window).values():
+                assert is_catalog_preview_row(window, row) is not catalogs
+                if not catalogs:
+                    assert window.table.item(row, 1) is None
+
+    assert {path: path.read_bytes() for path in originals} == originals
 
 
 @pytest.mark.parametrize("image_mode", (False, True), ids=("folder", "image"))

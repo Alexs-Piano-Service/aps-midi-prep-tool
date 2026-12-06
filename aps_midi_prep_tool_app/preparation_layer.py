@@ -10,9 +10,9 @@ import os
 from dataclasses import dataclass
 
 from PySide6.QtCore import Qt
-from PySide6.QtWidgets import QTableWidgetItem
 
 from .catalog_inspection import CATALOG_NAMES
+from .directory_rows import FileTableItem
 from .eseq_pianodir import PIANODIR_ROW_PATH
 
 
@@ -41,7 +41,7 @@ def _rows(snapshot):
 
 def _clone_row(row):
     # Use Python-constructed copies so detached snapshots own their C++ items.
-    return [QTableWidgetItem(item) if item is not None else None for item in row]
+    return [FileTableItem(item) if item is not None else None for item in row]
 
 
 def _material_state(snapshot):
@@ -197,7 +197,7 @@ class PreparationLayer:
 
                 if raw(current_row) != raw(automatic):
                     title = raw(current_row)
-                    row[4] = QTableWidgetItem(current_row[4])
+                    row[4] = FileTableItem(current_row[4])
                     row[4].setData(edited_title_role, True)
                     title_field = "pendingImageTitleEdits" if image_mode else "pendingEdits"
                     if image_mode and path in now.get("pendingSmartPianoSoftTitleEdits", {}):
@@ -222,7 +222,7 @@ class PreparationLayer:
                     old_suffix, auto_suffix = os.path.splitext(original_name)[1], os.path.splitext(auto_name)[1]
                     if path not in explicit_material and old_suffix.lower() != auto_suffix.lower() and suffix.lower() == auto_suffix.lower():
                         name = stem + old_suffix
-                    row[3] = QTableWidgetItem(current_row[3])
+                    row[3] = FileTableItem(current_row[3])
                     row[3].setText(name)
                     if image_mode:
                         merged.setdefault("pendingImageRenames", {})[path] = os.path.join(os.path.dirname(path), name).replace("\\", "/")

@@ -7,6 +7,33 @@ with release sections grouped by version and date.
 
 ## [0.9.2] (Ankylosaurus) - Unreleased
 
+### Changed
+
+- Add Settings > Trim title spaces on import. Preserve title spacing for
+  Disklavier-screen presets across image import, floppy reading, and conversion,
+  while modern playback presets continue to clean up titles automatically.
+- Open directory files in File Inspection on double-click, including MUSIC.DIR
+  and temporary previews of catalogs that will be generated on save.
+- Add Ctrl++ and Ctrl+- to step through the existing font sizes, and Ctrl+=
+  to restore Regular. Allow all three bindings to be customized in Keyboard
+  Shortcuts.
+- Keep directory rows at the bottom of file lists, with green PIANODIR.FIL,
+  blue PDISK.MNG and PSONG.MNG, and yellow MUSIC.DIR backgrounds. Show
+  automatic directory generation and update status directly in the row,
+  without opening a dialog when it is clicked.
+
+### Fixed
+
+- Preserve leading and repeated spaces when reading song titles from
+  PIANODIR.FIL and PSONG.MNG, including emulator previews and exports. Keep
+  independent PIANODIR titles when rebuilding catalogs for unchanged songs.
+- Exclude FAT12 volume labels from filename lookup so a label sharing a
+  file's DOS name cannot block extraction, modification, or delivered-image
+  content verification. Keep ambiguity checks for actual filenames.
+- Preserve valid F7 escape packets, including Timing Clock and System Reset,
+  in standalone Mark IV MIDI exports without rejecting their embedded status
+  bytes. Paired audio preparation continues to reject unsupported packets.
+
 ## [0.9.1] (Ankylosaurus) - 2026-12-04
 
 ### Changed

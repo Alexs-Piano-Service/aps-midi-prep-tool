@@ -23,7 +23,7 @@ def yamaha_metadata_from_pianodir_bytes(payload):
     songs = tuple(
         SmartPianoSoftSong(index, filename, record[0x30:0x50].split(b"\0", 1)[0].decode(
             "cp1252", errors="replace",
-        ).strip())
+        ).rstrip(" "), pianodir_title_bytes=record[0x30:0x50])
         for index, record in enumerate(records, start=1)
         if (filename := decode_dos83_name(record[:11]))
     )

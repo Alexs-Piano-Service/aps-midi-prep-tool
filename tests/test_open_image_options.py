@@ -9,6 +9,7 @@ from aps_midi_prep_tool_app import main_window
 from aps_midi_prep_tool_app.eseq_converter import convert_midi_bytes_to_eseq_bytes
 from aps_midi_prep_tool_app.eseq_pianodir import PianodirTrackEntry, build_pianodir_bytes
 from aps_midi_prep_tool_app.floppy_image import FloppyImageSession
+from aps_midi_prep_tool_app.preparation_profiles import PIANO_PROFILES
 from test_preparation_file_output import (  # noqa: F401
     _digest, _make_image, _settle_import, _song, destination_window,
 )
@@ -28,14 +29,16 @@ def _open_button(dialog):
     return buttons.button(QDialogButtonBox.Open) or buttons.button(QDialogButtonBox.Ok)
 
 
-@pytest.mark.parametrize("profile_key", ("custom", "mark_ii", "mark_iv", "e3_850", "enspire"))
+@pytest.mark.parametrize("profile_key", [profile.key for profile in PIANO_PROFILES])
 def test_image_options_follow_preparation_without_drive_controls(
     destination_window, monkeypatch, tmp_path, profile_key,
 ):
     window = destination_window(profile_key)
     profile = window._preparation_profile()
+    screen_profile = profile_key in {"mark_i", "mark_ii", "mark_ii_xg", "mark_iii"}
+    manual_trim = screen_profile
     window.settings.setValue(window.SETTING_READ_FLOPPY_CONVERT_TO_MIDI, False)
-    window.settings.setValue(window.SETTING_READ_FLOPPY_TRIM_TITLES, False)
+    window.settings.setValue(window.SETTING_READ_FLOPPY_TRIM_TITLES, manual_trim)
     window.settings.setValue(window.SETTING_LONG_MIDI_FILENAMES, True)
     source = tmp_path / "disk.img"
     source.touch()
@@ -49,7 +52,7 @@ def test_image_options_follow_preparation_without_drive_controls(
         assert controls["convert_to_midi"].isChecked() is (profile.song_format == "midi")
         assert controls["long_filenames"].isEnabled() is (not window._preparation_requires_dos83_filenames())
         assert controls["long_filenames"].isChecked() is (not window._preparation_requires_dos83_filenames())
-        assert controls["trim_titles"].isEnabled() is (not profile.trim_title_spaces)
+        assert controls["trim_titles"].isEnabled() is (not (screen_profile or profile.trim_title_spaces))
         assert controls["trim_titles"].isChecked() is profile.trim_title_spaces
         for control in controls.values():
             if not control.isEnabled():
@@ -68,7 +71,7 @@ def test_image_options_follow_preparation_without_drive_controls(
     assert result["long_filenames"] is (not window._preparation_requires_dos83_filenames())
     assert result["trim_titles"] is profile.trim_title_spaces
     assert not window.settings.value(window.SETTING_READ_FLOPPY_CONVERT_TO_MIDI, type=bool)
-    assert not window.settings.value(window.SETTING_READ_FLOPPY_TRIM_TITLES, type=bool)
+    assert window.settings.value(window.SETTING_READ_FLOPPY_TRIM_TITLES, type=bool) is manual_trim
     assert window.settings.value(window.SETTING_LONG_MIDI_FILENAMES, type=bool)
 
 

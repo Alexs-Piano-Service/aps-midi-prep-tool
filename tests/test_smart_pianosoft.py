@@ -128,9 +128,29 @@ def test_smart_pianosoft_catalog_reads_titles_and_track_order():
     )
 
     assert [(song.track_number, song.filename, song.title) for song in songs] == [
-        (1, "FIRST.MID", "Moon River"),
-        (2, "SECOND.MID", "You Can't Always Get What You..."),
+        (1, "FIRST.MID", "  Moon   River"),
+        (2, "SECOND.MID", "You Can't AlwaysGet What You..."),
     ]
+
+
+@pytest.mark.parametrize("title, expected", [
+    ("  Moon   River  ", "  Moon   River"),
+    ("  First line    Second line  ", "  First line    Second line"),
+    ("  Title\x00ignored", "  Title"),
+    ("  Title\t  ", "  Title\t"),
+    (" " * 32, ""),
+])
+def test_song_catalog_reads_and_rebuilds_display_spacing(title, expected):
+    original = _psong_bytes([("FIRST.MID", title)])
+    song, = parse_smart_pianosoft_song_catalog(original)
+
+    assert song.title == expected
+    assert song.raw_record[0x10:0x30] == title.encode("cp1252").ljust(32, b" ")
+    rebuilt = build_smart_pianosoft_song_catalog(original, [
+        build_smart_pianosoft_song_record(song.filename, song.title, source_record=song.raw_record),
+    ])
+    assert rebuilt[0x90:0xB0] == expected.encode("cp1252").ljust(32, b" ")
+    assert parse_smart_pianosoft_song_catalog(rebuilt)[0].title == expected
 
 
 @pytest.mark.parametrize("line_ending", [b"\r\n", b"\n"])

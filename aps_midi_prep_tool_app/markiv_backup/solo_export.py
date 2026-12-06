@@ -2,31 +2,42 @@
 # SPDX-License-Identifier: Apache-2.0
 """Publish verified piano-only MIDI alongside prepared accompaniment songs."""
 
-import io
 from pathlib import Path, PurePosixPath
 import shutil
 
-import mido
+from mido import MetaMessage
 
 from ..midi_playback_validation import validate_playback_smf
+from ..midi_type0_converter import _parse_track_events
+from ..smf import parse_smf_layout
 from .library import CancelledError, check_cancel
 from .progress import ProgressContext
 
 
 def _contains_performance(payload, cancel):
-    # Check the entire source before Mido normalizes fixed-size metadata or a
-    # note-on short-circuits the scan. Standalone copies preserve SysEx packets.
+    # Validate every track before scanning for played notes.
+    # Standalone copies preserve packets, including F7 escapes whose embedded
+    # status bytes Mido cannot represent as SysEx data.
     validate_playback_smf(payload, check_cancel=lambda: check_cancel(cancel),
                           require_complete_sysex=False)
-    midi = mido.MidiFile(file=io.BytesIO(payload))
-    if midi.type not in (0, 1) or midi.ticks_per_beat <= 0:
+    header, chunks, _end = parse_smf_layout(payload)
+    if header.format_type not in (0, 1) or header.division & 0x8000:
         raise ValueError('Standalone playback requires type 0 or 1 MIDI with beat-based timing.')
-    for track in midi.tracks:
-        for message in track:
+    has_notes = False
+    for chunk in chunks:
+        if chunk['id'] != b'MTrk':
+            continue
+        check_cancel(cancel)
+        events, _end_tick = _parse_track_events(payload[chunk['data_start']:chunk['data_end']])
+        for _tick, _order, raw in events:
             check_cancel(cancel)
-            if message.type == 'note_on' and message.velocity > 0:
-                return True
-    return False
+            if raw[0] == 0xFF:
+                # Retain metadata checks (such as key signatures) without
+                # asking Mido to reinterpret F0/F7 packet payloads as SysEx.
+                MetaMessage.from_bytes(raw)
+            elif raw[0] & 0xF0 == 0x90 and raw[2] > 0:
+                has_notes = True
+    return has_notes
 
 
 def prepare_solo_midi_copies(plan, folder, original_root, records, manifest, journal,

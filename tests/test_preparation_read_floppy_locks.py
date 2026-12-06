@@ -52,11 +52,12 @@ def test_destination_locks_effective_read_options_and_preserves_manual_choices(
     window, monkeypatch, profile_key,
 ):
     profile = _apply(window, profile_key)
+    screen_profile = profile_key in {"mark_i", "mark_ii", "mark_ii_xg", "mark_iii"}
     # Opposing saved preferences make it clear that the displayed/returned
     # choices come from the destination, and accepting preserves manual values.
     manual_conversion = profile.song_format != "midi"
     window.settings.setValue(window.SETTING_READ_FLOPPY_CONVERT_TO_MIDI, manual_conversion)
-    window.settings.setValue(window.SETTING_READ_FLOPPY_TRIM_TITLES, False)
+    window.settings.setValue(window.SETTING_READ_FLOPPY_TRIM_TITLES, screen_profile)
     window.settings.setValue(window.SETTING_LONG_MIDI_FILENAMES, True)
     dos83 = window._preparation_requires_dos83_filenames()
 
@@ -66,7 +67,7 @@ def test_destination_locks_effective_read_options_and_preserves_manual_choices(
         assert convert.isChecked() is (profile.song_format == "midi")
         assert names.isEnabled() is (not dos83)
         assert names.isChecked() is (not dos83)
-        assert trim.isEnabled() is (not profile.trim_title_spaces)
+        assert trim.isEnabled() is (not (screen_profile or profile.trim_title_spaces))
         assert trim.isChecked() is profile.trim_title_spaces
         hints = [label for label in dialog.findChildren(QLabel) if not label.isHidden()]
         preparation_hints = [label.text() for label in hints if "Preparing for" in label.text()]
@@ -86,7 +87,7 @@ def test_destination_locks_effective_read_options_and_preserves_manual_choices(
     assert result["long_filenames"] is (not dos83)
     assert result["trim_titles"] is profile.trim_title_spaces
     assert window.settings.value(window.SETTING_READ_FLOPPY_CONVERT_TO_MIDI, type=bool) is manual_conversion
-    assert not window.settings.value(window.SETTING_READ_FLOPPY_TRIM_TITLES, type=bool)
+    assert window.settings.value(window.SETTING_READ_FLOPPY_TRIM_TITLES, type=bool) is screen_profile
     assert window.settings.value(window.SETTING_LONG_MIDI_FILENAMES, type=bool)
 
 

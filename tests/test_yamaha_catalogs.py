@@ -41,6 +41,30 @@ def test_mixed_midi_eseq_catalogs_match_the_exact_source_format(tmp_path):
     assert matches[paths[1]].raw_record == b""
 
 
+@pytest.mark.parametrize("title, expected", [
+    ("  Moon   River  ", "  Moon   River"),
+    ("  First line    Second line  ", "  First line    Second line"),
+    ("  Title\x00ignored", "  Title"),
+    ("  Title\t  ", "  Title\t"),
+    (" " * 32, ""),
+])
+def test_pianodir_song_metadata_preserves_display_spacing(tmp_path, title, expected):
+    _write_eseq_catalog_album(tmp_path)
+    catalog = tmp_path / "PIANODIR.FIL"
+    payload = bytearray(catalog.read_bytes())
+    title_offset = payload.index(b"PIANODIR song 1")
+    payload[title_offset:title_offset + 32] = title.encode("cp1252").ljust(32, b" ")
+    original = bytes(payload)
+    catalog.write_bytes(original)
+
+    parsed = yamaha_metadata_from_pianodir_bytes(original)
+    from_directory = yamaha_catalog_metadata_from_directory(tmp_path)
+
+    assert parsed.songs[0].title == expected
+    assert from_directory.songs[0].title == expected
+    assert catalog.read_bytes() == original
+
+
 @pytest.mark.parametrize("payload", [b"", b"PIANODIR", b"\0" * 6144])
 def test_malformed_pianodir_does_not_create_song_metadata(tmp_path, payload):
     (tmp_path / "PIANODIR.FIL").write_bytes(payload)

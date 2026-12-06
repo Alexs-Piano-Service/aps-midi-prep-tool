@@ -67,6 +67,7 @@ from .smart_pianosoft import (
     build_smart_pianosoft_song_catalog, build_smart_pianosoft_song_record,
     parse_smart_pianosoft_song_catalog,
 )
+from .yamaha_catalogs import yamaha_metadata_from_pianodir_bytes
 from .additional_formats import electone_mdr_to_midi, pianodisc_system3
 from .subprocess_utils import WindowsProcessTreeWaiter, windows_subprocess_kwargs
 from .helpers.atomic_file import publish_new_file
@@ -7962,7 +7963,9 @@ def _split_image_path_components(image_path):
 
 
 def _find_fat12_entry(directory_bytes, name, *, original_path):
-    entries = list(_iter_fat_directory_entries(directory_bytes))
+    # Volume labels can share a raw name with a file or directory.
+    entries = [entry for entry in _iter_fat_directory_entries(directory_bytes)
+               if not entry["attr"] & 0x08]
     raw = _oem_short_name_bytes(name)
     exact = [entry for entry in entries if raw is not None and entry["short_name_bytes"] == raw]
     if not exact:
@@ -8084,14 +8087,15 @@ def _oem_short_name_bytes(name):
 
 
 def _check_mtools_filename_ambiguity(img_path, paths):
-    """Reject records that mtools cannot distinguish, even by exact spelling."""
+    """Reject filenames that mtools cannot distinguish, even by exact spelling."""
     for path in paths:
         parts = _split_image_path_components(path)
         for index, part in enumerate(parts):
             directory, _ = _fat12_directory_slots(img_path, "/".join(parts[:index]))
             key = dos_filename_key(part)
             matches = [entry for entry in _iter_fat_directory_entries(directory)
-                       if key in {dos_filename_key(entry["name"]), dos_filename_key(entry["short_name"])}]
+                       if not entry["attr"] & 0x08
+                       and key in {dos_filename_key(entry["name"]), dos_filename_key(entry["short_name"])}]
             if len(matches) > 1:
                 raise AmbiguousDosFilenameError(
                     f"Ambiguous DOS filename in {path}; no file was selected."
@@ -13003,6 +13007,44 @@ class FloppyImageSession(_WindowsFileSaveMixin):
             raise FloppyImageError(error_msg)
         return dest_path
 
+    def _source_pianodir_title_bytes(self, excluded_paths, renames, cancel_callback=None):
+        """Keep source catalog titles for songs whose metadata is unchanged."""
+        key = lambda path: dos_filename_key(_normalize_image_path(path))
+        excluded = {key(path) for path in excluded_paths}
+        renamed = {key(source): target for source, target in renames.items()}
+        titles = {}
+        ambiguous = set()
+        for entry in self.list_entries().entries:
+            _raise_if_cancelled(cancel_callback)
+            if not is_pianodir_path(entry.path) or key(entry.path) in excluded:
+                continue
+            try:
+                with tempfile.TemporaryDirectory(prefix="catalog_titles_", dir=self.extracted_dir) as directory:
+                    local_path = os.path.join(directory, PIANODIR_FILENAME)
+                    self._extract_from_image(
+                        self.working_img_path, entry.path, local_path,
+                        cancel_callback=cancel_callback,
+                    )
+                    with open(local_path, "rb") as handle:
+                        metadata = yamaha_metadata_from_pianodir_bytes(handle.read())
+            except FloppyOperationCancelled:
+                raise
+            except (OSError, ValueError, FloppyImageError):
+                # Invalid optional catalogs have always been rebuilt from
+                # valid song headers. Do not turn them into required inputs.
+                continue
+            directory = os.path.dirname(_normalize_image_path(entry.path))
+            for song in metadata.songs:
+                source = "/".join(part for part in (directory, song.filename) if part)
+                source_key = key(source)
+                if source_key in excluded:
+                    continue
+                destination_key = key(renamed.get(source_key, source))
+                if destination_key in titles:
+                    ambiguous.add(destination_key)
+                titles[destination_key] = song.pianodir_title_bytes
+        return {path: title for path, title in titles.items() if path not in ambiguous}
+
     def _write_generated_pianodir(
         self,
         target_img,
@@ -13010,6 +13052,7 @@ class FloppyImageSession(_WindowsFileSaveMixin):
         eseq_variant=None,
         eseq_directory_order=None,
         cancel_callback=None,
+        catalog_title_bytes=None,
     ):
         eseq_variant = _normalized_eseq_variant(eseq_variant)
         directory_filename = _eseq_directory_filename_for_variant(eseq_variant)
@@ -13049,6 +13092,9 @@ class FloppyImageSession(_WindowsFileSaveMixin):
                     local_path=extracted_path,
                     title=title,
                     short_name_bytes=getattr(entry, "short_name_bytes", b""),
+                    catalog_title_bytes=(catalog_title_bytes or {}).get(
+                        dos_filename_key(_normalize_image_path(entry.path)),
+                    ),
                 )
             )
 
@@ -13140,6 +13186,12 @@ class FloppyImageSession(_WindowsFileSaveMixin):
         try:
             _raise_if_cancelled(cancel_callback)
             _notify_progress(progress_callback, 1, 4, "Applying pending changes to floppy image...")
+            catalog_title_bytes = {}
+            if generate_pianodir and _normalized_eseq_variant(eseq_variant) != ESEQ_VARIANT_CLAVINOVA:
+                catalog_title_bytes = self._source_pianodir_title_bytes(
+                    set(deletes) | set(title_edits) | set(replacements) | set(additions),
+                    renames, cancel_callback=cancel_callback,
+                )
             if generate_pianodir and clean_eseq_delivery:
                 # Classify the final payload, including pending conversions, before
                 # copying files or applying metadata edits. Only explicit delivery
@@ -13359,6 +13411,7 @@ class FloppyImageSession(_WindowsFileSaveMixin):
                     eseq_variant=eseq_variant,
                     eseq_directory_order=eseq_directory_order,
                     cancel_callback=cancel_callback,
+                    catalog_title_bytes=catalog_title_bytes,
                 )
 
             _raise_if_cancelled(cancel_callback)

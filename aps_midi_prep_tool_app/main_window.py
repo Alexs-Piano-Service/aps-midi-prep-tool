@@ -121,6 +121,7 @@ from .emulator_preview_dialog import EmulatorPreviewDialog, localize_emulator_wa
 from .preparation_profiles import (
     FLOPPY_MEDIA, SETTING_PROFILE, SETTING_MEDIUM, SETTING_IMAGE_FORMAT, SETTING_DISK_FORMAT,
     get_preparation_profile, get_preparation_medium, proposed_settings, bulk_title_space_cleanup_default,
+    title_space_cleanup_requirement, uses_disklavier_screen,
     SETTING_GENERATE_YAMAHA_CATALOGS,
 )
 from .yamaha_catalogs import yamaha_catalog_metadata_from_directory, yamaha_metadata_from_pianodir_bytes
@@ -174,6 +175,10 @@ from .ui_utils import (
 )
 from .error_presentation import brief_error_detail
 from .drop_table_widget import DropTableWidget, zip_import_operation
+from .directory_rows import (
+    DIRECTORY_ROW_ROLE, FileTableItem, file_insertion_row, is_directory_row, pin_directory_rows,
+    style_directory_row, without_table_sorting,
+)
 from .disk_device_discovery import discover_floppy_devices
 from .disk_activity import (
     cancel_disk_activity, show_busy_operation, start_disk_activity,
@@ -6343,6 +6348,7 @@ class FileInspectionDialog(QDialog):
                 and not self._inspection_edit_busy()
                 and not getattr(self, "_closing", False)
                 and self._is_catalog_item(self._current_item())
+                and not self._current_item().get("preview")
             ))
 
     def _apply_current_catalog(self):
@@ -6401,7 +6407,7 @@ class FileInspectionDialog(QDialog):
         path, _selected_filter = QFileDialog.getOpenFileName(
             self, self.t("Open catalog..."),
             os.path.dirname(self._current_item().get("path", "")),
-            self.t("Yamaha catalogs (*.mng *.MNG *.fil *.FIL);;All files (*)"),
+            self.t("Yamaha catalogs (*.mng *.MNG *.fil *.FIL *.dir *.DIR);;All files (*)"),
         )
         if not path:
             return
@@ -6977,6 +6983,10 @@ class FileInspectionDialog(QDialog):
             self._refresh_inspection_render_button()
             if path and stack is not None:
                 self.catalog_view.load_path(path, display_name=item.get("display_name", ""))
+                if item.get("preview"):
+                    self.catalog_view.description.setText(
+                        self.catalog_view.description.text() + "\n" + item.get("preview_status", "")
+                    )
             elif stack is not None:
                 self.catalog_view.clear()
             self._refresh_inspection_edit_buttons()
@@ -10368,6 +10378,10 @@ class MidiTitleWindow(SelfUpdateMixin, PendingChangesMixin, CatalogActionsMixin,
         self.preparationAction.triggered.connect(self.choose_preparation_profile)
         self.settingsMenu.addAction(self.preparationAction)
         self.settingsMenu.addAction(self.viewFormatDisklavierScreenAction)
+        self.settingsTrimImportedTitleSpacesAction = QAction(self._lt("Trim title spaces on import"), self)
+        self.settingsTrimImportedTitleSpacesAction.setCheckable(True)
+        self.settingsTrimImportedTitleSpacesAction.toggled.connect(self._set_import_title_space_cleanup)
+        self.settingsMenu.addAction(self.settingsTrimImportedTitleSpacesAction)
         self.settingsMenu.addMenu(self.fileSaveOptionsMenu)
         self.settingsDiskOptionsMenu = self.settingsMenu.addMenu(self._lt("Floppy Settings"))
         self.settingsDiskOptionsMenu.addAction(self.fileAutoWriteProtectAction)
@@ -10431,6 +10445,14 @@ class MidiTitleWindow(SelfUpdateMixin, PendingChangesMixin, CatalogActionsMixin,
             self.fontSizeActionGroup.addAction(action)
             self.fontSizeMenu.addAction(action)
             self.fontSizeActions[mode] = action
+        self.settingsRegularFontAction = self.fontSizeActions["regular"]
+        self.fontSizeMenu.addSeparator()
+        self.settingsLargerFontAction = QAction(self._t("font_size.increase"), self)
+        self.settingsLargerFontAction.triggered.connect(lambda: self._step_font_scale(1))
+        self.fontSizeMenu.addAction(self.settingsLargerFontAction)
+        self.settingsSmallerFontAction = QAction(self._t("font_size.decrease"), self)
+        self.settingsSmallerFontAction.triggered.connect(lambda: self._step_font_scale(-1))
+        self.fontSizeMenu.addAction(self.settingsSmallerFontAction)
         self.languageMenu = self.settingsMenu.addMenu(self._t("menu.language"))
         self.languageActionGroup = QActionGroup(self)
         self.languageActionGroup.setExclusive(True)
@@ -10805,6 +10827,14 @@ class MidiTitleWindow(SelfUpdateMixin, PendingChangesMixin, CatalogActionsMixin,
         self._apply_font_scale(mode, persist=True, refresh=True)
         self._log_event("Settings", "Font size changed", size=self._font_scale())
 
+    def _step_font_scale(self, direction):
+        modes = [mode for mode, _message_id, _factor in
+                 sorted(self.FONT_SCALE_OPTIONS, key=lambda option: option[2])]
+        index = modes.index(self._font_scale())
+        target = max(0, min(len(modes) - 1, index + direction))
+        if target != index:
+            self._set_font_scale(modes[target])
+
     def _appearance_mode(self):
         return self._normalized_appearance_mode(getattr(self, "currentAppearanceMode", "system"))
 
@@ -10887,6 +10917,8 @@ class MidiTitleWindow(SelfUpdateMixin, PendingChangesMixin, CatalogActionsMixin,
             widget = getattr(self, widget_name, None)
             if widget is not None:
                 if widget_name == "table" and hasattr(widget, "viewport"):
+                    for row in range(widget.rowCount()):
+                        style_directory_row(widget, row)
                     widget.viewport().update()
                 else:
                     widget.update()
@@ -11009,6 +11041,50 @@ class MidiTitleWindow(SelfUpdateMixin, PendingChangesMixin, CatalogActionsMixin,
             "Change the target system or choose Custom to change them.",
             profile=self._lt(MidiTitleWindow._preparation_profile(self).label),
         )
+
+    def _title_space_cleanup_requirement(self):
+        profile = MidiTitleWindow._preparation_profile(self)
+        if self.settings.value(
+            MidiTitleWindow.SETTING_FORMAT_DISKLAVIER_SCREEN,
+            uses_disklavier_screen(profile), type=bool,
+        ):
+            return False
+        return title_space_cleanup_requirement(profile)
+
+    def _title_space_cleanup_reason(self, option_label):
+        required = MidiTitleWindow._title_space_cleanup_requirement(self)
+        profile = MidiTitleWindow._preparation_profile(self)
+        if required is False and not uses_disklavier_screen(profile):
+            return self._lt("Title spacing is preserved while Format for Disklavier screen is enabled.")
+        return self._preparation_forced_option_reason(option_label, "On" if required else "Off")
+
+    def _import_title_space_cleanup_enabled(self):
+        required = MidiTitleWindow._title_space_cleanup_requirement(self)
+        return (required if required is not None else self.settings.value(
+            self.SETTING_READ_FLOPPY_TRIM_TITLES, False, type=bool,
+        ))
+
+    def _set_import_title_space_cleanup(self, enabled):
+        if self._title_space_cleanup_requirement() is None:
+            self.settings.setValue(self.SETTING_READ_FLOPPY_TRIM_TITLES, bool(enabled))
+        self._refresh_title_spacing_action()
+
+    def _refresh_title_spacing_action(self):
+        action = getattr(self, "settingsTrimImportedTitleSpacesAction", None)
+        if action is None:
+            return
+        required = self._title_space_cleanup_requirement()
+        action.setText(self._lt("Trim title spaces on import"))
+        blocked = action.blockSignals(True)
+        action.setChecked(self._import_title_space_cleanup_enabled())
+        action.blockSignals(blocked)
+        action.setEnabled(self.choose_button.isEnabled() and required is None)
+        reason = (self._title_space_cleanup_reason("Trim title spaces on import")
+                  if required is not None else self._lt(
+                      "Remove leading and trailing spaces and collapse repeated spaces when importing disk images or reading floppies."
+                  ))
+        action.setToolTip(reason)
+        action.setStatusTip(reason)
 
     def _refresh_preparation_filename_action(self):
         action = getattr(self, "settingsUseDos83FilenamesAction", None)
@@ -11413,7 +11489,7 @@ class MidiTitleWindow(SelfUpdateMixin, PendingChangesMixin, CatalogActionsMixin,
             if callable(begin_layer):
                 before = begin_layer()
             self._eseq_conversion_cc7_policy = DEFAULT_ESEQ_TO_MIDI_CC7_POLICY
-            if profile.trim_title_spaces:
+            if MidiTitleWindow._title_space_cleanup_requirement(self) is True:
                 # Clean titles before conversion embeds them and builds filenames.
                 sorting_enabled = self.table.isSortingEnabled()
                 self.table.setSortingEnabled(False)
@@ -11634,6 +11710,11 @@ class MidiTitleWindow(SelfUpdateMixin, PendingChangesMixin, CatalogActionsMixin,
                 action.setChecked(mode == self._appearance_mode())
         if hasattr(self, "fontSizeMenu"):
             self.fontSizeMenu.setTitle(self._t("menu.font_size"))
+        for name, message_id in (("settingsLargerFontAction", "font_size.increase"),
+                                 ("settingsSmallerFontAction", "font_size.decrease")):
+            action = getattr(self, name, None)
+            if action is not None:
+                action.setText(self._t(message_id))
         for mode, message_id, _factor in self.FONT_SCALE_OPTIONS:
             action = getattr(self, "fontSizeActions", {}).get(mode)
             if action is not None:
@@ -11716,6 +11797,9 @@ class MidiTitleWindow(SelfUpdateMixin, PendingChangesMixin, CatalogActionsMixin,
             {"id": "file.create_album_subfolder", "category": "Settings", "label": "Create Album Subfolder for Folder Exports", "action": "fileCreateAlbumSubfolderAction", "default": "Ctrl+Shift+A"},
             {"id": "file.create_image_album_subfolder", "category": "Settings", "label": "Create Album Subfolder for Save As Image", "action": "fileCreateImageAlbumSubfolderAction", "default": ""},
             {"id": "settings.random_output_suffixes", "category": "Settings", "label": self._t("output_naming.action"), "action": "settingsRandomOutputSuffixesAction", "default": ""},
+            {"id": "settings.font_larger", "category": "Settings", "label": self._t("font_size.increase"), "action": "settingsLargerFontAction", "default": "Ctrl++"},
+            {"id": "settings.font_smaller", "category": "Settings", "label": self._t("font_size.decrease"), "action": "settingsSmallerFontAction", "default": "Ctrl+-"},
+            {"id": "settings.font_regular", "category": "Settings", "label": self._t("font_size.reset"), "action": "settingsRegularFontAction", "default": "Ctrl+="},
             {"id": "file.back_up_before_saving", "category": "Settings", "label": "Back Up Before Saving", "action": "fileBackUpBeforeSavingAction", "default": "Ctrl+Alt+B"},
             {"id": "file.create_tag_sidecars", "category": "Settings", "label": "Create Tag Sidecars When Saving", "action": "fileCreateTagSidecarsAction", "default": "Ctrl+Shift+T"},
             {"id": "file.create_metadata_summary", "category": "Settings", "label": "Create Metadata Summary When Saving", "action": "fileCreateMetadataSummaryAction", "default": "Ctrl+Shift+Y"},
@@ -11772,9 +11856,9 @@ class MidiTitleWindow(SelfUpdateMixin, PendingChangesMixin, CatalogActionsMixin,
         stored = self.settings.value(self._shortcut_settings_key(spec["id"]), None)
         if stored is None:
             default = self._normalized_shortcut_text(spec["default"])
-            if spec["id"] == "file.quit":
-                # Quit is newly available. Preserve an existing custom Ctrl+Q
-                # binding instead of making both commands ambiguous in Qt.
+            if spec["id"] in {"file.quit", "settings.font_larger", "settings.font_smaller", "settings.font_regular"}:
+                # Preserve existing custom bindings when adding a new default,
+                # rather than making both commands ambiguous in Qt.
                 for other in self._keyboard_shortcut_specs():
                     if other["id"] == spec["id"]:
                         continue
@@ -11794,11 +11878,19 @@ class MidiTitleWindow(SelfUpdateMixin, PendingChangesMixin, CatalogActionsMixin,
             shortcut.setEnabled(False)
             shortcut.deleteLater()
         self.keyboardShortcutObjects = {}
-        for spec in self._keyboard_shortcut_specs():
-            sequence = self._shortcut_sequence_for_spec(spec)
+        specs = self._keyboard_shortcut_specs()
+        sequences = {spec["id"]: self._shortcut_sequence_for_spec(spec) for spec in specs}
+        for spec in specs:
+            sequence = sequences[spec["id"]]
             if sequence.isEmpty():
                 continue
             shortcut = QShortcut(sequence, self)
+            if spec["id"] == "settings.font_larger" and sequence == QKeySequence("Ctrl++"):
+                # On many keyboards '+' requires Shift. Keep unshifted Ctrl+=
+                # available for Regular, and respect explicitly assigned keys.
+                shifted_plus = QKeySequence("Ctrl+Shift++")
+                if shifted_plus not in sequences.values():
+                    shortcut.setKeys([sequence, shifted_plus])
             shortcut.setContext(Qt.WindowShortcut)
             shortcut.activated.connect(
                 lambda action_name=spec["action"]: self._trigger_keyboard_shortcut(action_name)
@@ -12530,6 +12622,10 @@ class MidiTitleWindow(SelfUpdateMixin, PendingChangesMixin, CatalogActionsMixin,
                 type=bool,
             )
         )
+        title_trim_requirement = self._title_space_cleanup_requirement()
+        if title_trim_requirement is not None:
+            trim_title_spaces_checkbox.setChecked(title_trim_requirement)
+            trim_title_spaces_checkbox.setToolTip(self._title_space_cleanup_reason("Trim Title Spaces"))
         include_sources_checkbox.setChecked(
             self.settings.value(
                 self.SETTING_BULK_EXTRACTION_INCLUDE_ESEQ_SOURCES,
@@ -12543,6 +12639,9 @@ class MidiTitleWindow(SelfUpdateMixin, PendingChangesMixin, CatalogActionsMixin,
             include_sources_checkbox,
         )
         for checkbox in conversion_option_checkboxes:
+            if checkbox is trim_title_spaces_checkbox and title_trim_requirement is not None:
+                checkbox.setEnabled(False)
+                continue
             checkbox.setEnabled(convert_checkbox.isChecked())
             convert_checkbox.toggled.connect(checkbox.setEnabled)
         use_album_names = self.settings.value(
@@ -12692,10 +12791,11 @@ class MidiTitleWindow(SelfUpdateMixin, PendingChangesMixin, CatalogActionsMixin,
                 self.SETTING_BULK_EXTRACTION_LONG_MIDI_FILENAMES,
                 long_name_checkbox.isChecked(),
             )
-        self.settings.setValue(
-            self.SETTING_BULK_EXTRACTION_TRIM_TITLE_SPACES,
-            trim_title_spaces_checkbox.isChecked(),
-        )
+        if title_trim_requirement is None and not selected_job["path"]:
+            self.settings.setValue(
+                self.SETTING_BULK_EXTRACTION_TRIM_TITLE_SPACES,
+                trim_title_spaces_checkbox.isChecked(),
+            )
         self.settings.setValue(
             self.SETTING_BULK_EXTRACTION_INCLUDE_ESEQ_SOURCES,
             include_sources_checkbox.isChecked(),
@@ -18457,9 +18557,10 @@ class MidiTitleWindow(SelfUpdateMixin, PendingChangesMixin, CatalogActionsMixin,
             type=bool,
         )
         force_short_names = MidiTitleWindow._preparation_requires_dos83_filenames(self)
-        force_title_trim = MidiTitleWindow._preparation_profile(self).trim_title_spaces
+        title_trim_requirement = MidiTitleWindow._title_space_cleanup_requirement(self)
+        force_title_trim = title_trim_requirement is not None
         if force_title_trim:
-            trim_title_spaces = True
+            trim_title_spaces = title_trim_requirement
         if self.settings.value(
             self.SETTING_SKIP_ESEQ_TO_MIDI_CONVERSION_PROMPT,
             False,
@@ -18514,14 +18615,18 @@ class MidiTitleWindow(SelfUpdateMixin, PendingChangesMixin, CatalogActionsMixin,
 
         for checkbox, forced, option, value in (
             (long_name_checkbox, force_short_names, "Name MIDI files by track number and song title", "Off"),
-            (trim_title_spaces_checkbox, force_title_trim, "Remove extra spaces from song titles", "On"),
+            (trim_title_spaces_checkbox, force_title_trim, "Remove extra spaces from song titles", "On" if trim_title_spaces else "Off"),
         ):
             if forced:
-                reason = self._preparation_forced_option_reason(option, value)
+                reason = (self._title_space_cleanup_reason(option) if checkbox is trim_title_spaces_checkbox
+                          else self._preparation_forced_option_reason(option, value))
                 checkbox.setEnabled(False)
                 checkbox.setToolTip(reason)
         if force_short_names or force_title_trim:
-            hint = QLabel(self._preparation_options_hint())
+            hint = QLabel(
+                self._preparation_options_hint() if force_short_names else
+                self._title_space_cleanup_reason("Remove extra spaces from song titles")
+            )
             hint.setWordWrap(True)
             layout.addWidget(hint)
 
@@ -19030,6 +19135,7 @@ class MidiTitleWindow(SelfUpdateMixin, PendingChangesMixin, CatalogActionsMixin,
         action = getattr(self, "viewFormatDisklavierScreenAction", None)
         if action is not None and action.isChecked() != enabled:
             action.setChecked(enabled)
+        MidiTitleWindow._refresh_title_spacing_action(self)
 
     def toggle_store_backups(self, state):
         enabled = bool(state)
@@ -20328,6 +20434,7 @@ class MidiTitleWindow(SelfUpdateMixin, PendingChangesMixin, CatalogActionsMixin,
             self.fileWriteImageToFloppyAction.setStatusTip(self.fileWriteImageToFloppyAction.toolTip())
 
         self._refresh_trim_title_spaces_action_state()
+        MidiTitleWindow._refresh_title_spacing_action(self)
 
         self.utilitiesRenameAction.setEnabled(open_enabled and self.renameAllButton.isEnabled())
         self.utilitiesRenameAction.setToolTip(self.renameAllButton.toolTip())
@@ -21335,7 +21442,7 @@ class MidiTitleWindow(SelfUpdateMixin, PendingChangesMixin, CatalogActionsMixin,
 
         filename_item = self.table.item(row, 3)
         if filename_item is None:
-            filename_item = QTableWidgetItem(display_filename)
+            filename_item = FileTableItem(display_filename)
             filename_item.setFlags(Qt.ItemIsSelectable | Qt.ItemIsEnabled)
             self.table.setItem(row, 3, filename_item)
         else:
@@ -21690,6 +21797,7 @@ class MidiTitleWindow(SelfUpdateMixin, PendingChangesMixin, CatalogActionsMixin,
 
     def _inspection_catalog_items(self, song_items):
         from .catalog_inspection import INSPECTION_CATALOG_NAMES as CATALOG_NAMES
+        from .directory_inspection import attach_directory_rows
 
         items = []
         if self.is_image_mode():
@@ -21700,7 +21808,7 @@ class MidiTitleWindow(SelfUpdateMixin, PendingChangesMixin, CatalogActionsMixin,
                 name = os.path.basename(source_path)
                 if name.upper() not in CATALOG_NAMES:
                     continue
-                if name.upper() == PIANODIR_FILENAME and getattr(self, "pendingDeletePianodir", False):
+                if is_eseq_directory_path(name) and getattr(self, "pendingDeletePianodir", False):
                     continue
                 try:
                     material_path = self._pending_or_extracted_image_path(source_path)
@@ -21761,14 +21869,7 @@ class MidiTitleWindow(SelfUpdateMixin, PendingChangesMixin, CatalogActionsMixin,
                     items.append({"kind": "catalog", "display_name": name,
                                   "label": name, "path": path, "source_path": path,
                                   "session_id": None})
-        table = getattr(self, "table", None)
-        if table is not None:
-            rows = {table.item(row, 1).text(): row for row in range(table.rowCount())
-                    if table.item(row, 1) is not None}
-            for item in items:
-                if item["source_path"] in rows:
-                    item["row"] = rows[item["source_path"]]
-        return items
+        return attach_directory_rows(self, items)
 
     @manual_midi_inspection_action
     def _stage_inspected_midi_action(self, item, action):
@@ -22195,18 +22296,19 @@ class MidiTitleWindow(SelfUpdateMixin, PendingChangesMixin, CatalogActionsMixin,
             self.pendingGeneratePianodir = False
             self.regularEseqVariant = ESEQ_VARIANT_DISKLAVIER
 
+    @without_table_sorting
     def _populate_regular_pianodir_row(self, row):
         directory_name = self._eseq_directory_filename(self.regularEseqVariant)
         row_items = []
         for column in range(self.table.columnCount()):
             item = self.table.item(row, column)
             if item is None:
-                item = QTableWidgetItem("")
+                item = FileTableItem("")
                 item.setFlags(Qt.ItemIsSelectable | Qt.ItemIsEnabled)
                 self.table.setItem(row, column, item)
             row_items.append(item)
 
-        is_present = self.regularHasPianodir and self.regularPianodirPopulated
+        is_present = self.regularHasPianodir
         is_missing = self.regularEseqMode and not is_present
         refresh_on_save = self._should_generate_pianodir()
         title_text = "Present - will refresh on save" if (is_present and refresh_on_save) else ("Present" if is_present else "")
@@ -22240,10 +22342,7 @@ class MidiTitleWindow(SelfUpdateMixin, PendingChangesMixin, CatalogActionsMixin,
         row_items[6].setTextAlignment(Qt.AlignCenter)
         row_items[6].setToolTip(self._lt("Special Yamaha E-SEQ directory file."))
 
-        bg_color, fg_color = self._pianodir_row_colors(is_present)
-        for item in row_items:
-            item.setBackground(bg_color)
-            item.setForeground(fg_color)
+        style_directory_row(self.table, row)
 
     def _refresh_regular_pianodir_row(self):
         self._refresh_regular_eseq_mode()
@@ -22257,14 +22356,11 @@ class MidiTitleWindow(SelfUpdateMixin, PendingChangesMixin, CatalogActionsMixin,
             return
 
         if row < 0:
-            self.table.insertRow(0)
-            row = 0
-        elif row != 0:
-            self.table.removeRow(row)
-            self.table.insertRow(0)
-            row = 0
+            row = self.table.rowCount()
+            self.table.insertRow(row)
 
         self._populate_regular_pianodir_row(row)
+        pin_directory_rows(self.table)
         if not self.is_image_mode():
             self._apply_local_eseq_mode_ui()
 
@@ -22872,6 +22968,7 @@ class MidiTitleWindow(SelfUpdateMixin, PendingChangesMixin, CatalogActionsMixin,
         self._clear_regular_list_state()
         self._set_regular_mode_context(file_paths=file_paths)
         regular_specs = []
+        pianodir_titles = {}
         probe_errors = []
         folder_metadata = {
             directory: yamaha_catalog_metadata_from_directory(directory)
@@ -22933,6 +23030,8 @@ class MidiTitleWindow(SelfUpdateMixin, PendingChangesMixin, CatalogActionsMixin,
                                  if song.filename.casefold() == os.path.basename(full_path).casefold()), None)
             if (title_mode == "eseq" or (title_mode == "midi" and catalogs_enabled(self))) and catalog_song is not None and catalog_song.title:
                 title = catalog_song.title
+                if title_mode == "eseq" and catalog_song.pianodir_title_bytes is not None:
+                    pianodir_titles[full_path] = catalog_song.pianodir_title_bytes
             regular_specs.append(
                 (
                     full_path,
@@ -22986,6 +23085,8 @@ class MidiTitleWindow(SelfUpdateMixin, PendingChangesMixin, CatalogActionsMixin,
                 title_mode=title_mode,
                 order_key=order_key,
             )
+            if full_path in pianodir_titles:
+                self.listedFileInfo[full_path]["pianodir_title_bytes"] = pianodir_titles[full_path]
 
         if not loaded_pianodir_metadata.disk_title and fallback_disk_title:
             loaded_pianodir_metadata = PianodirMetadata(
@@ -23317,7 +23418,10 @@ class MidiTitleWindow(SelfUpdateMixin, PendingChangesMixin, CatalogActionsMixin,
         if not self.pendingFloppyReadTrimTitles:
             return 0
         self.pendingFloppyReadTrimTitles = False
-        if MidiTitleWindow._preparation_profile(self).trim_title_spaces:
+        requirement = MidiTitleWindow._title_space_cleanup_requirement(self)
+        if requirement is False:
+            return 0
+        if requirement is True:
             # The preparation queued by loading owns this cleanup and its errors.
             return 0
         return self._stage_trim_title_spaces_for_all(show_summary=False)
@@ -23517,6 +23621,19 @@ class MidiTitleWindow(SelfUpdateMixin, PendingChangesMixin, CatalogActionsMixin,
         if error_msg:
             raise FloppyImageError(error_msg)
 
+    def _pianodir_catalog_title_for_source(self, source):
+        """Keep a native catalog's independent title until the song is edited."""
+        if self.is_image_mode():
+            if (source in self.pendingImageTitleEdits or source in self.pendingImageReplacements
+                    or source in self.pendingImageAdditions):
+                return None
+            info = self.imageFileInfo.get(source, {})
+        else:
+            if source in self.pendingEdits or source in self.pendingRegularConversions:
+                return None
+            info = self.listedFileInfo.get(source, {})
+        return None if info.get("title_edited") else info.get("pianodir_title_bytes")
+
     def _build_regular_pianodir_entries(self, path_remap=None):
         entries = []
         path_remap = path_remap or {}
@@ -23539,6 +23656,7 @@ class MidiTitleWindow(SelfUpdateMixin, PendingChangesMixin, CatalogActionsMixin,
                     image_path=os.path.basename(local_path),
                     local_path=local_path,
                     title=display_title,
+                    catalog_title_bytes=self._pianodir_catalog_title_for_source(full_path),
                 )
             )
 
@@ -23746,6 +23864,7 @@ class MidiTitleWindow(SelfUpdateMixin, PendingChangesMixin, CatalogActionsMixin,
                         image_path=final_image_path,
                         local_path=dest_path,
                         title=display_title,
+                        catalog_title_bytes=self._pianodir_catalog_title_for_source(source_path),
                     )
                 )
 
@@ -24291,15 +24410,6 @@ class MidiTitleWindow(SelfUpdateMixin, PendingChangesMixin, CatalogActionsMixin,
                 return row
         return -1
 
-    def _pianodir_row_colors(self, is_present):
-        if is_dark_theme():
-            if is_present:
-                return QColor("#214D2E"), QColor("#E9F8EE")
-            return QColor("#5A2326"), QColor("#FDEDEE")
-        if is_present:
-            return QColor("#D9F2D9"), QColor("#1C1C1C")
-        return QColor("#FAD6D6"), QColor("#1C1C1C")
-
     def _update_image_eseq_mode(self):
         self.imageEseqMode = (
             self.imageHasPianodir and not self.pendingDeletePianodir
@@ -24334,18 +24444,19 @@ class MidiTitleWindow(SelfUpdateMixin, PendingChangesMixin, CatalogActionsMixin,
         self.pendingGeneratePianodir = False
         self.pendingDeletePianodir = self.imageHasPianodir
 
+    @without_table_sorting
     def _populate_pianodir_row(self, row):
         directory_name = self._eseq_directory_filename(self.imageEseqVariant)
         row_items = []
         for column in range(self.table.columnCount()):
             item = self.table.item(row, column)
             if item is None:
-                item = QTableWidgetItem("")
+                item = FileTableItem("")
                 item.setFlags(Qt.ItemIsSelectable | Qt.ItemIsEnabled)
                 self.table.setItem(row, column, item)
             row_items.append(item)
 
-        is_present = self.imageHasPianodir and not self.pendingDeletePianodir and self.imagePianodirPopulated
+        is_present = self.imageHasPianodir and not self.pendingDeletePianodir
         is_missing = self.imageEseqMode and not is_present
         delete_text = ""
         refresh_on_save = self._should_generate_pianodir()
@@ -24380,10 +24491,7 @@ class MidiTitleWindow(SelfUpdateMixin, PendingChangesMixin, CatalogActionsMixin,
         row_items[6].setTextAlignment(Qt.AlignCenter)
         row_items[6].setToolTip(self._lt("Special Yamaha E-SEQ directory file."))
 
-        bg_color, fg_color = self._pianodir_row_colors(is_present)
-        for item in row_items:
-            item.setBackground(bg_color)
-            item.setForeground(fg_color)
+        style_directory_row(self.table, row)
 
     def _refresh_pianodir_row(self):
         self._sync_pianodir_requirement()
@@ -24400,14 +24508,11 @@ class MidiTitleWindow(SelfUpdateMixin, PendingChangesMixin, CatalogActionsMixin,
             return
 
         if row < 0:
-            self.table.insertRow(0)
-            row = 0
-        elif row != 0:
-            self.table.removeRow(row)
-            self.table.insertRow(0)
-            row = 0
+            row = self.table.rowCount()
+            self.table.insertRow(row)
 
         self._populate_pianodir_row(row)
+        pin_directory_rows(self.table)
         self._apply_image_mode_ui()
         self._update_image_pianodir_metadata_ui()
 
@@ -25424,7 +25529,8 @@ class MidiTitleWindow(SelfUpdateMixin, PendingChangesMixin, CatalogActionsMixin,
         preparation_profile = self._preparation_profile()
         conversion_is_forced = bool(preparation_profile.song_format)
         filenames_are_forced = self._preparation_requires_dos83_filenames()
-        title_trimming_is_forced = preparation_profile.trim_title_spaces
+        title_trim_requirement = self._title_space_cleanup_requirement()
+        title_trimming_is_forced = title_trim_requirement is not None
 
         convert_to_midi_checkbox = QCheckBox(self._lt("Convert E-SEQ files to MIDI after reading"), dialog)
         convert_to_midi_checkbox.setChecked(
@@ -25467,22 +25573,23 @@ class MidiTitleWindow(SelfUpdateMixin, PendingChangesMixin, CatalogActionsMixin,
 
         trim_titles_checkbox = QCheckBox(self._lt("Trim title spaces after reading"), dialog)
         trim_titles_checkbox.setChecked(
-            self.settings.value(self.SETTING_READ_FLOPPY_TRIM_TITLES, False, type=bool)
+            self._import_title_space_cleanup_enabled()
         )
         trim_titles_checkbox.setToolTip(
             self._lt("After reading, remove leading/trailing title spaces and collapse repeated spaces.")
         )
         if title_trimming_is_forced:
-            trim_titles_checkbox.setChecked(True)
+            trim_titles_checkbox.setChecked(title_trim_requirement)
             trim_titles_checkbox.setEnabled(False)
-            trim_reason = self._preparation_forced_option_reason(
-                "Trim title spaces after reading", "On",
-            )
+            trim_reason = self._title_space_cleanup_reason("Trim title spaces after reading")
             trim_titles_checkbox.setToolTip(trim_reason)
 
         options_layout.addWidget(trim_titles_checkbox, 2, 1)
         if conversion_is_forced or filenames_are_forced or title_trimming_is_forced:
-            preparation_hint = QLabel(self._preparation_options_hint())
+            preparation_hint = QLabel(
+                self._preparation_options_hint() if conversion_is_forced or filenames_are_forced else
+                self._title_space_cleanup_reason("Trim title spaces after reading")
+            )
             preparation_hint.setWordWrap(True)
             options_layout.addWidget(preparation_hint, 3, 1)
         layout.addLayout(options_layout)
@@ -25501,6 +25608,7 @@ class MidiTitleWindow(SelfUpdateMixin, PendingChangesMixin, CatalogActionsMixin,
             self._set_long_midi_filenames_enabled(options["long_filenames"])
         if controls["trim_titles"].isEnabled():
             self.settings.setValue(self.SETTING_READ_FLOPPY_TRIM_TITLES, options["trim_titles"])
+        MidiTitleWindow._refresh_title_spacing_action(self)
         return options
 
     def _choose_floppy_read_options(self, *, default_recovery=False):
@@ -27349,7 +27457,9 @@ class MidiTitleWindow(SelfUpdateMixin, PendingChangesMixin, CatalogActionsMixin,
         import_options = import_options or {}
         self.pendingFloppyReadConvertToMidi = bool(import_options.get("convert_to_midi"))
         self.pendingFloppyReadLongFilenames = bool(import_options.get("long_filenames"))
-        self.pendingFloppyReadTrimTitles = bool(import_options.get("trim_titles"))
+        self.pendingFloppyReadTrimTitles = bool(import_options.get(
+            "trim_titles", self._import_title_space_cleanup_enabled(),
+        ))
         self._start_disk_load_worker(
             load_kind="image",
             source=image_path,
@@ -27792,7 +27902,10 @@ class MidiTitleWindow(SelfUpdateMixin, PendingChangesMixin, CatalogActionsMixin,
                 pianodir_song = pianodir_songs_by_directory.get(directory, {}).get(entry.name.casefold())
                 if not is_midi and pianodir_song is not None:
                     title = pianodir_song.title or title
-                    self._image_info_for_path(entry.path)["title"] = title
+                    info = self._image_info_for_path(entry.path)
+                    info["title"] = title
+                    if pianodir_song.title:
+                        info["pianodir_title_bytes"] = pianodir_song.pianodir_title_bytes
                 if dos_filename_key(entry.name) in image_order_overrides:
                     order_key = image_order_overrides[dos_filename_key(entry.name)]
             except Exception:
@@ -27906,10 +28019,10 @@ class MidiTitleWindow(SelfUpdateMixin, PendingChangesMixin, CatalogActionsMixin,
         return "File"
 
     def add_image_table_row(self, image_path, filename, size, title="", midi_type="", order_key=b"", is_pending_addition=False):
-        row = self.table.rowCount()
+        row = file_insertion_row(self.table, filename)
         self.table.insertRow(row)
 
-        delete_item = QTableWidgetItem("X")
+        delete_item = FileTableItem("X")
         delete_item.setTextAlignment(Qt.AlignCenter)
         delete_item.setFlags(Qt.ItemIsSelectable | Qt.ItemIsEnabled)
         delete_item.setToolTip(
@@ -27922,17 +28035,17 @@ class MidiTitleWindow(SelfUpdateMixin, PendingChangesMixin, CatalogActionsMixin,
         )
         self.table.setItem(row, 0, delete_item)
 
-        path_item = QTableWidgetItem(image_path)
+        path_item = FileTableItem(image_path)
         path_item.setFlags(path_item.flags() & ~Qt.ItemIsEditable)
         self.table.setItem(row, 1, path_item)
 
-        copy_item = QTableWidgetItem("📋")
+        copy_item = FileTableItem("📋")
         copy_item.setTextAlignment(Qt.AlignCenter)
         copy_item.setFlags(Qt.ItemIsSelectable | Qt.ItemIsEnabled)
         copy_item.setToolTip(self._lt('Copy filename to clipboard.'))
         self.table.setItem(row, 2, copy_item)
 
-        filename_item = QTableWidgetItem(filename)
+        filename_item = FileTableItem(filename)
         filename_item.setFlags(Qt.ItemIsSelectable | Qt.ItemIsEnabled)
         filename_item.setToolTip(
             self._lt("Double-click to rename this file.") if MidiTitleWindow._is_file_output_import(self) else
@@ -27955,7 +28068,7 @@ class MidiTitleWindow(SelfUpdateMixin, PendingChangesMixin, CatalogActionsMixin,
 
         self._update_compat_indicator(row, raw_title)
 
-        kind_item = QTableWidgetItem(midi_type or self._kind_for_image_file(filename))
+        kind_item = FileTableItem(midi_type or self._kind_for_image_file(filename))
         kind_item.setTextAlignment(Qt.AlignCenter)
         kind_item.setFlags(Qt.ItemIsSelectable | Qt.ItemIsEnabled)
         kind_item.setToolTip(self._type_column_tooltip(kind_item.text(), image_mode=True, is_midi=is_midi))
@@ -28101,7 +28214,7 @@ class MidiTitleWindow(SelfUpdateMixin, PendingChangesMixin, CatalogActionsMixin,
             fallback_title=fallback_title,
             edited=edited,
         )
-        title_item = QTableWidgetItem(display_title)
+        title_item = FileTableItem(display_title)
         title_item.setFont(self.title_monospace_font)
         title_item.setFlags(Qt.ItemIsSelectable | Qt.ItemIsEnabled)
         title_item.setData(self.TITLE_RAW_ROLE, raw_title)
@@ -28215,12 +28328,14 @@ class MidiTitleWindow(SelfUpdateMixin, PendingChangesMixin, CatalogActionsMixin,
 
     def _update_compat_indicator(self, row, title):
         if is_yamaha_catalog_row(self, row):
-            indicator = QTableWidgetItem("")
+            indicator = FileTableItem("")
+            indicator.setData(DIRECTORY_ROW_ROLE, True)
             indicator.setFlags(Qt.ItemIsSelectable | Qt.ItemIsEnabled)
             indicator.setToolTip(self._lt("Not applicable."))
             self.table.setItem(row, 5, indicator)
+            style_directory_row(self.table, row)
             return
-        indicator = QTableWidgetItem(self._lt("Long").upper() if self._is_title_too_long(title) else "")
+        indicator = FileTableItem(self._lt("Long").upper() if self._is_title_too_long(title) else "")
         indicator.setTextAlignment(Qt.AlignCenter)
         indicator.setFlags(Qt.ItemIsSelectable | Qt.ItemIsEnabled)
         if self._is_title_too_long(title):
@@ -28256,7 +28371,7 @@ class MidiTitleWindow(SelfUpdateMixin, PendingChangesMixin, CatalogActionsMixin,
         return translated
 
     def _update_midi_type_indicator(self, row, midi_type):
-        indicator = QTableWidgetItem(midi_type if midi_type else "Unknown")
+        indicator = FileTableItem(midi_type if midi_type else "Unknown")
         indicator.setTextAlignment(Qt.AlignCenter)
         indicator.setFlags(Qt.ItemIsSelectable | Qt.ItemIsEnabled)
         indicator.setToolTip(self._type_column_tooltip(midi_type))
@@ -28484,7 +28599,7 @@ class MidiTitleWindow(SelfUpdateMixin, PendingChangesMixin, CatalogActionsMixin,
                 if filename_item:
                     filename_item.setText(os.path.basename(new_path))
                 else:
-                    filename_item = QTableWidgetItem(os.path.basename(new_path))
+                    filename_item = FileTableItem(os.path.basename(new_path))
                     filename_item.setFlags(Qt.ItemIsSelectable | Qt.ItemIsEnabled)
                     self.table.setItem(row, 3, filename_item)
         finally:
@@ -28501,7 +28616,7 @@ class MidiTitleWindow(SelfUpdateMixin, PendingChangesMixin, CatalogActionsMixin,
         self.pendingRegularRenames[source_path] = target_filename
         filename_item = self.table.item(row, 3)
         if filename_item is None:
-            filename_item = QTableWidgetItem(target_filename)
+            filename_item = FileTableItem(target_filename)
             filename_item.setFlags(Qt.ItemIsSelectable | Qt.ItemIsEnabled)
             self.table.setItem(row, 3, filename_item)
         else:
@@ -29898,7 +30013,7 @@ class MidiTitleWindow(SelfUpdateMixin, PendingChangesMixin, CatalogActionsMixin,
         self._reapply_image_centered_title_assumption()
         kind_item = self.table.item(row, 6)
         if kind_item is None:
-            kind_item = QTableWidgetItem("")
+            kind_item = FileTableItem("")
             kind_item.setTextAlignment(Qt.AlignCenter)
             kind_item.setFlags(Qt.ItemIsSelectable | Qt.ItemIsEnabled)
             self.table.setItem(row, 6, kind_item)
@@ -30445,7 +30560,7 @@ class MidiTitleWindow(SelfUpdateMixin, PendingChangesMixin, CatalogActionsMixin,
 
         filename_item = self.table.item(row, 3)
         if filename_item is None:
-            filename_item = QTableWidgetItem(target_filename)
+            filename_item = FileTableItem(target_filename)
             filename_item.setFlags(Qt.ItemIsSelectable | Qt.ItemIsEnabled)
             self.table.setItem(row, 3, filename_item)
         else:
@@ -30891,7 +31006,7 @@ class MidiTitleWindow(SelfUpdateMixin, PendingChangesMixin, CatalogActionsMixin,
             self.table.setSortingEnabled(False)
 
         try:
-            row = self.table.rowCount()
+            row = file_insertion_row(self.table, filename)
             self.table.insertRow(row)
             self._set_listed_file_info(
                 full_path,
@@ -30903,26 +31018,26 @@ class MidiTitleWindow(SelfUpdateMixin, PendingChangesMixin, CatalogActionsMixin,
             )
 
             # Column 0: Delete cell with "X"
-            delete_item = QTableWidgetItem("X")
+            delete_item = FileTableItem("X")
             delete_item.setTextAlignment(Qt.AlignCenter)
             delete_item.setFlags(Qt.ItemIsSelectable | Qt.ItemIsEnabled)
             delete_item.setToolTip(self._lt('Remove this file from the list.'))
             self.table.setItem(row, 0, delete_item)
 
             # Column 1: FullPath (hidden)
-            fullpath_item = QTableWidgetItem(full_path)
+            fullpath_item = FileTableItem(full_path)
             fullpath_item.setFlags(fullpath_item.flags() & ~Qt.ItemIsEditable)
             self.table.setItem(row, 1, fullpath_item)
 
             # Column 2: Clipboard emoji
-            copy_item = QTableWidgetItem("📋")
+            copy_item = FileTableItem("📋")
             copy_item.setTextAlignment(Qt.AlignCenter)
             copy_item.setFlags(Qt.ItemIsSelectable | Qt.ItemIsEnabled)
             copy_item.setToolTip(self._lt('Copy filename to clipboard.'))
             self.table.setItem(row, 2, copy_item)
 
             # Column 3: Filename
-            filename_item = QTableWidgetItem(filename)
+            filename_item = FileTableItem(filename)
             filename_item.setFlags(Qt.ItemIsSelectable | Qt.ItemIsEnabled)
             filename_item.setToolTip(self._lt('Double-click to rename this file.'))
             self.table.setItem(row, 3, filename_item)
@@ -30957,7 +31072,6 @@ class MidiTitleWindow(SelfUpdateMixin, PendingChangesMixin, CatalogActionsMixin,
             self.handle_image_cell_clicked(row, column)
             return
         if self._is_special_pianodir_row(row):
-            self._handle_pianodir_row_clicked()
             return
 
         # Column 0: remove from list
@@ -30988,18 +31102,14 @@ class MidiTitleWindow(SelfUpdateMixin, PendingChangesMixin, CatalogActionsMixin,
             self.edit_via_dialog(row)
 
     def handle_cell_double_clicked(self, row, column):
-        if is_catalog_preview_row(self, row):
-            return
-        if column in {3, 4} and is_yamaha_catalog_row(self, row):
-            self.show_file_inspection_tool(selected_row=row)
+        if (is_directory_row(self.table, row) or self._is_special_pianodir_row(row)
+                or is_yamaha_catalog_row(self, row)):
+            if column != 0:
+                self.show_file_inspection_tool(selected_row=row)
             return
         if self.is_image_mode():
             self.handle_image_cell_double_clicked(row, column)
             return
-        if self._is_special_pianodir_row(row):
-            self._handle_pianodir_row_clicked()
-            return
-
         # Double-clicking Filename (col 3) stages a filename change.
         if column == 3:
             self.edit_regular_filename(row)
@@ -31017,7 +31127,6 @@ class MidiTitleWindow(SelfUpdateMixin, PendingChangesMixin, CatalogActionsMixin,
         if is_catalog_preview_row(self, row) or (column == 4 and is_yamaha_catalog_row(self, row)):
             return
         if self._is_special_pianodir_row(row):
-            self._handle_pianodir_row_clicked()
             return
         if column == 0:
             self.remove_image_row(row)
@@ -31033,13 +31142,10 @@ class MidiTitleWindow(SelfUpdateMixin, PendingChangesMixin, CatalogActionsMixin,
             self.edit_image_title(row)
 
     def handle_image_cell_double_clicked(self, row, column):
-        if is_catalog_preview_row(self, row):
-            return
-        if column in {3, 4} and is_yamaha_catalog_row(self, row):
-            self.show_file_inspection_tool(selected_row=row)
-            return
-        if self._is_special_pianodir_row(row):
-            self._handle_pianodir_row_clicked()
+        if (is_directory_row(self.table, row) or self._is_special_pianodir_row(row)
+                or is_yamaha_catalog_row(self, row)):
+            if column != 0:
+                self.show_file_inspection_tool(selected_row=row)
             return
         if column == 3:
             self.edit_image_filename(row)
@@ -31315,56 +31421,6 @@ class MidiTitleWindow(SelfUpdateMixin, PendingChangesMixin, CatalogActionsMixin,
                 enforce_dos83=enforce_dos83,
             ), True
         return "", False
-
-    def _handle_pianodir_row_clicked(self):
-        if self.is_image_mode():
-            eseq_mode = self.imageEseqMode
-            has_pianodir = self.imageHasPianodir
-            pianodir_populated = self.imagePianodirPopulated
-            directory_name = self._eseq_directory_filename(self.imageEseqVariant)
-        elif self.is_local_eseq_mode():
-            eseq_mode = self.regularEseqMode
-            has_pianodir = self.regularHasPianodir
-            pianodir_populated = self.regularPianodirPopulated
-            directory_name = self._eseq_directory_filename(self.regularEseqVariant)
-        else:
-            return
-
-        if not eseq_mode:
-            return
-        refresh_on_save = self._should_generate_pianodir()
-        if has_pianodir and pianodir_populated:
-            if refresh_on_save:
-                message = self._lt(
-                    "{filename} is present and will be updated when you save.",
-                    filename=directory_name,
-                )
-            else:
-                message = self._lt(
-                    "{filename} is present. It will change only if related E-SEQ data changes.",
-                    filename=directory_name,
-                )
-            QMessageBox.information(
-                self,
-                directory_name,
-                message,
-            )
-            return
-        if refresh_on_save:
-            message = self._lt(
-                "{filename} is missing or empty. It will be created when you save.",
-                filename=directory_name,
-            )
-        else:
-            message = self._lt(
-                "{filename} is missing or empty. Add E-SEQ files to create it when you save.",
-                filename=directory_name,
-            )
-        QMessageBox.information(
-            self,
-            directory_name,
-            message,
-        )
 
     def _ensure_pianodir_generation_for_save(self):
         if MidiTitleWindow._preparation_uses_file_output(self):
@@ -32018,7 +32074,7 @@ class MidiTitleWindow(SelfUpdateMixin, PendingChangesMixin, CatalogActionsMixin,
 
             kind_item = self.table.item(row, 6)
             if kind_item is None:
-                kind_item = QTableWidgetItem()
+                kind_item = FileTableItem()
                 kind_item.setTextAlignment(Qt.AlignCenter)
                 kind_item.setFlags(Qt.ItemIsSelectable | Qt.ItemIsEnabled)
                 self.table.setItem(row, 6, kind_item)
@@ -32882,7 +32938,6 @@ class MidiTitleWindow(SelfUpdateMixin, PendingChangesMixin, CatalogActionsMixin,
     @staged_batch
     def edit_via_dialog(self, row):
         if self._is_special_pianodir_row(row):
-            self._handle_pianodir_row_clicked()
             return
         full_path_item = self.table.item(row, 1)
         if full_path_item is None:
@@ -34624,6 +34679,7 @@ class MidiTitleWindow(SelfUpdateMixin, PendingChangesMixin, CatalogActionsMixin,
                     "display_name": display_name,
                     "title": display_title,
                     "title_mode": self._listed_file_title_mode(full_path),
+                    "pianodir_title_bytes": self._pianodir_catalog_title_for_source(full_path),
                 }
             )
 
@@ -34633,6 +34689,7 @@ class MidiTitleWindow(SelfUpdateMixin, PendingChangesMixin, CatalogActionsMixin,
                     image_path=spec["image_path"],
                     local_path=spec["host_path"],
                     title=spec.get("title", ""),
+                    catalog_title_bytes=spec.get("pianodir_title_bytes"),
                 )
                 for spec in file_specs
                 if spec.get("title_mode") == "eseq"
@@ -35145,6 +35202,9 @@ class MidiTitleWindow(SelfUpdateMixin, PendingChangesMixin, CatalogActionsMixin,
                         info = self.listedFileInfo.get(full_path, {})
                         if "title" in update_spec:
                             info["title"] = new_title or ""
+                            # The committed song title now owns the catalog
+                            # field, including if catalog writing needs a retry.
+                            info.pop("pianodir_title_bytes", None)
                         if "order_key" in update_spec:
                             info["order_key"] = normalize_eseq_order_key(update_spec["order_key"])
                         if "destination" in update_spec:

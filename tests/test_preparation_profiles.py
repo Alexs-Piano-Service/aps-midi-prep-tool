@@ -21,6 +21,7 @@ from aps_midi_prep_tool_app.preparation_profiles import (
     PIANO_PROFILES, SETTING_PROFILE, SETTING_MEDIUM, SETTING_DISK_FORMAT,
     SETTING_IMAGE_FORMAT, get_preparation_profile, get_preparation_medium,
     proposed_settings, generate_yamaha_catalogs_enabled, preserves_yamaha_midi_catalogs,
+    bulk_title_space_cleanup_default, title_space_cleanup_requirement, uses_disklavier_screen,
 )
 
 
@@ -130,6 +131,23 @@ def test_chili_retains_both_midi_types_and_uses_hd_dos_media():
 def test_custom_preserves_all_preferences():
     profile = get_preparation_profile("custom")
     assert proposed_settings(profile, get_preparation_medium(profile, "")) == {}
+
+
+@pytest.mark.parametrize("profile", PIANO_PROFILES, ids=lambda profile: profile.key)
+def test_title_spacing_policy_matches_display_for_every_preparation_medium(profile):
+    screen = profile.key in {"mark_i", "mark_ii", "mark_ii_xg", "mark_iii"}
+    cleanup = profile.key in {"e3_850", "enspire", "midi_export"}
+    requirement = False if screen else (True if cleanup else None)
+    assert uses_disklavier_screen(profile) is screen
+    assert title_space_cleanup_requirement(profile) is requirement
+    assert bulk_title_space_cleanup_default(profile) is not screen
+    for medium_key in profile.media:
+        defaults = proposed_settings(profile, get_preparation_medium(profile, medium_key))
+        if profile.key == "custom":
+            assert not defaults
+            continue
+        assert defaults["format_disklavier_screen"] is screen
+        assert defaults["bulk_extraction_trim_title_spaces"] is not screen
 
 
 @pytest.mark.parametrize("key", ("unsure", "unrecognized-old-profile"))
@@ -277,7 +295,7 @@ def test_dialog_shows_proposals_without_mutating_settings(application):
             for row in range(dialog.changes_table.rowCount())
         ]
         assert "HFE" in proposed_values
-        assert dialog.changes_table.rowCount() == 7
+        assert dialog.changes_table.rowCount() == 8
         assert settings.values == original
         dialog.buttons.button(QDialogButtonBox.Apply).click()
         assert dialog.result() == QDialog.Accepted

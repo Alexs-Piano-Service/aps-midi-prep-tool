@@ -227,9 +227,9 @@ class EmulatorPreviewDialog(QDialog):
                 album_titles[folder] = title.text().strip()
         for row in range(self.songs_table.rowCount()):
             title = self.songs_table.item(row, 3)
-            if title.text().strip() != title.data(Qt.UserRole + 1):
-                titles[title.data(Qt.UserRole)] = title.text().strip()
-        if not selected or any(not value or "\x00" in value for value in (*album_titles.values(), *titles.values())):
+            if title.text() != title.data(Qt.UserRole + 1):
+                titles[title.data(Qt.UserRole)] = title.text()
+        if not selected or any(not value.strip() or "\x00" in value for value in (*album_titles.values(), *titles.values())):
             QMessageBox.warning(self, self.t("Review emulator disk set"), self.t("Include at least one album and use nonempty titles without NUL characters."))
             return
         self.decision = {"action": "revise", "included_folders": selected, "album_titles": album_titles, "title_overrides": titles}

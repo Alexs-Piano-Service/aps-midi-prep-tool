@@ -9,8 +9,9 @@ import uuid
 from functools import wraps
 
 from PySide6.QtCore import QEvent, QObject, Qt
-from PySide6.QtWidgets import QLabel, QTableWidgetItem
+from PySide6.QtWidgets import QLabel
 
+from .directory_rows import FileTableItem
 from .localized_dialogs import QMessageBox
 from .catalog_table import is_yamaha_catalog_row
 from .message_catalog import tr
@@ -280,7 +281,7 @@ class PendingChangesMixin:
             ),
             # Python-constructed copies own their native items. Qt-created
             # clone() wrappers can outlive row deletion on PySide6 6.11.
-            "rows": [[QTableWidgetItem(self.table.item(row, col)) if self.table.item(row, col) is not None else None
+            "rows": [[FileTableItem(self.table.item(row, col)) if self.table.item(row, col) is not None else None
                       for col in range(self.table.columnCount())]
                      for row in range(self.table.rowCount())],
             "table_selection": [(row_identities.get(item.row()), item.column())
@@ -536,7 +537,7 @@ class PendingChangesMixin:
             for row, items in enumerate(snapshot["rows"]):
                 for column, item in enumerate(items):
                     if item is not None:
-                        self.table.setItem(row, column, QTableWidgetItem(item))
+                        self.table.setItem(row, column, FileTableItem(item))
             self.imagePianodirTitleEdit.setText(snapshot["album"])
             self.imagePianodirCatalogEdit.setText(snapshot["catalog"])
             self._restored_staging_assets.append(snapshot["assets"])
@@ -819,10 +820,13 @@ class PendingChangesMixin:
                     self.add_image_table_row(path, os.path.basename(path), info.get("size", 0),
                                              title=info.get("title", ""), midi_type=info.get("midi_type", ""),
                                              order_key=info.get("order_key", b""))
+                    # Songs are inserted before trailing directory rows.
+                    restored_row = next(r for r in range(self.table.rowCount())
+                                        if self.table.item(r, 1) and self.table.item(r, 1).text() == path)
                     if identity:
-                        self.table.item(self.table.rowCount() - 1, 1).setData(PREPARATION_ID_ROLE, identity)
-                    if row >= 0 and row != self.table.rowCount() - 1:
-                        self._move_table_row(self.table.rowCount() - 1, row)
+                        self.table.item(restored_row, 1).setData(PREPARATION_ID_ROLE, identity)
+                    if row >= 0 and row != restored_row:
+                        self._move_table_row(restored_row, row)
                 for field in ("pendingImageRenames", "pendingImageTitleEdits", "pendingImageReplacements", "pendingImageExportFilenames"):
                     getattr(self, field).pop(path, None)
             else:

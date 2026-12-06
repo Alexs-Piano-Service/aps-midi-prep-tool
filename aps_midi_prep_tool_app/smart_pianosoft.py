@@ -6,7 +6,7 @@ import os
 import re
 from dataclasses import dataclass, field
 
-from .midi_metadata import normalize_legacy_title_spacing, normalize_title_spacing
+from .midi_metadata import normalize_title_spacing
 
 
 SMART_PIANOSOFT_SONG_CATALOG_NAME = "PSONG.MNG"
@@ -23,6 +23,7 @@ class SmartPianoSoftSong:
     filename: str
     title: str
     raw_record: bytes = field(default=b"", repr=False, compare=False)
+    pianodir_title_bytes: bytes | None = field(default=None, repr=False, compare=False)
 
 
 @dataclass(frozen=True)
@@ -149,12 +150,15 @@ def parse_smart_pianosoft_song_catalog(data):
         if not stem:
             continue
         filename = f"{stem}.{extension}" if extension else stem
-        raw_title = record[0x10:0x30].decode("cp1252", errors="replace")
+        # Leading and interior spaces position text on the Disklavier display.
+        # Remove only the terminator and fixed-width field padding here;
+        # destinations that want cleaned titles can normalize them explicitly.
+        raw_title = record[0x10:0x30].split(b"\x00", 1)[0].decode("cp1252", errors="replace").rstrip(" ")
         songs.append(
             SmartPianoSoftSong(
                 track_number=record_index + 1,
                 filename=filename,
-                title=normalize_legacy_title_spacing(raw_title),
+                title=raw_title,
                 raw_record=record,
             )
         )

@@ -141,16 +141,19 @@ def test_descriptive_rename_cannot_override_prepared_regular_filenames(window, m
     assert action.text().replace("&", "") == "Name MIDI Files from Song Titles"
 
 
-@pytest.mark.parametrize("profile_key, force_short_names, force_trim", (
+@pytest.mark.parametrize("profile_key, force_short_names, trim_requirement", (
+    ("mark_i", True, False),
+    ("mark_ii", True, False),
+    ("mark_ii_xg", True, False),
     ("mark_iii", True, False),
-    ("mark_iv", True, False),
+    ("mark_iv", True, None),
     ("midi_export", False, True),
     ("e3_850", False, True),
     ("enspire", False, True),
 ))
 @pytest.mark.parametrize("skip_dialog", (False, True))
 def test_conversion_prompt_uses_forced_options_without_overwriting_preferences(
-    window, monkeypatch, profile_key, force_short_names, force_trim, skip_dialog,
+    window, monkeypatch, profile_key, force_short_names, trim_requirement, skip_dialog,
 ):
     _apply(window, profile_key)
     # These preferences remain available when preparation is disengaged.
@@ -158,7 +161,9 @@ def test_conversion_prompt_uses_forced_options_without_overwriting_preferences(
                 window.SETTING_ESEQ_TO_MIDI_LONG_FILENAMES,
                 window.SETTING_READ_FLOPPY_LONG_FILENAMES):
         window.settings.setValue(key, True)
-    window.settings.setValue(window.SETTING_ESEQ_TO_MIDI_TRIM_TITLE_SPACES, False)
+    manual_trim = trim_requirement is False
+    expected_trim = manual_trim if trim_requirement is None else trim_requirement
+    window.settings.setValue(window.SETTING_ESEQ_TO_MIDI_TRIM_TITLE_SPACES, manual_trim)
     window.settings.setValue(window.SETTING_SKIP_ESEQ_TO_MIDI_CONVERSION_PROMPT, skip_dialog)
 
     def inspect(dialog):
@@ -167,8 +172,8 @@ def test_conversion_prompt_uses_forced_options_without_overwriting_preferences(
         trim = _checkbox(dialog, "Remove extra spaces from song titles")
         assert names.isChecked() is not force_short_names
         assert names.isEnabled() is not force_short_names
-        assert trim.isChecked() is force_trim
-        assert trim.isEnabled() is not force_trim
+        assert trim.isChecked() is expected_trim
+        assert trim.isEnabled() is (trim_requirement is None)
         locked = names if force_short_names else trim
         _assert_visible_explanation(dialog, locked, window._preparation_profile())
         dialog.close()
@@ -176,12 +181,12 @@ def test_conversion_prompt_uses_forced_options_without_overwriting_preferences(
 
     monkeypatch.setattr(window, "_exec_child_dialog", inspect)
     result = window._confirm_eseq_to_midi_conversion(title="Convert", message="Convert songs")
-    assert result == (True, not force_short_names, force_trim)
+    assert result == (True, not force_short_names, expected_trim)
     for key in (window.SETTING_LONG_MIDI_FILENAMES,
                 window.SETTING_ESEQ_TO_MIDI_LONG_FILENAMES,
                 window.SETTING_READ_FLOPPY_LONG_FILENAMES):
         assert window.settings.value(key, type=bool)
-    assert not window.settings.value(window.SETTING_ESEQ_TO_MIDI_TRIM_TITLE_SPACES, type=bool)
+    assert window.settings.value(window.SETTING_ESEQ_TO_MIDI_TRIM_TITLE_SPACES, type=bool) is manual_trim
 
 
 def test_custom_conversion_options_are_editable_again(window, monkeypatch):
@@ -285,3 +290,35 @@ def test_new_bulk_job_explains_filename_lock_and_keeps_conversion_manual(window,
     monkeypatch.setattr(window, "_exec_child_dialog", inspect)
     window.show_bulk_extraction_utility()
     assert window.settings.value(window.SETTING_BULK_EXTRACTION_LONG_MIDI_FILENAMES, type=bool)
+
+
+@pytest.mark.parametrize("profile_key", ("mark_i", "mark_ii", "mark_ii_xg", "mark_iii"))
+def test_new_bulk_job_preserves_screen_spacing_despite_saved_cleanup_choice(
+    window, monkeypatch, tmp_path, profile_key,
+):
+    _apply(window, profile_key)
+    source = tmp_path / "source-images"
+    source.mkdir()
+    window.settings.setValue(window.SETTING_BULK_EXTRACTION_SOURCE, str(source))
+    window.settings.setValue(window.SETTING_BULK_EXTRACTION_OUTPUT, str(tmp_path / "songs"))
+    window.settings.setValue(window.SETTING_BULK_EXTRACTION_CONVERT_ESEQ, True)
+    window.settings.setValue(window.SETTING_BULK_EXTRACTION_TRIM_TITLE_SPACES, True)
+    launches = []
+    monkeypatch.setattr(window, "_start_bulk_extraction", lambda *args, **kwargs: launches.append(kwargs))
+
+    def inspect(dialog, **_kwargs):
+        trim = _checkbox(dialog, window._t("bulk.trim_titles"))
+        convert = _checkbox(dialog, window._t("bulk.convert"))
+        assert window._preparation_profile().label in trim.toolTip()
+        for enabled in (False, True):
+            convert.setChecked(enabled)
+            assert not trim.isChecked()
+            assert not trim.isEnabled()
+        return QDialog.Accepted
+
+    monkeypatch.setattr(window, "_exec_child_dialog", inspect)
+    window.show_bulk_extraction_utility()
+    assert len(launches) == 1
+    assert launches[0]["convert_eseq"]
+    assert not launches[0]["trim_title_spaces"]
+    assert window.settings.value(window.SETTING_BULK_EXTRACTION_TRIM_TITLE_SPACES, type=bool)

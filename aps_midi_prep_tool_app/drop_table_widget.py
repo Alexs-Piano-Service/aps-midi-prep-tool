@@ -39,6 +39,14 @@ class DropTableWidget(QTableWidget):
         self._zip_import_generation = 0
         self._zip_import_use_depth = 0
 
+    def sortItems(self, column, order=Qt.AscendingOrder):
+        # Qt can compare items before it updates the header's sort indicator.
+        self._directory_sort_order = order
+        try:
+            super().sortItems(column, order)
+        finally:
+            self._directory_sort_order = None
+
     def _lt(self, text):
         window = self.window()
         if window is self:

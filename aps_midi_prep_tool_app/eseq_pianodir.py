@@ -67,6 +67,7 @@ class PianodirTrackEntry:
     local_path: str
     title: str
     short_name_bytes: bytes = b""
+    catalog_title_bytes: bytes | None = None
 
 
 @dataclass(frozen=True)
@@ -449,12 +450,19 @@ def _build_track_entry(track_entry):
         track[0x24:0x28] = bytes.fromhex("41 01 00 00")
         track[0x28:0x2C] = bytes.fromhex("00 02 00 00")
         track[0x30:0x50] = data[0x57:0x77]
-        return bytes(track)
-
-    track = bytearray(data[PIANODIR_TRACK_SOURCE_START:PIANODIR_TRACK_SOURCE_END])
-    if len(track) != PIANODIR_TRACK_SIZE:
-        raise ValueError(f"{os.path.basename(track_entry.image_path)} is too small to build a PIANODIR entry.")
-    track[0x00:0x0B] = short_name
+    else:
+        track = bytearray(data[PIANODIR_TRACK_SOURCE_START:PIANODIR_TRACK_SOURCE_END])
+        if len(track) != PIANODIR_TRACK_SIZE:
+            raise ValueError(f"{os.path.basename(track_entry.image_path)} is too small to build a PIANODIR entry.")
+        track[0x00:0x0B] = short_name
+    # A catalog title may differ from the embedded song title. Carry an
+    # existing catalog's field without rewriting the song or its other fields.
+    catalog_title_bytes = getattr(track_entry, "catalog_title_bytes", None)
+    if catalog_title_bytes is not None:
+        title_bytes = bytes(catalog_title_bytes)
+        if len(title_bytes) > 32:
+            raise ValueError("A PIANODIR title field must be at most 32 bytes.")
+        track[0x30:0x50] = title_bytes.ljust(32, b" ")
     return bytes(track)
 
 

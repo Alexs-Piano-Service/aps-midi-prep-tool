@@ -361,6 +361,7 @@ def test_discarding_prepared_image_song_keeps_its_identity_and_original_format(
 
     window.discard_staged_song_changes([source])
 
+    assert window._find_pianodir_row() == window.table.rowCount() - 1
     assert window.imageFileInfo[source]["title_mode"] == "midi"
     _apply(window, "midi_export")
 

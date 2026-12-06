@@ -387,8 +387,8 @@ def _load_index_title_overrides(
             for key, value in (raw_row or {}).items()
             if key is not None
         }
-        title = row.get("title", "").replace("\x00", " ").strip()
-        if not title:
+        title = row.get("title", "").replace("\x00", " ")
+        if not title.strip():
             continue
 
         references = []
@@ -505,8 +505,10 @@ def _catalog_song_matches(catalog_songs, song_paths, *, cancel_callback=None, ma
 
 
 def _title_override_for_output(title, output_content):
-    text = str(title or "").replace("\x00", " ").strip()
-    if not text:
+    # Song spacing can encode the two Disklavier display rows. Cleanup belongs
+    # to the selected preparation policy, not this shared output writer.
+    text = str(title or "").replace("\x00", " ")
+    if not text.strip():
         return None
     encoded = text.encode("latin1", errors="replace")
     if output_content == "eseq":

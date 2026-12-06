@@ -1,4 +1,5 @@
 import os
+from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -17,6 +18,7 @@ from aps_midi_prep_tool_app.emulator_image_builder import (
     build_emulator_disk_images,
 )
 from aps_midi_prep_tool_app.emulator_preview_dialog import EmulatorPreviewDialog
+from aps_midi_prep_tool_app import emulator_preview_dialog
 from aps_midi_prep_tool_app.floppy_image import DISK_FORMAT_BY_KEY, FloppyImageSession, FloppyOperationCancelled
 from aps_midi_prep_tool_app.midi_metadata import read_first_title_from_midi
 from test_inspection_staging import window
@@ -139,6 +141,52 @@ def test_preview_requires_repacking_after_title_order_or_exclusion_edits():
         }
     finally:
         dialog.close()
+
+
+@pytest.mark.parametrize("edit_song", (False, True))
+def test_album_selection_revision_preserves_unchanged_and_edited_song_spaces(edit_song):
+    app = QApplication.instance() or QApplication([])
+    preview = _preview()
+    disk, = preview.disks
+    spaced_title = "  Original    Song"
+    preview = replace(preview, disks=(replace(disk, songs=(
+        replace(disk.songs[0], title=spaced_title), disk.songs[1],
+    )),))
+    dialog = EmulatorPreviewDialog(preview)
+    try:
+        assert dialog.songs_table.item(0, 3).text() == spaced_title
+        dialog.albums_table.setCurrentCell(1, 1)
+        dialog.up_button.click()
+        dialog.albums_table.item(1, 0).setCheckState(Qt.Unchecked)
+        edited_title = "  Edited    Song  "
+        if edit_song:
+            dialog.songs_table.item(1, 3).setText(edited_title)
+        dialog.update_button.click()
+        assert dialog.result() == QDialog.Accepted
+        assert dialog.decision["included_folders"] == ["/source/Beta"]
+        assert dialog.decision["title_overrides"] == (
+            {"/source/Beta/b.mid": edited_title} if edit_song else {}
+        )
+    finally:
+        dialog.close()
+        app.processEvents()
+
+
+@pytest.mark.parametrize("title", ("", "   ", "\t  "))
+def test_preview_rejects_whitespace_only_song_edits(monkeypatch, title):
+    app = QApplication.instance() or QApplication([])
+    notices = []
+    monkeypatch.setattr(emulator_preview_dialog.QMessageBox, "warning", lambda *_args: notices.append(_args[2]))
+    dialog = EmulatorPreviewDialog(_preview())
+    try:
+        dialog.songs_table.item(0, 3).setText(title)
+        dialog.update_button.click()
+        assert dialog.decision is None
+        assert dialog.result() != QDialog.Accepted
+        assert len(notices) == 1
+    finally:
+        dialog.close()
+        app.processEvents()
 
 
 @pytest.mark.qt_gc

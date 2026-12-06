@@ -4,13 +4,14 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from .eseq_pianodir import (
+    CLAVINOVA_MUSICDIR_HEADER_SIZE, CLAVINOVA_MUSICDIR_RECORD_SIZE,
     PIANODIR_COUNT_OFFSET, PIANODIR_DISK_METADATA_OFFSET,
     PIANODIR_DISK_METADATA_SIZE, PIANODIR_HEADER,
     PIANODIR_SECONDARY_AGGREGATE_OFFSET, PIANODIR_TOTAL_DURATION_OFFSET,
     PIANODIR_TRACK_DURATION_OFFSET, PIANODIR_TRACK_SIZE,
     PIANODIR_TRACK_TYPE_OFFSET, PIANODIR_TRACK_WRITE_PROTECT_OFFSET,
-    _pianodir_subset_template, decode_dos83_name,
-    eseq_arrangement_type_label, parse_pianodir_metadata,
+    _musicdir_subset_template, _pianodir_subset_template, decode_dos83_name,
+    eseq_arrangement_type_label, parse_music_dir, parse_pianodir_metadata,
 )
 from .smart_pianosoft import (
     _canonical_catalog_bytes,
@@ -22,7 +23,7 @@ from .smart_pianosoft import (
 CATALOG_NAMES = frozenset({"PDISK.MNG", "PSONG.MNG"})
 # CATALOG_NAMES also controls MIDI catalog delivery and application. Keep the
 # broader inspection set separate from those format-specific operations.
-INSPECTION_CATALOG_NAMES = CATALOG_NAMES | {"PIANODIR.FIL"}
+INSPECTION_CATALOG_NAMES = CATALOG_NAMES | {"PIANODIR.FIL", "MUSIC.DIR"}
 MAX_CATALOG_BYTES = 2 * 1024 * 1024
 
 
@@ -41,6 +42,15 @@ class PianodirSong:
     filename: str
     title: str
     raw_record: bytes
+
+
+@dataclass(frozen=True)
+class MusicdirSong:
+    track_number: int
+    filename: str
+    title: str
+    raw_record: bytes
+    record_index: int
 
 
 @dataclass(frozen=True)
@@ -103,6 +113,18 @@ def _inspect_pianodir(raw):
     return CatalogInspection("PIANODIR.FIL", metadata.disk_title, raw, tuple(fields), songs)
 
 
+def _inspect_musicdir(raw):
+    _musicdir_subset_template(raw)
+    songs = tuple(MusicdirSong(
+        song["slot"], song["filename"], "", song["raw_record"], song["record_index"],
+    ) for song in parse_music_dir(raw))
+    fields = (_hex_field("Header", raw, 0, 16),
+              _integer_field("Declared records", raw, 0x51, 1),
+              _hex_field("Uninterpreted data", raw, 16, 0x51),
+              _hex_field("Uninterpreted data", raw, 0x52, CLAVINOVA_MUSICDIR_HEADER_SIZE))
+    return CatalogInspection("MUSIC.DIR", "", raw, fields, songs)
+
+
 def inspect_catalog(data):
     """Describe known fields; retain all original bytes for raw inspection."""
     raw = bytes(data)
@@ -111,6 +133,8 @@ def inspect_catalog(data):
     # Binary PIANODIR bytes must never pass through MNG newline normalization.
     if raw.startswith(PIANODIR_HEADER) or raw[7:15] == b"PIANODIR":
         return _inspect_pianodir(raw)
+    if raw[7:15] == b"MUSICDIR":
+        return _inspect_musicdir(raw)
     canonical = _canonical_catalog_bytes(raw)
     if canonical[:14].upper().startswith(b"PDISK   MNG"):
         title = parse_smart_pianosoft_disk_title(canonical)
@@ -141,7 +165,7 @@ def inspect_catalog(data):
                                        str(len(canonical) - end)))
         return CatalogInspection("PSONG.MNG", "", raw, tuple(fields), songs,
                                  normalized_line_endings=raw != canonical)
-    raise ValueError("This is not a PDISK.MNG, PSONG.MNG, or PIANODIR.FIL catalog.")
+    raise ValueError("This is not a PDISK.MNG, PSONG.MNG, PIANODIR.FIL, or MUSIC.DIR catalog.")
 
 
 def read_catalog(path):
@@ -154,6 +178,11 @@ def song_fields(song):
     """Known record text and opaque remainder, at absolute catalog offsets."""
     if isinstance(song, PianodirSong):
         return _pianodir_song_fields(song)
+    if isinstance(song, MusicdirSong):
+        base = CLAVINOVA_MUSICDIR_HEADER_SIZE + song.record_index * CLAVINOVA_MUSICDIR_RECORD_SIZE
+        return (CatalogField("Filename", base, 11, song.filename),
+                CatalogField("Uninterpreted data", base + 11, len(song.raw_record) - 11,
+                             song.raw_record[11:].hex(" ").upper()))
     record = song.raw_record
     fields = (
         CatalogField("Filename", 0, 11, song.filename),
@@ -170,6 +199,8 @@ def song_fields(song):
 def song_playback_descriptor(song):
     if isinstance(song, PianodirSong):
         return eseq_arrangement_type_label(song.raw_record[PIANODIR_TRACK_TYPE_OFFSET])
+    if isinstance(song, MusicdirSong):
+        return ""
     return catalog_text(song.raw_record[0x50:0x5e])
 
 

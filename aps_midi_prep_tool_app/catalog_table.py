@@ -5,8 +5,8 @@ from pathlib import Path
 
 from PySide6.QtCore import Qt
 from PySide6.QtGui import QFont
-from PySide6.QtWidgets import QTableWidgetItem
 
+from .directory_rows import FileTableItem, pin_directory_rows, style_directory_row, without_table_sorting
 from .floppy_image import FloppyImageError
 from .preparation_profiles import requires_yamaha_midi_catalogs
 from .yamaha_catalog_delivery import (
@@ -45,11 +45,12 @@ def _path_key(path, image_mode):
 def _item(window, row, column):
     item = window.table.item(row, column)
     if item is None:
-        item = QTableWidgetItem("")
+        item = FileTableItem("")
         window.table.setItem(row, column, item)
     return item
 
 
+@without_table_sorting
 def style_yamaha_catalog_row(window, row, status="Present"):
     """Style a catalog without changing its source identity or staged state."""
     filename = _item(window, row, 3)
@@ -89,6 +90,7 @@ def style_yamaha_catalog_row(window, row, status="Present"):
             item.setText("")
             item.setFlags(Qt.ItemIsSelectable | Qt.ItemIsEnabled)
             item.setToolTip(maintained)
+    style_directory_row(window.table, row)
 
 
 def _catalog_material(window, path, image_mode, image_sources):
@@ -197,7 +199,7 @@ def refresh_yamaha_catalog_rows(window):
             if row is None:
                 row = table.rowCount()
                 table.insertRow(row)
-                filename = QTableWidgetItem(os.path.basename(path))
+                filename = FileTableItem(os.path.basename(path))
                 filename.setData(CATALOG_PREVIEW_ROLE, path)
                 table.setItem(row, 3, filename)
             present, source_payload, pending = _catalog_material(window, path, image_mode, image_sources)
@@ -206,5 +208,6 @@ def refresh_yamaha_catalog_rows(window):
                 status = ("Present - will refresh on save"
                           if pending or (source_payload is not None and source_payload != payload) else "Present")
             style_yamaha_catalog_row(window, row, status)
+        pin_directory_rows(table)
     finally:
         table.setSortingEnabled(sorting_enabled)

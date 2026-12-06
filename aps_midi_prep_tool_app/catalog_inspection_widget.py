@@ -95,7 +95,7 @@ class CatalogInspectionWidget(QWidget):
         self._refresh_apply_button()
 
     def _empty_description(self):
-        return self.t("Inspect and play MIDI and E-SEQ files, or inspect PIANODIR.FIL, PDISK.MNG, and PSONG.MNG directory files.")
+        return self.t("Inspect and play MIDI and E-SEQ files, or inspect PIANODIR.FIL, MUSIC.DIR, PDISK.MNG, and PSONG.MNG directory files.")
 
     def set_apply_enabled(self, enabled):
         self._apply_enabled = bool(enabled)
@@ -190,7 +190,7 @@ class CatalogInspectionWidget(QWidget):
         self.description.setText(self.t("{name} · {size} bytes · Read-only").format(
             name=inspected.kind, size=len(inspected.raw)))
         self._set_fields(self.fields, inspected.fields)
-        self.songs.setVisible(inspected.kind in {"PSONG.MNG", "PIANODIR.FIL"})
+        self.songs.setVisible(inspected.kind in {"PSONG.MNG", "PIANODIR.FIL", "MUSIC.DIR"})
         self.song_group.setVisible(bool(inspected.songs))
         self.offset_note.setVisible(inspected.normalized_line_endings)
         self.songs.setRowCount(len(inspected.songs))
