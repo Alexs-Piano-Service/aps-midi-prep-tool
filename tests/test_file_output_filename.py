@@ -1,6 +1,7 @@
 """Imported-file renames own the filename that folder exports actually use."""
 
 from pathlib import Path
+import time
 
 import mido
 import pytest
@@ -260,11 +261,22 @@ def test_switch_to_mark_iv_replaces_folder_aliases_with_catalog_compatible_names
     assert _digest(image) == original
 
 
-@pytest.mark.parametrize("eseq", (False, True), ids=("midi-source", "eseq-source"))
+@pytest.mark.parametrize("eseq, slow_conversion", (
+    (False, False), (True, False), (True, True),
+), ids=("midi-source", "eseq-source", "slow-eseq-source"))
 @pytest.mark.parametrize("profile_key", ("mark_iv", "mark_iii", "mark_ii_xg", "mark_ii", "mark_i"))
 def test_switch_from_descriptive_floppy_import_restores_source_stem_and_undo(
-    destination_window, tmp_path, eseq, profile_key,
+    destination_window, monkeypatch, tmp_path, eseq, slow_conversion, profile_key,
 ):
+    if slow_conversion:
+        convert = main_window.convert_eseq_file_to_midi_path
+
+        def delayed_conversion(*args, **kwargs):
+            # Exceed the old fixed wait without processing the naming retry.
+            time.sleep(0.25)
+            return convert(*args, **kwargs)
+
+        monkeypatch.setattr(main_window, "convert_eseq_file_to_midi_path", delayed_conversion)
     window = destination_window("enspire")
     image, original_digest, _original_song = _catalog_image(tmp_path / "source", eseq=eseq)
     window.pendingFloppyReadLongFilenames = True
@@ -274,6 +286,9 @@ def test_switch_from_descriptive_floppy_import_restores_source_stem_and_undo(
     descriptive_name = window.table.item(initial_row, 3).text()
     assert kind == "midi"
     assert descriptive_name == "01 - Automatic preparation.mid"
+    assert not window.pendingFloppyReadConvertToMidi
+    assert not window.pendingFloppyReadLongFilenames
+    assert window.pendingImageExportFilenames[source] == descriptive_name
     profile = get_preparation_profile(profile_key)
     expected_name = "SONG.FIL" if profile.song_format == "eseq" else "SONG.MID"
 

@@ -3,6 +3,7 @@
 import io
 import os
 from pathlib import Path
+import time
 
 import mido
 import pytest
@@ -60,10 +61,23 @@ def _events(data):
     return result
 
 
-def _settle_import():
+def _settle_import(window=None):
     # A disk-load callback can queue preparation while its controls are busy;
     # allow its normal 100 ms retry as well as immediate import callbacks.
     QTest.qWait(150)
+    if window is None:
+        return
+    # A slow conversion can outlast that wait and leave the post-read naming
+    # retry queued. Do not switch destinations until the whole import settles.
+    fields = (
+        "_destination_preparation_queued", "_preparing_destination",
+        "_floppy_read_conversion_active", "pendingFloppyReadConvertToMidi",
+        "pendingFloppyReadLongFilenames", "pendingFloppyReadTrimTitles",
+    )
+    deadline = time.monotonic() + 5
+    while pending := [name for name in fields if getattr(window, name, False)]:
+        assert time.monotonic() < deadline, f"Import did not finish: {pending}"
+        QTest.qWait(10)
 
 
 @pytest.fixture

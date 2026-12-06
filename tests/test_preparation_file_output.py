@@ -58,7 +58,7 @@ def _load_floppy(window, image_path, *, source_kind="floppy_usb", gw_source=None
     window._set_disk_load_busy(True)
     window._on_disk_load_success(session, session.list_entries())
     window._on_disk_load_finished()
-    _settle_import()
+    _settle_import(window)
     return session
 
 
