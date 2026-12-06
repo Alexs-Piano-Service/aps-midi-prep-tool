@@ -38,7 +38,8 @@ def test_dragging_catalogs_alone_accepts_preserves_and_inspects_them(window, tmp
     assert not window.renameAllButton.isEnabled()
     assert not window.convertType0Button.isEnabled()
     assert not window.utilitiesRenderAudioAction.isEnabled()
-    assert not window.utilitiesSongListAction.isEnabled()
+    # Song List can inspect separately selected images without loaded songs.
+    assert window.utilitiesSongListAction.isEnabled()
     assert window._current_song_rows_for_listing() == []
     for path in (files["PDISK.MNG"], files["PSONG.MNG"]):
         assert window._listed_file_title_mode(str(path)) == "catalog"

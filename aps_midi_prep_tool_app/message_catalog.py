@@ -31,6 +31,7 @@ from .logical_capture_translations import LOGICAL_CAPTURE_TRANSLATIONS
 from .catalog_inspection_translations import CATALOG_INSPECTION_TRANSLATIONS
 from .disklavier_decoder_translations import DISKLAVIER_DECODER_MESSAGES
 from .audio_decode_batch_translations import AUDIO_DECODE_BATCH_TRANSLATIONS
+from .song_list_translations import SONG_LIST_TRANSLATIONS
 
 from .bulgarian_translations import (
     BULGARIAN_MESSAGE_TRANSLATIONS,
@@ -3213,6 +3214,7 @@ COMMON_TEXT_TRANSLATIONS.update(BOOT_SECTOR_TRANSLATIONS)
 COMMON_TEXT_TRANSLATIONS.update(WINDOW_MENU_TRANSLATIONS)
 COMMON_TEXT_TRANSLATIONS.update(LOGICAL_CAPTURE_TRANSLATIONS)
 COMMON_TEXT_TRANSLATIONS.update(CATALOG_INSPECTION_TRANSLATIONS)
+COMMON_TEXT_TRANSLATIONS.update(SONG_LIST_TRANSLATIONS)
 
 
 def tr(message_id, language_code=None, **kwargs):

@@ -9,6 +9,11 @@ with release sections grouped by version and date.
 
 ### Changed
 
+- Let Song List inspect multiple selected disk images without changing the
+  current session. Keep the combined list as plain text for viewing, copying,
+  saving, and printing, with album headings, numbered songs, optional filenames,
+  and no catalog-file section. Clean up title spacing only in the song-list
+  output and keep image/catalog details together. Add Save List and Print actions.
 - Add Settings > Trim title spaces on import. Preserve title spacing for
   Disklavier-screen presets across image import, floppy reading, and conversion,
   while modern playback presets continue to clean up titles automatically.

@@ -220,6 +220,7 @@ from .floppy_image import (
     DISK_FORMATS,
     GW_IMAGE_FORMATS,
     PREFERRED_OUTPUT_EXTENSIONS,
+    SUPPORTED_IMAGE_EXTENSIONS,
     FloppyImageError,
     FloppyDriveInfo,
     FloppyImageSession,
@@ -18819,6 +18820,12 @@ class MidiTitleWindow(SelfUpdateMixin, PendingChangesMixin, CatalogActionsMixin,
             event.ignore()
             smart_dialog.reject()
             return
+        song_list_dialog = getattr(self, "songListDialog", None)
+        if song_list_dialog is not None and song_list_dialog.is_busy:
+            self._network_close_pending = False
+            event.ignore()
+            song_list_dialog.reject()
+            return
         if (not getattr(self, "_self_update_discard_authorized", False)
                 and not self._confirm_discard_pending_changes()):
             self._network_close_pending = False
@@ -20637,7 +20644,7 @@ class MidiTitleWindow(SelfUpdateMixin, PendingChangesMixin, CatalogActionsMixin,
             for row in range(self.table.rowCount())
         )
         if hasattr(self, "utilitiesSongListAction"):
-            self.utilitiesSongListAction.setEnabled(has_listed_files)
+            self.utilitiesSongListAction.setEnabled(self.choose_button.isEnabled())
         if hasattr(self, "utilitiesFileInspectionAction"):
             self.utilitiesFileInspectionAction.setEnabled(self.choose_button.isEnabled())
         if hasattr(self, "utilitiesRenderAudioAction"):
@@ -21725,36 +21732,24 @@ class MidiTitleWindow(SelfUpdateMixin, PendingChangesMixin, CatalogActionsMixin,
         return errors
 
     def show_song_list_tool(self):
-        song_list_text = self._build_song_list_text()
-        if not song_list_text:
-            QMessageBox.information(self, "No Songs", "No loaded songs are available for a song list.")
-            return
+        from .song_list_dialog import SongListDialog
 
-        dialog = QDialog(self)
-        apply_window_icon(dialog)
-        dialog.setWindowTitle(self._lt("Song List"))
-        dialog.setModal(False)
-        dialog.resize(520, 460)
-        layout = QVBoxLayout(dialog)
-
-        text_box = QPlainTextEdit(dialog)
-        text_box.setPlainText(song_list_text)
-        text_box.setReadOnly(True)
-        layout.addWidget(text_box, stretch=1)
-
-        buttons_row = QHBoxLayout()
-        copy_button = QPushButton(self._lt("Copy to Clipboard"), dialog)
-        close_button = QPushButton(self._lt("Close"), dialog)
-        buttons_row.addWidget(copy_button)
-        buttons_row.addStretch()
-        buttons_row.addWidget(close_button)
-        layout.addLayout(buttons_row)
-
-        copy_button.clicked.connect(lambda: QApplication.clipboard().setText(text_box.toPlainText()))
-        close_button.clicked.connect(dialog.close)
-        self.songListDialog = dialog
-        self._center_child_dialog(dialog)
+        dialog = getattr(self, "songListDialog", None)
+        if dialog is None:
+            dialog = SongListDialog(
+                self, self._build_song_list_text(),
+                image_filter=self._image_open_filters(include_sequences=False),
+                initial_directory=str(self.settings.value(self.SETTING_OPEN_IMAGE_LOCATION, "") or ""),
+            )
+            self.songListDialog = dialog
+            self._center_child_dialog(dialog)
+        if not dialog.is_busy:
+            dialog._closing = False
+            if not dialog.showing_images:
+                dialog._show_current_list()
         dialog.show()
+        dialog.raise_()
+        dialog.activateWindow()
 
     def _inspection_items(self, *, include_catalogs=False):
         from .catalog_inspection import INSPECTION_CATALOG_NAMES as CATALOG_NAMES
@@ -27011,7 +27006,7 @@ class MidiTitleWindow(SelfUpdateMixin, PendingChangesMixin, CatalogActionsMixin,
                 guidance="Check that the destination folder is writable and that enough disk space is available",
             )
 
-    def _image_open_filters(self):
+    def _image_open_filters(self, *, include_sequences=True):
         common_exts = ("img", "vfd", "hfe", "bin")
         common_patterns = " ".join(
             pattern
@@ -27027,10 +27022,15 @@ class MidiTitleWindow(SelfUpdateMixin, PendingChangesMixin, CatalogActionsMixin,
             if ext not in seen_exts:
                 all_exts.append(ext)
                 seen_exts.add(ext)
-        all_patterns = " ".join(f"*.{ext}" for ext in all_exts)
+        all_exts.extend(sorted(SUPPORTED_IMAGE_EXTENSIONS - seen_exts))
+        all_patterns = " ".join(pattern for ext in all_exts for pattern in (f"*.{ext}", f"*.{ext.upper()}"))
+        sequence_filter = (
+            f"{self._lt('Additional sequence files')} (*.evt *.EVT *.seq *.SEQ *.all *.ALL *.blk *.BLK);;"
+            if include_sequences else ""
+        )
         return (
             f"{self._lt('Common floppy images')} ({common_patterns});;"
-            f"{self._lt('Additional sequence files')} (*.evt *.EVT *.seq *.SEQ *.all *.ALL *.blk *.BLK);;"
+            f"{sequence_filter}"
             f"{self._lt('All supported images')} ({all_patterns});;"
             f"{self._lt('All Files')} (*)"
         )
