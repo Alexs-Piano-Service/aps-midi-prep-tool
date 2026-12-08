@@ -29,6 +29,10 @@ with release sections grouped by version and date.
 
 ### Fixed
 
+- Reopen Mark IV archives containing root-level imported music and preserve
+  those imports as a separate album when preparing USB playback collections.
+- Stop damaged Yamaha directory reconstruction when matching catalog or song
+  chains contain conflicting contents, even when the FAT mirrors agree.
 - Preserve leading and repeated spaces when reading song titles from
   PIANODIR.FIL and PSONG.MNG, including emulator previews and exports. Keep
   independent PIANODIR titles when rebuilding catalogs for unchanged songs.

@@ -87,6 +87,12 @@ Review notes for v0.8.2 release preparation:
 - Clavinova/CVP `.MDA` files are E-SEQ at the event-stream level, but use a different song container and `MUSIC.DIR` instead of `PIANODIR.FIL`.
 - Generated `MUSIC.DIR` records copy the relevant `.MDA` header slice and use the logical slot map in `MUSIC.DIR`.
 - Damaged-image and damaged-floppy recovery are best-effort workflows. They can repair FAT/Yamaha structure when possible and otherwise carve MIDI, E-SEQ, and PIANODIR data from copied bytes.
+- Root-directory reconstruction compares all readable allocated PIANODIR
+  candidates and all E-SEQ chains matching each embedded catalog record.
+  Conflicting catalog bytes or song contents stop reconstruction, including
+  conflicts within one FAT copy. Song comparisons use reconstructed file
+  boundaries to exclude allocation padding; identical copies remain usable.
+  Ambiguity is propagated through image recovery without a carving fallback.
 - Items still marked unchecked in the implementation checklist are either not exposed as user-selectable options or remain corpus/testing work rather than everyday app behavior.
 
 ---

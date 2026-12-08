@@ -86,12 +86,60 @@ def test_raw_scan_exposes_link_metadata_and_album_cd_id(tmp_path, monkeypatch):
     assert plan.files[0].metadata['cd_id'] == 'DISC'
 
 
-@pytest.mark.parametrize('path', ['../outside.mid', '/tmp/outside.mid', 'C:/outside.mid', r'..\outside.mid'])
-@pytest.mark.parametrize('field', ['source', 'destination'])
+@pytest.mark.parametrize('identity_field', ['source', 'original_source'])
+def test_archive_root_album_matches_only_direct_imports(tmp_path, identity_field):
+    records = [
+        _record(tmp_path, 'Imported.mid', 'Imports/Root/Imported.mid'),
+        _record(tmp_path, 'imports/nested/Other.mid', 'Imports/Nested/Other.mid'),
+        _record(tmp_path, 'songs/user/1/Example.mid', 'User/Album/Example.mid'),
+    ]
+    root = {'source': '.', 'destination': 'Imports/Root', 'metadata': {'cd_id': 'ROOT'}}
+    if identity_field == 'original_source':
+        root['source'] = 'Imports/Root'
+        root['metadata']['original_source'] = '.'
+    _manifest(tmp_path, records, albums=[
+        root,
+        {'source': 'imports/nested', 'destination': 'Imports/Nested'},
+        {'source': 'songs/user/1', 'destination': 'User/Album'},
+    ])
+
+    plan = scan_library(tmp_path)
+
+    assert len(plan.albums) == 3
+    assert all(album.file_count == 1 for album in plan.albums)
+    assert {album.metadata['original_source'] for album in plan.albums} == {'.', 'imports/nested', 'songs/user/1'}
+    assert {item.original_source: item.metadata.get('cd_id', '') for item in plan.files} == {
+        'Imported.mid': 'ROOT', 'imports/nested/Other.mid': '', 'songs/user/1/Example.mid': '',
+    }
+
+
+@pytest.mark.parametrize('path', ['.', './', '../outside.mid', '/tmp/outside.mid', 'C:/outside.mid', r'..\outside.mid'])
+@pytest.mark.parametrize('field', ['source', 'original_source', 'destination'])
 def test_archive_rejects_unsafe_manifest_paths(tmp_path, path, field):
     record = _record(tmp_path, 'songs/user/1/song.mid', 'User/Album/song.mid')
     record[field] = path
     _manifest(tmp_path, [record])
+    with pytest.raises(ValueError, match='Unsafe backup manifest path'):
+        scan_library(tmp_path)
+
+
+@pytest.mark.parametrize('field', ['source', 'original_source', 'destination'])
+@pytest.mark.parametrize('path', ['./', '../outside', '/tmp/outside', 'C:/outside', r'..\outside'])
+def test_archive_rejects_unsafe_album_paths(tmp_path, field, path):
+    record = _record(tmp_path, 'songs/user/1/song.mid', 'User/Album/song.mid')
+    album = {'source': 'songs/user/1', 'destination': 'User/Album', 'metadata': {}}
+    if field == 'original_source':
+        album['metadata'][field] = path
+    else:
+        album[field] = path
+    _manifest(tmp_path, [record], albums=[album])
+    with pytest.raises(ValueError, match='Unsafe backup manifest path'):
+        scan_library(tmp_path)
+
+
+def test_archive_does_not_allow_root_as_album_destination(tmp_path):
+    record = _record(tmp_path, 'song.mid', 'Imports/Album/song.mid')
+    _manifest(tmp_path, [record], albums=[{'source': '.', 'destination': '.'}])
     with pytest.raises(ValueError, match='Unsafe backup manifest path'):
         scan_library(tmp_path)
 

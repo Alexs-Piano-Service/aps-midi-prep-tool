@@ -92,6 +92,44 @@ def _assert_flat_albums(result, count):
 
 
 @pytest.mark.parametrize('archive', (False, True))
+def test_root_imports_keep_separate_album_identity_through_backup_and_usb_export(tmp_path, archive):
+    source = tmp_path / 'source'
+    originals = {'Imported.mid': _midi(60), 'songs/user/1/Example.mid': _midi(67)}
+    for name, payload in originals.items():
+        _write(source, name, payload)
+    before = _snapshot(source)
+    selected = _input(source, tmp_path, archive)
+    archived = _snapshot(selected)
+    if archive:
+        assert backup.verify_backup(selected) == []
+
+    plan = scan_library(selected)
+
+    assert plan.scan_errors == []
+    albums = {album.metadata.get('original_source') or album.source: album for album in plan.albums}
+    assert set(albums) == {'.', 'songs/user/1'}
+    assert albums['.'].category == 'Imports'
+    assert albums['songs/user/1'].category == 'User'
+    for identity, name in (('.', 'Imported.mid'), ('songs/user/1', 'songs/user/1/Example.mid')):
+        assert albums[identity].file_count == 1
+        assert albums[identity].total_bytes == len(originals[name])
+    assert {item.original_source for item in plan.files} == set(originals)
+
+    result = backup.run_backup(plan, tmp_path / 'usb', archival_mode=False)
+
+    assert result.status == 'complete', result.errors
+    paths = _assert_flat_albums(result, 2)
+    assert len(paths) == 2
+    by_note = {tuple(_notes(result.folder / path)): path for path in paths}
+    assert set(by_note) == {(60,), (67,)}
+    assert by_note[(60,)].parent != by_note[(67,)].parent
+    assert {(result.folder / path).read_bytes() for path in paths} == set(originals.values())
+    assert backup.verify_backup(result.folder) == []
+    assert _snapshot(source) == before
+    assert _snapshot(selected) == archived
+
+
+@pytest.mark.parametrize('archive', (False, True))
 def test_usb_forces_playback_conversion_and_excludes_diagnostics_and_originals(tmp_path, archive):
     source = tmp_path / 'source'
     solo = _midi(60)

@@ -147,6 +147,11 @@ def _archive_relative(value: object) -> str:
     return path.as_posix()
 
 
+def _archive_album_source(value: object) -> str:
+    """The source volume's root is an album identity, never a file path."""
+    return '.' if value == '.' else _archive_relative(value)
+
+
 def _scan_archive(source: Path, progress, cancel) -> BackupPlan:
     """Plan from verified archival originals, retaining their original identities."""
     from .backup import _contained, _load_manifest
@@ -259,9 +264,10 @@ def _scan_archive(source: Path, progress, cancel) -> BackupPlan:
         if not isinstance(record, dict) or not isinstance(record.get('metadata', {}), dict):
             raise ValueError('Unrecognized backup album record')
         folder = _archive_relative(record.get('destination'))
-        original = _archive_relative(record.get('metadata', {}).get('original_source') or record.get('source'))
+        original = _archive_album_source(record.get('metadata', {}).get('original_source') or record.get('source'))
         members = [item for item in files if item.kind != 'Metadata'
-                   and (item.original_source == original or item.original_source.startswith(original + '/'))]
+                   and (PurePosixPath(item.original_source).parent == PurePosixPath('.') if original == '.'
+                        else item.original_source == original or item.original_source.startswith(original + '/'))]
         if not members:
             continue
         tags = dict(record.get('metadata', {}))

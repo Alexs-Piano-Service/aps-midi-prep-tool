@@ -151,6 +151,13 @@ that a file was contiguous. E-SEQ carving checks stream boundaries as well as
 header lengths, which some Yamaha files undercount or saturate. Source images
 remain unchanged.
 
+When rebuilding a damaged Yamaha directory, matching catalog metadata alone
+cannot identify the intended performance. If allocated song chains share that
+metadata but contain different contents, or allocated PIANODIR catalogs disagree,
+APS stops with an ambiguity error even when the allocation tables agree. Keep
+the original image for manual recovery; APS does not automatically choose one
+version or export both alternatives in this case.
+
 **Disk → Recover Damaged Image...** also clears hidden/system attributes in the
 recovered image. Both repair tools make files visible automatically, including
 when processing images that were repaired previously. This visibility change

@@ -125,7 +125,7 @@ class _Fat12ClusterBoundsError(_Fat12CorruptionError):
 
 
 class _Fat12RecoveryAmbiguityError(_Fat12CorruptionError):
-    """Viable FAT copies recover different contents for the same file."""
+    """Viable FAT copies or catalog matches recover conflicting file contents."""
 
 
 class FloppyOperationCancelled(FloppyImageError):
@@ -8349,6 +8349,10 @@ def _reconstruct_yamaha_root_dir_from_pianodir(data):
                 ))
                 for entry in _iter_fat_directory_entries(root)
             )
+        except _Fat12RecoveryAmbiguityError:
+            # A usable mirror cannot resolve conflicting catalog matches
+            # already found within another allocation table.
+            raise
         except FloppyImageError:
             continue
         candidates.append((root, chains))
@@ -8367,25 +8371,25 @@ def _reconstruct_yamaha_root_dir_from_pianodir(data):
 def _reconstruct_yamaha_root_dir_with_fat(data, geometry, fat):
     """Reconstruct one complete catalog using a single allocation-table copy."""
     chain_starts = _fat12_chain_starts(fat, geometry)
-    pianodir_cluster = None
+    catalogs = []
     for cluster in chain_starts:
         offset = _cluster_offset(geometry, cluster)
-        if data[offset:offset + len(PIANODIR_HEADER)] == PIANODIR_HEADER:
-            pianodir_cluster = cluster
-            break
-    if pianodir_cluster is None:
+        if data[offset:offset + len(PIANODIR_HEADER)] != PIANODIR_HEADER:
+            continue
+        try:
+            chain = _fat12_cluster_chain(fat, cluster, PIANODIR_TARGET_FILE_SIZE, geometry)
+            payload = _read_cluster_chain_from_image(data, geometry, chain, PIANODIR_TARGET_FILE_SIZE)
+        except FloppyImageError:
+            continue
+        catalogs.append((cluster, payload))
+    if not catalogs:
         return None
-
-    try:
-        pianodir_chain = _fat12_cluster_chain(fat, pianodir_cluster, PIANODIR_TARGET_FILE_SIZE, geometry)
-        pianodir_bytes = _read_cluster_chain_from_image(
-            data,
-            geometry,
-            pianodir_chain,
-            PIANODIR_TARGET_FILE_SIZE,
+    pianodir_cluster, pianodir_bytes = catalogs[0]
+    if any(payload != pianodir_bytes for _cluster, payload in catalogs[1:]):
+        raise _Fat12RecoveryAmbiguityError(
+            "Ambiguous PIANODIR.FIL recovery: allocated catalog chains contain different contents. "
+            "APS cannot safely rebuild the root directory. Keep the original image for manual recovery."
         )
-    except FloppyImageError:
-        return None
 
     entries = [_dos_directory_entry(b"PIANODIRFIL", pianodir_cluster, PIANODIR_TARGET_FILE_SIZE)]
     used_starts = {pianodir_cluster}
@@ -8399,8 +8403,7 @@ def _reconstruct_yamaha_root_dir_with_fat(data, geometry, fat):
         if not name_bytes.strip():
             continue
 
-        matched_cluster = None
-        matched_size = 0
+        matches = []
         for cluster in chain_starts:
             if cluster in used_starts:
                 continue
@@ -8409,18 +8412,29 @@ def _reconstruct_yamaha_root_dir_with_fat(data, geometry, fat):
                 continue
             if data[offset + 0x27:offset + 0x77] != record:
                 continue
-            chain = _fat12_cluster_chain_from_start(fat, cluster, geometry)
-            allocated = len(chain) * geometry.cluster_size
-            payload = _read_cluster_chain_from_image(data, geometry, chain, allocated)
-            matched_cluster = cluster
-            matched_size = _reconstructed_eseq_file_size(payload)
-            break
+            try:
+                chain = _fat12_cluster_chain_from_start(fat, cluster, geometry)
+                allocated = len(chain) * geometry.cluster_size
+                payload = _read_cluster_chain_from_image(data, geometry, chain, allocated)
+            except FloppyImageError:
+                continue
+            # Compare every recoverable song byte, excluding allocation slack.
+            # Catalog metadata alone cannot distinguish an older performance
+            # left in an orphaned chain from the intended song.
+            matches.append((cluster, payload[:_reconstructed_eseq_file_size(payload)]))
 
-        if matched_cluster is None:
+        if not matches:
             # A partially readable copy must not compete with a mirror that
             # still accounts for every catalog song.
             return None
-        entries.append(_dos_directory_entry(name_bytes, matched_cluster, matched_size))
+        matched_cluster, matched_payload = matches[0]
+        if any(payload != matched_payload for _cluster, payload in matches[1:]):
+            raise _Fat12RecoveryAmbiguityError(
+                f"Ambiguous recovery for {_decode_dos_directory_name(name_bytes)}: "
+                "allocated song chains match the same PIANODIR record but contain different contents. "
+                "APS cannot safely choose a song. Keep the original image for manual recovery."
+            )
+        entries.append(_dos_directory_entry(name_bytes, matched_cluster, len(matched_payload)))
         used_starts.add(matched_cluster)
 
     if len(entries) <= 1:

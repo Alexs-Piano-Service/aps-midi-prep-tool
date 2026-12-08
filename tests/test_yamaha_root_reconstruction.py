@@ -25,7 +25,7 @@ def _set_fat(fat, cluster, value):
     fat[offset:offset + 2] = pair.to_bytes(2, "little")
 
 
-def _rebuild(payload):
+def _damaged_directory_image(payloads, *, catalog_records=None):
     """A damaged directory, intact catalog/FAT, and a separate adjacent file."""
     geometry = image._yamaha_720_geometry()
     data = bytearray(geometry.total_size)
@@ -45,22 +45,114 @@ def _rebuild(payload):
             data[offset:offset + len(chunk)] = chunk
         return chain
 
-    catalog = bytearray(image.PIANODIR_TARGET_FILE_SIZE)
-    catalog[:len(image.PIANODIR_HEADER)] = image.PIANODIR_HEADER
-    catalog[len(image.PIANODIR_HEADER):len(image.PIANODIR_HEADER) + image.PIANODIR_TRACK_SIZE] = payload[0x27:0x77]
-    allocate(catalog)
-    song_chain = allocate(payload)
+    for record in catalog_records or [payloads[0][0x27:0x77]]:
+        catalog = bytearray(image.PIANODIR_TARGET_FILE_SIZE)
+        catalog[:len(image.PIANODIR_HEADER)] = image.PIANODIR_HEADER
+        catalog[len(image.PIANODIR_HEADER):len(image.PIANODIR_HEADER) + image.PIANODIR_TRACK_SIZE] = record
+        allocate(catalog)
+    song_chains = [allocate(payload) for payload in payloads]
     allocate(b"\xF2NEIGHBOR FILE MUST STAY SEPARATE" * 32)
     data[geometry.fat_offset:geometry.fat_offset + len(fat)] = fat
     data[geometry.fat_offset + geometry.fat_size:geometry.fat_offset + 2 * geometry.fat_size] = fat
+    return bytes(data), geometry, song_chains
 
-    root = image._reconstruct_yamaha_root_dir_from_pianodir(bytes(data))
+
+def _rebuild(payload):
+    data, geometry, (song_chain,) = _damaged_directory_image([payload])
+    root = image._reconstruct_yamaha_root_dir_from_pianodir(data)
     assert root is not None
     entries = list(image._iter_fat_directory_entries(root))
     assert {entry["name"] for entry in entries} == {"PIANODIR.FIL", "SONG"}
     song = next(entry for entry in entries if entry["name"] == "SONG")
     recovered = image._read_cluster_chain_from_image(data, geometry, song_chain, song["size"])
     return song, recovered, len(song_chain) * geometry.cluster_size
+
+
+@pytest.mark.parametrize('reverse', [False, True])
+@pytest.mark.parametrize('late_change', [False, True])
+def test_reconstruction_rejects_different_performances_with_matching_catalog_metadata(tmp_path, reverse, late_change):
+    prefix = b'\x90\x30\x40\xf3\x20\x80\x30\x00' * 200 if late_change else b''
+    payloads = [_song(prefix + bytes((0x90, pitch, 80, 0xF3, 32, 0x80, pitch, 0, 0xF2)))
+                for pitch in (60, 67)]
+    assert payloads[0][0x27:0x77] == payloads[1][0x27:0x77]
+    if reverse:
+        payloads.reverse()
+    data, geometry, _chains = _damaged_directory_image(payloads)
+    assert data[geometry.fat_offset:geometry.fat_offset + geometry.fat_size] == data[
+        geometry.fat_offset + geometry.fat_size:geometry.fat_offset + 2 * geometry.fat_size]
+    output = tmp_path / 'recovered.img'
+
+    with pytest.raises(image._Fat12RecoveryAmbiguityError, match='(?i)ambiguous.*SONG'):
+        image.prepare_yamaha_bytes(data, output)
+
+    assert not output.exists()
+
+
+def test_reconstruction_accepts_identical_song_copies_despite_different_allocation_padding(tmp_path):
+    payload = _song(b'\x90\x3c\x40\xf3\x20\x80\x3c\x00\xf2')
+    data, geometry, chains = _damaged_directory_image([payload, payload], catalog_records=[payload[0x27:0x77]] * 2)
+    data = bytearray(data)
+    padding = image._cluster_offset(geometry, chains[1][0]) + len(payload)
+    data[padding:padding + 4] = b'junk'
+    output = tmp_path / 'recovered.img'
+
+    result = image.prepare_yamaha_bytes(bytes(data), output)
+
+    assert result.boot_sector_repaired
+    assert image._read_fat12_file_bytes(output, 'SONG') == payload
+    assert {entry.path for entry in image.read_image_listing(output).entries} == {'PIANODIR.FIL', 'SONG'}
+
+
+@pytest.mark.parametrize('broken', ['catalog', 'song'])
+def test_reconstruction_skips_malformed_matching_chain_before_valid_copy(tmp_path, broken):
+    payload = _song(b'\x90\x3c\x40\xf2')
+    data, geometry, chains = _damaged_directory_image([payload, payload], catalog_records=[payload[0x27:0x77]] * 2)
+    data = bytearray(data)
+    bad_cluster = 2 if broken == 'catalog' else chains[0][0]
+    for mirror in range(geometry.num_fats):
+        offset = geometry.fat_offset + mirror * geometry.fat_size
+        fat = bytearray(data[offset:offset + geometry.fat_size])
+        _set_fat(fat, bad_cluster, 0xFF7)
+        data[offset:offset + geometry.fat_size] = fat
+    output = tmp_path / 'recovered.img'
+
+    result = image.prepare_yamaha_bytes(bytes(data), output)
+
+    assert result.boot_sector_repaired
+    assert image._read_fat12_file_bytes(output, 'SONG') == payload
+
+
+@pytest.mark.parametrize('unique_mirror', [0, 1])
+def test_reconstruction_does_not_ignore_ambiguity_when_another_mirror_has_only_one_match(tmp_path, unique_mirror):
+    payloads = [_song(bytes((0x90, pitch, 80, 0xF2))) for pitch in (60, 67)]
+    data, geometry, chains = _damaged_directory_image(payloads)
+    data = bytearray(data)
+    offset = geometry.fat_offset + unique_mirror * geometry.fat_size
+    fat = bytearray(data[offset:offset + geometry.fat_size])
+    _set_fat(fat, chains[1][0], 0)
+    data[offset:offset + geometry.fat_size] = fat
+
+    with pytest.raises(image._Fat12RecoveryAmbiguityError, match='(?i)ambiguous.*SONG'):
+        image.prepare_yamaha_bytes(bytes(data), tmp_path / 'recovered.img')
+
+    assert not (tmp_path / 'recovered.img').exists()
+
+
+def _conflicting_catalog_image():
+    first = _song(b'\x90\x3c\x40\xf2')
+    second = bytearray(_song(b'\x90\x43\x40\xf2'))
+    second[0x27:0x32] = b'SECOND     '
+    payloads = [first, bytes(second)]
+    return _damaged_directory_image(payloads, catalog_records=[song[0x27:0x77] for song in payloads])
+
+
+def test_reconstruction_rejects_competing_catalogs_in_the_same_fat(tmp_path):
+    data, _geometry, _chains = _conflicting_catalog_image()
+
+    with pytest.raises(image._Fat12RecoveryAmbiguityError, match='(?i)ambiguous.*PIANODIR'):
+        image.prepare_yamaha_bytes(data, tmp_path / 'recovered.img')
+
+    assert not (tmp_path / 'recovered.img').exists()
 
 
 def test_reconstruction_uses_stream_length_when_total_header_is_eight_bytes_short():
@@ -210,8 +302,15 @@ def test_reconstruction_rejects_conflicting_fragmented_song_maps_before_writing(
 
 
 @pytest.mark.parametrize("mode", ["recover", "open-converted"])
-def test_root_reconstruction_ambiguity_stops_high_level_fallbacks(tmp_path, monkeypatch, mode):
-    data, _geometry, _payload = _fragmented_image_with_destroyed_root(conflicting=True)
+@pytest.mark.parametrize("ambiguity", ["fat-mirrors", "song-matches", "catalog-matches"])
+def test_root_reconstruction_ambiguity_stops_high_level_fallbacks(tmp_path, monkeypatch, mode, ambiguity):
+    if ambiguity == "fat-mirrors":
+        data, _geometry, _payload = _fragmented_image_with_destroyed_root(conflicting=True)
+    elif ambiguity == "song-matches":
+        payloads = [_song(bytes((0x90, pitch, 80, 0xF2))) for pitch in (60, 67)]
+        data, _geometry, _chains = _damaged_directory_image(payloads)
+    else:
+        data, _geometry, _chains = _conflicting_catalog_image()
     source = tmp_path / "source.img"
     source.write_bytes(data)
     monkeypatch.setattr(image, "_recover_file_candidates_from_raw_image_bytes",
@@ -238,6 +337,7 @@ def test_root_reconstruction_ambiguity_stops_high_level_fallbacks(tmp_path, monk
         def run():
             return image.FloppyImageSession._load_converted(source, "scp", str(tmp_path))
 
-    with pytest.raises(image._Fat12RecoveryAmbiguityError, match="conflicting.*PIANODIR"):
+    with pytest.raises(image._Fat12RecoveryAmbiguityError, match="(?i)conflicting|ambiguous"):
         run()
     assert source.read_bytes() == data
+    assert not (tmp_path / 'working.img').exists()
