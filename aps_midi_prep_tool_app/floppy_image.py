@@ -249,6 +249,9 @@ class ImageEntry:
     modified_time: float | None = None
     is_directory: bool = False
     short_name_bytes: bytes = b""
+    # Empty for readers that do not report allocation provenance.
+    allocation_source: str = ""
+    allocation_note: str = ""
 
     @property
     def name(self):
@@ -6736,9 +6739,9 @@ def _read_fat12_block_device_listing(device_path, *, diagnostics=None):
             sector_size=geometry.bytes_per_sector, label="floppy root directory",
         )
         has_subdirectories = any(entry["attr"] & 0x10 for entry in _iter_fat_directory_entries(root_dir))
-        if has_subdirectories and electone_mdr_to_midi.root_directory_has_mdr_entries(root_dir):
-            # Preserve the full reader's contiguous-file compatibility for MDR
-            # disks whose damaged file chains cannot use targeted acquisition.
+        if electone_mdr_to_midi.root_directory_has_mdr_entries(root_dir):
+            # MDR inference requires actual data bounds, not the targeted
+            # reader's metadata-only scratch image, even without subdirectories.
             return _read_fat12_image_listing(device_path, diagnostics=diagnostics)
 
         # Directory validation needs their real sector bytes, including hidden
@@ -7749,7 +7752,30 @@ def _fat12_contiguous_file_bytes(data, geometry, first_cluster, size):
     return data[offset:end]
 
 
-def _collect_fat12_listing_entries(data, geometry, fat, directory_bytes, parent_path="", *, allow_contiguous_fallback=False):
+def _fat12_file_allocation(data, geometry, fat, entry, parent_path=""):
+    """Return a full FAT chain, or an explicitly inferred root MDR allocation."""
+    try:
+        return _fat12_cluster_chain(
+            fat, entry["cluster"], entry["size"], geometry, include_allocated_tail=True,
+        ), ""
+    except _Fat12ClusterBoundsError:
+        raise
+    except _Fat12CorruptionError as exc:
+        # A neighboring MDR filename cannot authorize guesses about this file.
+        # Only known MDR root files on supported layouts use this convention;
+        # long names must not disguise an unrelated file behind an MDR alias.
+        if (parent_path or entry["attr"] & 0x18 or entry["size"] <= 0
+                or not electone_mdr_to_midi.MDR_FILE_RE.fullmatch(entry["short_name"])
+                or not electone_mdr_to_midi.MDR_FILE_RE.fullmatch(entry["name"])
+                or geometry not in tuple(_fat12_geometry_from_electone_mdr_geometry(candidate)
+                                         for candidate in electone_mdr_to_midi.MDR_GEOMETRIES)):
+            raise
+        _fat12_contiguous_file_bytes(data, geometry, entry["cluster"], entry["size"])
+        count = allocated_size(entry["size"], geometry.cluster_size) // geometry.cluster_size
+        return range(entry["cluster"], entry["cluster"] + count), str(exc)
+
+
+def _collect_fat12_listing_entries(data, geometry, fat, directory_bytes, parent_path=""):
     entries = []
     cluster_owners = {}
 
@@ -7787,19 +7813,8 @@ def _collect_fat12_listing_entries(data, geometry, fat, directory_bytes, parent_
             pending.append((iter(_iter_fat_directory_entries(child_dir)), image_path))
             continue
 
-        try:
-            cluster_chain = _fat12_cluster_chain(
-                fat, entry["cluster"], entry["size"], geometry, include_allocated_tail=True,
-            )
-            packed_size = len(cluster_chain) * geometry.cluster_size
-        except _Fat12ClusterBoundsError:
-            raise
-        except FloppyImageError:
-            if not allow_contiguous_fallback:
-                raise
-            _fat12_contiguous_file_bytes(data, geometry, entry["cluster"], entry["size"])
-            packed_size = allocated_size(entry["size"], geometry.cluster_size)
-            cluster_chain = range(entry["cluster"], entry["cluster"] + packed_size // geometry.cluster_size)
+        cluster_chain, allocation_note = _fat12_file_allocation(data, geometry, fat, entry, parent_path)
+        packed_size = len(cluster_chain) * geometry.cluster_size
         claim_clusters(cluster_chain, image_path)
         if _is_windows_volume_metadata_path(image_path):
             continue
@@ -7811,6 +7826,8 @@ def _collect_fat12_listing_entries(data, geometry, fat, directory_bytes, parent_
                 attributes=f"{attr:02X}",
                 modified_time=entry.get("modified_time"),
                 short_name_bytes=entry["short_name_bytes"],
+                allocation_source="mdr_contiguous" if allocation_note else "fat12_chain",
+                allocation_note=allocation_note,
             )
         )
     return entries
@@ -7841,12 +7858,12 @@ def _fat12_allocation_signature(fat, geometry):
 
 
 def _select_fat12_copy(data, geometry, root_dir, *, diagnostics=None, unreadable_ranges=(), directory_reader=None):
-    """Select only a complete, structurally sound and unambiguous allocation map."""
+    """Select an unambiguous map, recording MDR inference separately from valid chains."""
     records = list(_fat12_copy_records(data, geometry))
     valid = []
     errors = []
     checked = {}
-    allow_contiguous = electone_mdr_to_midi.root_directory_has_mdr_entries(root_dir)
+    inferred = {}
     for index, fat, signature_valid in records:
         offset = geometry.fat_offset + index * geometry.fat_size
         if any(start < offset + geometry.fat_size and start + size > offset
@@ -7860,9 +7877,8 @@ def _select_fat12_copy(data, geometry, root_dir, *, diagnostics=None, unreadable
             try:
                 if directory_reader is not None:
                     directory_reader(fat)
-                _collect_fat12_listing_entries(
-                    data, geometry, fat, root_dir, allow_contiguous_fallback=allow_contiguous,
-                )
+                entries = _collect_fat12_listing_entries(data, geometry, fat, root_dir)
+                inferred[fat] = [entry.path for entry in entries if entry.allocation_source == "mdr_contiguous"]
                 checked[fat] = None
             except (FloppyOperationCancelled, _FloppyReadStalled):
                 raise
@@ -7875,7 +7891,9 @@ def _select_fat12_copy(data, geometry, root_dir, *, diagnostics=None, unreadable
             valid.append((index, fat))
     details = {
         "fat_copies_checked": len(records),
-        "fat_copies_structurally_valid": [index + 1 for index, _fat in valid],
+        "fat_copies_structurally_valid": [index + 1 for index, fat in valid if not inferred[fat]],
+        "fat_copies_mdr_compatible": [index + 1 for index, fat in valid if inferred[fat]],
+        "fat_contiguous_fallback_files": [],
         "fat_copy_errors": errors,
     }
     if isinstance(diagnostics, dict):
@@ -7902,6 +7920,7 @@ def _select_fat12_copy(data, geometry, root_dir, *, diagnostics=None, unreadable
         )
     if isinstance(diagnostics, dict):
         diagnostics.update(fat_selected_copy=selected_index + 1, fat_copies_conflict=False, fat_selection_note=note)
+        diagnostics["fat_contiguous_fallback_files"] = inferred[selected_fat]
     return selected_fat, note
 
 
@@ -7937,14 +7956,7 @@ def _read_fat12_image_context(img_path, *, diagnostics=None, unreadable_ranges=(
 
 def _read_fat12_image_listing(img_path, *, diagnostics=None):
     data, geometry, fat, root_dir = _read_fat12_image_context(img_path, diagnostics=diagnostics)
-    allow_contiguous_fallback = electone_mdr_to_midi.root_directory_has_mdr_entries(root_dir)
-    entries = _collect_fat12_listing_entries(
-        data,
-        geometry,
-        fat,
-        root_dir,
-        allow_contiguous_fallback=allow_contiguous_fallback,
-    )
+    entries = _collect_fat12_listing_entries(data, geometry, fat, root_dir)
     free_clusters = sum(
         1
         for cluster in range(2, _fat12_data_cluster_count(geometry) + 2)
@@ -8235,15 +8247,8 @@ def _read_fat12_file_bytes(img_path, image_path):
     )
     if entry["attr"] & 0x10:
         raise FloppyImageError(f"Could not extract {normalized_path} from image: path is a directory.")
-    try:
-        clusters = _fat12_cluster_chain(fat, entry["cluster"], entry["size"], geometry)
-        return _read_cluster_chain_from_image(data, geometry, clusters, entry["size"])
-    except _Fat12ClusterBoundsError:
-        raise
-    except FloppyImageError:
-        if not electone_mdr_to_midi.root_directory_has_mdr_entries(root_dir):
-            raise
-        return _fat12_contiguous_file_bytes(data, geometry, entry["cluster"], entry["size"])
+    clusters, _allocation_note = _fat12_file_allocation(data, geometry, fat, entry, "/".join(path_parts[:-1]))
+    return _read_cluster_chain_from_image(data, geometry, clusters, entry["size"])
 
 
 def _fat12_chain_starts(fat, geometry):

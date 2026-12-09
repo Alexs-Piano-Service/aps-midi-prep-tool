@@ -144,6 +144,13 @@ viable copies disagree on allocation, APS stops with recovery guidance instead
 of selecting one arbitrarily. File and directory clusters must fit within the
 image's data area during the initial scan.
 
+Electone MDR compatibility allows inferred contiguous allocation only for
+root-level `MDR_??.EVT`, `.B00`, `.R00`, and `.BAK` files on supported 720 KB
+and 1.44 MB MDR layouts. Listing records and read diagnostics distinguish these
+inferred allocations from verified FAT chains. Other files, including MIDI and
+E-SEQ songs on the same disk, must have valid chains. Bounds, cross-link, and
+conflicting-mirror checks still apply.
+
 Recovery tries each usable allocation table before carving contiguous song
 data. If competing chains produce different plausible versions of the same
 song, it reports the ambiguity. A broken chain is never treated as evidence

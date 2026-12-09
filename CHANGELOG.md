@@ -29,6 +29,10 @@ with release sections grouped by version and date.
 
 ### Fixed
 
+- Restrict Electone MDR contiguous-file compatibility to recognized root MDR
+  files on supported 720 KB and 1.44 MB layouts. Keep corrupt MIDI and E-SEQ
+  allocations from being accepted because an MDR file is present, and report
+  inferred MDR allocations separately from verified FAT chains.
 - Reopen Mark IV archives containing root-level imported music and preserve
   those imports as a separate album when preparing USB playback collections.
 - Stop damaged Yamaha directory reconstruction when matching catalog or song
