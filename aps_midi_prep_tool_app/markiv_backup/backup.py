@@ -259,12 +259,17 @@ def _validate_target(plan: BackupPlan, target: Path, *, convert_eseq=False, spli
             raise ValueError('Not enough free space for the backup, MIDI conversions, and manifest.')
         raise ValueError('Not enough free space for the backup and its manifest.')
     seen = set()
+    directories = set()
     for item in plan.files:
         _contained(target, item.destination)
         key = _path_key(item.destination)
         if key in seen:
             raise ValueError(f'Duplicate backup destination: {item.destination}')
+        parents = {_path_key(parent) for parent in Path(item.destination).parents if parent != Path('.')}
+        if key in directories or parents & seen:
+            raise ValueError(f'Conflicting backup file and directory destinations: {item.destination}')
         seen.add(key)
+        directories.update(parents)
         if Path(item.destination).parts[0].casefold() in {
                 MANIFEST, MANIFEST + '.tmp', JOURNAL, 'readme.txt', '.incomplete'}:
             raise ValueError(f'Reserved backup filename: {item.destination}')

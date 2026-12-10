@@ -77,14 +77,31 @@ def safe_name(value: str, fallback: str = 'Untitled', limit: int = 150) -> str:
     return value or fallback
 
 
+def _path_key(path: Path) -> str:
+    return unicodedata.normalize('NFC', path.as_posix()).casefold()
+
+
 def _unique(path: Path, used: set[str]) -> Path:
     result = path
     number = 2
-    while unicodedata.normalize('NFC', result.as_posix()).casefold() in used:
+    while _path_key(result) in used:
         result = path.with_name(f'{path.stem} ({number}){path.suffix}')
         number += 1
-    used.add(unicodedata.normalize('NFC', result.as_posix()).casefold())
+    used.add(_path_key(result))
     return result
+
+
+def _directory_destinations(root: Path, relatives, used: set[str], cancel) -> dict[Path, Path]:
+    """Reserve parents before files, retaining each source directory's identity."""
+    destinations = {Path('.'): root}
+    directories = {parent for relative in relatives for parent in relative.parents if parent != Path('.')}
+    # A tuple sorts a parent before its descendants, independent of walk order.
+    for directory in sorted(directories, key=lambda path: path.parts):
+        check_cancel(cancel)
+        destinations[directory] = _unique(
+            destinations[directory.parent] / safe_name(directory.name), used,
+        )
+    return destinations
 
 
 def _walk(root: Path, warnings: list[str], cancel, *, error_sources=None):
@@ -361,8 +378,9 @@ def scan_library(source: Path, progress=None, cancel=None) -> BackupPlan:
 
     files = []
     albums = []
-    used = set()
-    used_folders = set()
+    # Files and directories occupy the same portable destination namespace.
+    used = {'_metadata', '_metadata/original'}
+    category_folders = {}
     presentations = {f"pianosoft{tags.get('song_id')}": tags for path, tags in catalog.tracks.items()
                      if path.startswith('songs/pianosoft/') and path.lower().endswith('.pspg')}
     for (album_dir, category), members in sorted(groups.items(), key=lambda x: str(x[0])):
@@ -378,7 +396,12 @@ def scan_library(source: Path, progress=None, cancel=None) -> BackupPlan:
         if not album_name and category == 'PianoSoft presentations':
             album_name = presentations.get(album_dir.name, {}).get('title')
         album_name = album_name or (f'{category} {album_dir.name}' if album_dir.name.isdigit() else album_dir.name)
-        dest_folder = _unique(Path(category) / safe_name(album_name), used_folders)
+        if category not in category_folders:
+            category_folders[category] = _unique(Path(category), used)
+        dest_folder = _unique(category_folders[category] / safe_name(album_name), used)
+        directories = _directory_destinations(
+            dest_folder, (rel.relative_to(album_dir) for rel, _ in members), used, cancel,
+        )
         # Share title/order between audio and MIDI companions with the same stem.
         track_tags = {}
         folder_tags = {album_dir: side_tracks}
@@ -426,24 +449,25 @@ def scan_library(source: Path, progress=None, cancel=None) -> BackupPlan:
                 title = rel.stem
                 tags.setdefault('metadata_source', 'Original filename')
             nested = rel.relative_to(album_dir)
+            parent = directories[nested.parent]
             # Presentation scripts refer to exact asset names; retain their layout.
             if category == 'PianoSoft presentations' or rel.suffix.lower() not in MUSIC_EXTENSIONS:
-                destination = dest_folder.joinpath(*(safe_name(p) for p in nested.parts))
+                destination = parent / safe_name(nested.name)
             else:
                 number = tags.get('track_number')
                 prefix = f'{int(number):02d} - ' if str(number).isdigit() and int(number) > 0 else ''
                 stem = safe_name(prefix + str(title))
-                parent = dest_folder.joinpath(*(safe_name(p) for p in nested.parts[:-1]))
                 group = (rel.parent, rel.stem.casefold(), stem)
                 if group not in named_groups:
                     candidate = stem
                     counter = 2
                     suffixes = companion_suffixes[(rel.parent, rel.stem.casefold())]
-                    while any((parent / (candidate + suffix)).as_posix().casefold() in used | reserved_names for suffix in suffixes):
+                    while any(key in used or key in reserved_names
+                              for key in (_path_key(parent / (candidate + suffix)) for suffix in suffixes)):
                         candidate = f'{stem} ({counter})'
                         counter += 1
                     named_groups[group] = candidate
-                    reserved_names.update((parent / (candidate + suffix)).as_posix().casefold() for suffix in suffixes)
+                    reserved_names.update(_path_key(parent / (candidate + suffix)) for suffix in suffixes)
                 destination = parent / (named_groups[group] + rel.suffix)
             destination = _unique(destination, used)
             tags.update(album=str(album_name), category=category, title=str(title),
@@ -458,8 +482,12 @@ def scan_library(source: Path, progress=None, cancel=None) -> BackupPlan:
                             album_dir.as_posix(), {**side_album, **{
                                 key: value for key, value in db_album.items() if value not in (None, '')
                             }}))
+    metadata_directories = _directory_destinations(
+        Path('_metadata/original'), (rel for rel, _ in metadata_files), used, cancel,
+    )
     for rel, st in sorted(metadata_files):
-        dest = _unique(Path('_metadata/original') / rel, used)
+        check_cancel(cancel)
+        dest = _unique(metadata_directories[rel.parent] / safe_name(rel.name), used)
         files.append(PlannedFile(rel.as_posix(), dest.as_posix(), st.st_size, 'Metadata', {}, st.st_mtime_ns,
                                  original_source=rel.as_posix()))
     if progress:

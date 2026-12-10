@@ -29,6 +29,11 @@ with release sections grouped by version and date.
 
 ### Fixed
 
+- Disambiguate Mark IV backup files and folders together after sanitizing
+  names, including MIDI title, case, Unicode, and truncation collisions. Keep
+  nested source folders distinct and reject conflicting plans before copying.
+- Keep MDR image regression coverage on Windows while limiting POSIX
+  block-device cases to platforms with positional-read support.
 - Restrict Electone MDR contiguous-file compatibility to recognized root MDR
   files on supported 720 KB and 1.44 MB layouts. Keep corrupt MIDI and E-SEQ
   allocations from being accepted because an MDR file is present, and report

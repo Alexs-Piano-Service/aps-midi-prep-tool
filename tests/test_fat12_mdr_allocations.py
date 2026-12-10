@@ -84,7 +84,17 @@ def test_mdr_file_with_valid_fragmented_chain_uses_fat_not_adjacent_bytes(tmp_pa
 
 @pytest.mark.parametrize("layout_index", [0, 2], ids=["720K", "1440K"])
 @pytest.mark.parametrize("extension", [b"EVT", b"B00", b"R00", b"BAK"])
-def test_supported_root_mdr_inference_is_preserved_and_identified(tmp_path, layout_index, extension):
+@pytest.mark.parametrize("reader", [
+    pytest.param(image.read_image_listing, id="image"),
+    # The POSIX physical reader must use the same bounded compatibility path
+    # even without subdirectories; a regular file stands in for the device.
+    pytest.param(
+        image._read_fat12_block_device_listing,
+        id="block-device",
+        marks=pytest.mark.skipif(not hasattr(image.os, "pread"), reason="POSIX block-device reader"),
+    ),
+])
+def test_supported_root_mdr_inference_is_preserved_and_identified(tmp_path, layout_index, extension, reader):
     source = tmp_path / "mdr.img"
     image._create_blank_fat12_image_from_layout(source, image._PROTECTED_FAT12_LAYOUTS[layout_index], "MDR")
     data = bytearray(source.read_bytes())
@@ -96,7 +106,7 @@ def test_supported_root_mdr_inference_is_preserved_and_identified(tmp_path, layo
     data[geometry.data_offset:geometry.data_offset + len(payload)] = payload
     source.write_bytes(data)  # Nonstandard MDR table: file clusters marked free.
     diagnostics = {}
-    listing = image.read_image_listing(source, diagnostics=diagnostics)
+    listing = reader(source, diagnostics=diagnostics)
     entry, = listing.entries
     assert entry.allocation_source == "mdr_contiguous"
     assert entry.allocation_note
@@ -104,9 +114,6 @@ def test_supported_root_mdr_inference_is_preserved_and_identified(tmp_path, layo
     assert diagnostics["fat_copies_mdr_compatible"] == [1, 2]
     assert diagnostics["fat_contiguous_fallback_files"] == [entry.path]
     assert image._read_fat12_file_bytes(source, entry.path) == payload
-    # A physical reader must use the same bounded compatibility path even
-    # when the MDR disk has no subdirectories (a regular file stands in for it).
-    assert image._read_fat12_block_device_listing(source).entries == listing.entries
     assert source.read_bytes() == data
 
 
