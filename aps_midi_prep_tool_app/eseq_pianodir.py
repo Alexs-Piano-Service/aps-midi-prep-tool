@@ -682,6 +682,92 @@ def _catalog_filename_key(raw_name):
     return dos_filename_key(filename)
 
 
+def eseq_directory_records(directory_name, payload):
+    """Index validated native records in playback order, including MUSIC.DIR's slot map."""
+    if is_pianodir_path(directory_name):
+        records, _ = _pianodir_subset_template(payload)
+    elif is_musicdir_path(directory_name):
+        records, _ = _musicdir_subset_template(payload)
+    else:
+        raise ValueError(f"Unknown E-SEQ directory: {directory_name}")
+    result = {}
+    for record in records:
+        key = _catalog_filename_key(record[:11])
+        if key in result:
+            raise ValueError(f"{directory_name} contains duplicate track filenames.")
+        result[key] = record
+    return result
+
+
+def regular_directory_order(directory_name, records, source_names, output_names, *, retain_unlisted):
+    """Apply the visible order to the selected slots and leave other songs in place."""
+    names = [dos_filename_key(name) for name in output_names]
+    if len(set(names)) != len(names) or any(
+        _catalog_filename_key(build_dos83_name_bytes(name)) != name for name in names
+    ):
+        raise ValueError(f"{directory_name} needs distinct DOS 8.3 song filenames.")
+    ordered = []
+    if retain_unlisted:
+        sources = {dos_filename_key(name) for name in source_names}
+        selected = iter(names)
+        for key in records:
+            if key in sources:
+                ordered.append(next(selected))
+            else:
+                if key in names:
+                    raise ValueError(f"{directory_name} already lists another song named {key}.")
+                ordered.append(key)
+        ordered.extend(selected)
+    else:
+        ordered = names
+    limit = CLAVINOVA_MUSICDIR_MAX_TRACKS if is_musicdir_path(directory_name) else PIANODIR_MAX_TRACKS
+    if len(ordered) > limit:
+        raise ValueError(f"{directory_name} supports at most {limit} files per set, including unlisted songs.")
+    return ordered
+
+
+def build_regular_eseq_directory(directory_name, entries, source_names, *, template=b"",
+                                 retain_unlisted=False, metadata=None):
+    """Bind each source record to its actual final name and check the serialized album."""
+    clavinova = is_musicdir_path(directory_name)
+    records = eseq_directory_records(directory_name, template) if template else {}
+    order = regular_directory_order(
+        directory_name, records, source_names, [entry.image_path for entry in entries],
+        retain_unlisted=retain_unlisted,
+    )
+    output = dict(records)
+    for source, entry in zip(source_names, entries, strict=True):
+        original = records.get(dos_filename_key(source))
+        record = _build_musicdir_record(entry) if clavinova else _build_track_entry(entry)
+        if original is not None:
+            # Keep native catalog fields independent of the header in the song.
+            # Only the final filename and the selected title belong to this edit.
+            if clavinova:
+                record = record[:11] + original[11:]
+            else:
+                record = record[:11] + original[11:0x30] + record[0x30:]
+        output[dos_filename_key(entry.image_path)] = record
+
+    tracks = [output[key] for key in order]
+    if template and tracks == list(records.values()) and metadata is None:
+        return template
+    if clavinova:
+        header = template[:CLAVINOVA_MUSICDIR_HEADER_SIZE] if template else None
+        payload = _assemble_musicdir_records(tracks, header)
+    else:
+        label = (_pianodir_subset_template(template)[1] if template and metadata is None
+                 else build_pianodir_metadata_bytes(metadata))
+        if template and tracks == list(records.values()) and len(template) >= PIANODIR_COUNT_OFFSET + 2:
+            # Album-label edits leave the rest of the native disk directory intact.
+            offset = PIANODIR_DISK_METADATA_OFFSET
+            payload = template[:offset] + label + template[offset + len(label):]
+        else:
+            payload = _assemble_pianodir_records(tracks, label)
+    if list(eseq_directory_records(directory_name, payload)) != order:
+        raise ValueError(f"{directory_name} song references or order differ from the prepared songs.")
+    return payload
+
+
 def build_eseq_directory_subset(directory_name, template_bytes, track_entries):
     """Keep catalog metadata/order while limiting references to one image's songs.
 

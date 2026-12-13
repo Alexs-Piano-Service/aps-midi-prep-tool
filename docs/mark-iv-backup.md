@@ -212,7 +212,11 @@ mode uses this information to prepare songs and any supported playback catalogs,
 without copying original catalog files or the `_metadata/` archive tree.
 
 Valid `PIANODIR.FIL` files supply E-SEQ album titles, song titles, and playback
-order. Available Mark IV database labels take precedence over folder metadata.
+order. APS reads song titles and order from both current and older
+`PSONG.MNG` catalogs. Available Mark IV database labels take precedence over
+folder metadata. Existing archives keep the metadata recorded in their
+manifests. To recover missing titles from the source catalogs, scan the
+original library again.
 
 APS reads the saved catalog directly. Catalog decoding supports the inspected
 Mark IV PostgreSQL 7.3 format. Other catalog layouts use available folder indexes

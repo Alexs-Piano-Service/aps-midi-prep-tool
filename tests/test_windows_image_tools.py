@@ -45,6 +45,17 @@ def test_missing_image_tool_has_actionable_message(monkeypatch):
     assert "mformat" in str(error.value)
 
 
+@pytest.mark.parametrize("path,expected", [
+    (r"C:\Users\RUNNER~1\Temp\song.mid", "//?/C:/Users/RUNNER~1/Temp/song.mid"),
+    (r"D:\Test folder\Album [12]\song.mid", "//?/D:/Test folder/Album [12]/song.mid"),
+    (r"\\?\D:\Temp\song.mid", "//?/D:/Temp/song.mid"),
+    (r"\\server\share\song.mid", "//server/share/song.mid"),
+])
+def test_windows_mcopy_destination_is_a_host_path(monkeypatch, path, expected):
+    monkeypatch.setattr(floppy_image, "os", SimpleNamespace(name="nt"))
+    assert floppy_image._mcopy_destination_argument(path) == expected
+
+
 def test_extraction_fallback_uses_bundled_mcopy(tmp_path, monkeypatch):
     tool = str(tmp_path / "bin/mtools/mcopy.exe")
     monkeypatch.setattr(floppy_image.shutil, "which", lambda _name: None)

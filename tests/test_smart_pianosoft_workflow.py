@@ -538,6 +538,52 @@ def test_cd_track_order_is_only_a_hint_and_ambiguous_fallback_is_rejected(tmp_pa
         assert len(report["audio"]) == 2
 
 
+@pytest.mark.parametrize("short_number", [1, 2])
+def test_short_cd_recording_cannot_block_a_complete_match(tmp_path, album_files, monkeypatch, short_number):
+    source, audio, pcm = album_files
+    short = tmp_path / "short.wav"
+    # Make the intro identical. Only the unavailable tail rules this track out.
+    _wav(short, pcm[:5 * 44100])
+    paths = {short_number: short, 3 - short_number: audio}
+    first = 375 if short_number == 1 else 1050
+    toc = (media.CDTrack(1, 0, first), media.CDTrack(2, first, 1425 - first))
+    monkeypatch.setattr(media, "read_cd_toc", lambda *_a, **_kw: toc)
+    monkeypatch.setattr(media, "rip_cd_track", lambda device, track, path, **kw:
+                        shutil.copyfile(paths[track.number], path))
+    album = _scan(tmp_path, source)
+    folder = prepare_album(album, tmp_path, cd_device="fake-cd")
+    manifest = json.loads((folder / "manifest.json").read_text())
+    assert manifest["status"] == "complete"
+    track, = manifest["tracks"]
+    assert track["alignment"]["confidence"] > .9999
+    assert track["audio"] == f"WAV/CD{3 - short_number:02d}.wav"
+    assert (folder / f"WAV/CD{short_number:02d}.wav").read_bytes() == short.read_bytes()
+    # Explicit pairing still requires both fingerprints.
+    with pytest.raises(AlbumBuildError, match="outside this audio track"):
+        prepare_album(album, tmp_path, cd_device="fake-cd", audio_paths={1: short})
+
+
+@pytest.mark.parametrize("damage", ["truncated", "unreadable", "empty"])
+def test_damaged_short_candidate_still_blocks_automatic_matching(tmp_path, album_files, monkeypatch, damage):
+    source, audio, pcm = album_files
+    broken = tmp_path / "broken.wav"
+    _wav(broken, pcm[:5 * 44100])
+    if damage == "truncated":
+        broken.write_bytes(broken.read_bytes()[:-4])
+    elif damage == "empty":
+        _wav(broken, pcm[:0])
+    else:
+        broken.write_bytes(b"not a WAV")
+    toc = (media.CDTrack(1, 0, 1050), media.CDTrack(2, 1050, 375))
+    monkeypatch.setattr(media, "read_cd_toc", lambda *_a, **_kw: toc)
+    monkeypatch.setattr(media, "rip_cd_track", lambda device, track, path, **kw:
+                        shutil.copyfile(audio if track.number == 1 else broken, path))
+    with pytest.raises(AlbumBuildError, match="could not be conclusively evaluated") as caught:
+        prepare_album(_scan(tmp_path, source), tmp_path, cd_device="fake-cd")
+    assert "CD02.wav" in str(caught.value)
+    assert not list((caught.value.output_directory / "Disklavier").iterdir())
+
+
 @pytest.mark.parametrize("output_format", ["encoded_wav", "midi_mp3"])
 @pytest.mark.parametrize("ambiguous_number", [1, 2])
 def test_unresolved_cd_candidate_blocks_otherwise_unique_match(

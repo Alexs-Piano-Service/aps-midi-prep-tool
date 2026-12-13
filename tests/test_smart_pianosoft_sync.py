@@ -275,6 +275,19 @@ def test_alignment_recovers_offset_and_drift_from_both_fingerprints(tmp_path, or
     assert progress == [0.0, .5, 1.0]
 
 
+def test_track_with_final_sample_inside_tail_search_tolerance_is_eligible(tmp_path, original_phrase):
+    pcm, metadata = original_phrase
+    last_sample = round(metadata.tail.reference_seconds * 44100) + 255 * 256
+    path = tmp_path / "matching-to-end.wav"
+    _wav(path, pcm[:last_sample + 1])
+    shifted = replace(metadata,
+                      head=replace(metadata.head, reference_seconds=metadata.head.reference_seconds + .2),
+                      tail=replace(metadata.tail, reference_seconds=metadata.tail.reference_seconds + .2))
+    result = synchronize(shifted, path)
+    assert result.confidence > .9999
+    assert result.offset_seconds == pytest.approx(-.2, abs=.008)
+
+
 def test_negative_head_reference_recovers_offset_and_drift_from_real_pcm(tmp_path, original_phrase):
     pcm, metadata = original_phrase
     padding = 100 * 256

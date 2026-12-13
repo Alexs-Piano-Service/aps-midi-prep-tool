@@ -2551,6 +2551,15 @@ def _mtools_host_destination_path(dest_path, image_path):
     return _temporary_song_path(temp_dir, image_path or dest_path), temp_dir
 
 
+def _mcopy_destination_argument(path):
+    if os.name != "nt":
+        return path
+    # mcopy treats a leading drive letter as an mtools volume, even for a
+    # host output. Its Windows build recognizes absolute paths with slashes.
+    absolute = ntpath.abspath(path).replace("\\", "/")
+    return absolute if absolute.startswith("//") else "//?/" + absolute
+
+
 def _run_mcopy_host_to_image(command_runner, target_img, host_path, image_path, error_message,
                              cancel_callback=None, *, preserve_mtime=False):
     mcopy = _require_command("mcopy")
@@ -13353,11 +13362,11 @@ class FloppyImageSession(_WindowsFileSaveMixin):
             mcopy_dest_path, cleanup_dir = _mtools_host_destination_path(dest_path, image_path)
             try:
                 self._run_mtools(
-                    [mcopy, "-i", source_img, mtools_path(literal_path), mcopy_dest_path],
+                    [mcopy, "-i", source_img, mtools_path(literal_path), _mcopy_destination_argument(mcopy_dest_path)],
                     f"Could not extract {image_path} from image",
                     cancel_callback=cancel_callback,
                 )
-                if mcopy_dest_path != dest_path:
+                if cleanup_dir:
                     shutil.copy2(mcopy_dest_path, dest_path)
             finally:
                 if cleanup_dir:
@@ -14160,7 +14169,11 @@ class FloppyImageSession(_WindowsFileSaveMixin):
                 diagnostics.update(stage="publish_file", file=entry.path)
                 _raise_if_cancelled(cancel_callback)
                 package.before("replace", entry.path)
-                copy(replacements[key], entry.path, cancel_callback, mutation_key=key)
+                original = expected_originals.get(key, {})
+                # A spelling-only change does not change the recording time.
+                same_bytes = intended[key]["sha256"] == original.get("sha256")
+                copy(replacements[key], entry.path, cancel_callback, mutation_key=key,
+                     modified_time=target[key].modified_time if same_bytes else None)
                 actual = listing_now()
                 if key in actual and _normalize_image_path(actual[key].path) != intended[key]["path"]:
                     raise FloppyImageError(f"Floppy verification failed: filename differs for {entry.path}.")
@@ -14236,6 +14249,8 @@ class FloppyImageSession(_WindowsFileSaveMixin):
                         if actual[key].size == expected_originals[key]["size"]
                         and _normalize_image_path(actual[key].path) == expected_originals[key]["path"]
                         and observed[key] == expected_originals[key]["sha256"]
+                        and actual[key].modified_time == expected_originals[key]["modified_time"]
+                        and actual[key].attributes == expected_originals[key]["attributes"]
                     }
                     restoration["unchanged"] = [target[key].path for key in sorted(unchanged)]
                     needs_restoration = dirty - unchanged

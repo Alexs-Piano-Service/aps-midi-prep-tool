@@ -444,7 +444,7 @@ def prepare_album(album, output_parent, *, cd_device="", audio_paths=None,
     from .audio_tools import decode_mp3, find_lame_command
     from .paired_audio import export_midi_mp3
     from .smart_pianosoft_media import CDReadError, read_cd_toc, rip_cd_track
-    from .smart_pianosoft_sync import FingerprintMismatch, synchronize
+    from .smart_pianosoft_sync import FingerprintMismatch, TrackTooShort, synchronize
 
     _check_cancel(cancel)
     if output_format not in {"encoded_wav", "midi_mp3"}:
@@ -633,7 +633,7 @@ def prepare_album(album, output_parent, *, cd_device="", audio_paths=None,
                     try:
                         result = match_audio(track.metadata, candidate)
                         matches.append((candidate, result))
-                    except FingerprintMismatch:
+                    except (FingerprintMismatch, TrackTooShort):
                         continue
                     except ValueError as exc:
                         # An ambiguous or unreadable reference has not ruled

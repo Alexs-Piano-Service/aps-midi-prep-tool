@@ -291,6 +291,30 @@ def test_usb_shares_album_and_collision_names_across_solo_pair_and_eseq(tmp_path
 
 
 @pytest.mark.parametrize('archive', (False, True))
+def test_usb_preserves_catalog_order_and_titles_without_database(tmp_path, archive):
+    source = tmp_path / 'source'
+    _write(source, 'songs/user/1/A.MID', _midi(60))
+    _write(source, 'songs/user/1/B.MID', _midi(67))
+    # APS writes an eight-line header. The catalog order differs from disk order.
+    _write(source, 'songs/user/1/PSONG.MNG', build_smart_pianosoft_song_catalog(b'', [
+        build_smart_pianosoft_song_record('B.MID', 'First Waltz'),
+        build_smart_pianosoft_song_record('A.MID', 'Second Waltz'),
+    ]))
+    selected = _input(source, tmp_path, archive)
+
+    result = backup.run_backup(scan_library(selected), tmp_path / 'output',
+                               archival_mode=False, preserve_yamaha_catalogs=True)
+
+    assert result.status == 'complete', result.errors
+    catalog, = result.folder.rglob('PSONG.MNG')
+    songs = parse_smart_pianosoft_song_catalog(catalog.read_bytes())
+    assert [(song.title, _notes(catalog.parent / song.filename)) for song in songs] == [
+        ('First Waltz', [67]), ('Second Waltz', [60]),
+    ]
+    assert backup.verify_backup(result.folder) == []
+
+
+@pytest.mark.parametrize('archive', (False, True))
 def test_usb_merges_nested_catalogs_without_crossing_same_name_song_records(tmp_path, archive):
     if not find_lame_command():
         pytest.skip('LAME is required for real cataloged USB export')

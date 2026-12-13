@@ -41,7 +41,27 @@ song list. This line is hidden by default; the app remembers your choice.
 See the [getting-started guide](getting-started.md#choose-how-to-save) for ZIP export
 and physical floppy options.
 
-For E-SEQ images, these actions also differ in which files they retain:
+### Saving part of an album
+
+Opening a folder or image uses the playback order in `PIANODIR.FIL` or the
+logical slots in `MUSIC.DIR`. Dragging individual songs from one folder into
+an empty list also looks for the catalog beside them. An album-title edit
+keeps the established order and leaves the individual song files alone.
+
+**Save** updates the existing folder catalog under its original filename.
+Songs outside the current list keep their catalog records and positions.
+For example, if you open songs 1 and 3 and swap them, song 2 stays in slot 2.
+If an unlisted song is missing from the folder or the catalog is ambiguous,
+APS stops the update. Check the originals or export a separate copy.
+
+**Save As** to a new folder, ZIP, or disk image includes just the selected
+songs in the new catalog. APS checks the references against the final names
+after renaming and DOS 8.3 conversion. If you choose a folder with an existing
+album, the overwrite prompt shows which songs the new catalog would omit.
+A sorted MIDI batch retains its visible order when it enters E-SEQ mode.
+Use the move buttons to change playback order.
+
+### Saving an E-SEQ image
 
 An ordinary in-place **Save** of an E-SEQ image updates the edited songs and
 their active catalog while preserving unrelated payloads, including `NOTES.TXT`,

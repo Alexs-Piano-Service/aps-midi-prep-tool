@@ -7,6 +7,9 @@ import unittest
 import zipfile
 
 from aps_midi_prep_tool_app.markiv_backup.tags import read_folder_tags, read_music_title
+from aps_midi_prep_tool_app.smart_pianosoft import (
+    build_smart_pianosoft_song_catalog, build_smart_pianosoft_song_record,
+)
 
 
 def midi(*tracks, kind=1):
@@ -43,6 +46,21 @@ class TagTests(unittest.TestCase):
         self.assertEqual(tracks["02scabo2.mid"]["title"], "Scarborough Fair")
         self.assertEqual(tracks["02SCABO2.WAV"]["track_number"], 1)
         self.assertEqual(tracks["02SCABO2.WAV"], tracks["02scabo2.mid"])
+
+    def test_fixed_records_keep_order_across_opaque_newlines_and_missing_songs(self):
+        first = bytearray(build_smart_pianosoft_song_record("MISSING.MID", "Unavailable"))
+        first[0x90:0x94] = b"\r\n\r\n"
+        catalog = build_smart_pianosoft_song_catalog(b"", [
+            bytes(first), build_smart_pianosoft_song_record("SONG.MID", "  Étude  No. 2"),
+        ])
+        self.write("song.mid", midi(title("Embedded title"), kind=0))
+        self.write("SONG.WAV", b"audio")
+        for data in (catalog, catalog.replace(b"\r\n", b"\n")):
+            with self.subTest(size=len(data)):
+                self.write("PSONG.MNG", data)
+                _, tracks = read_folder_tags(self.folder)
+                tags = {"title": "  Étude  No. 2", "track_number": 2, "metadata_source": "PSONG.MNG"}
+                self.assertEqual(tracks, {"song.mid": tags, "SONG.WAV": tags})
 
     def test_midi_first_track_only(self):
         path = self.write("song.mid", midi(b"\x00\xff\x2f\x00", title("Grand Piano")))

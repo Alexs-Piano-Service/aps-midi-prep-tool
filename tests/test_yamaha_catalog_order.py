@@ -9,7 +9,10 @@ import pytest
 
 from aps_midi_prep_tool_app import main_window
 from aps_midi_prep_tool_app.eseq_converter import convert_midi_bytes_to_eseq_bytes
-from aps_midi_prep_tool_app.eseq_pianodir import PianodirMetadata, PianodirTrackEntry, build_pianodir_bytes
+from aps_midi_prep_tool_app.eseq_pianodir import (
+    PianodirMetadata, PianodirTrackEntry, build_pianodir_bytes, eseq_directory_records,
+    parse_pianodir_metadata,
+)
 from aps_midi_prep_tool_app.floppy_image import DISK_FORMAT_BY_KEY, FloppyImageSession, create_floppy_images_from_files
 from aps_midi_prep_tool_app.smart_pianosoft import (
     SmartPianoSoftMetadata, SmartPianoSoftSong, parse_smart_pianosoft_song_catalog,
@@ -35,7 +38,7 @@ def test_catalog_conversion_order_matches_native_path_separators(monkeypatch, pa
     assert [item.row() for item in ordered] == [1, 0]
 
 
-def _load(window, tmp_path, image_source, count=3):
+def _load(window, tmp_path, image_source, count=3, *, common_header=False):
     source = tmp_path / "songs"
     source.mkdir()
     tracks = []
@@ -43,7 +46,7 @@ def _load(window, tmp_path, image_source, count=3):
         name = chr(ord("A") + index)
         path = source / f"{name}.FIL"
         path.write_bytes(convert_midi_bytes_to_eseq_bytes(
-            _song(f"Song {name}", 60 + index), filename_hint=path.name,
+            _song(f"Song {name}", 60 + index), filename_hint="SAME.FIL" if common_header else path.name,
         ))
         tracks.append(PianodirTrackEntry(path.name, str(path), f"Song {name}"))
     catalog = source / "PIANODIR.FIL"
@@ -69,7 +72,7 @@ def test_midi_conversion_uses_catalog_order_unless_user_reordered(window, tmp_pa
     monkeypatch.setattr(window, "_show_error_list", lambda *args, **_kwargs: errors.append(args))
     source, originals = _load(window, tmp_path, image_source)
     rows = window._current_eseq_rows()
-    assert [Path(window.table.item(row, 1).text()).name for row in rows] == ["A.FIL", "B.FIL", "C.FIL"]
+    assert [Path(window.table.item(row, 1).text()).name for row in rows] == ["C.FIL", "B.FIL", "A.FIL"]
     assert not window._eseq_order_changed()
     assert not (window._image_eseq_order_key_edits() if image_source else window._regular_eseq_order_key_edits())
     if user_reordered:
@@ -84,7 +87,7 @@ def test_midi_conversion_uses_catalog_order_unless_user_reordered(window, tmp_pa
     else:
         failures, *_ = window._export_regular_files_to_folder(str(output))
         assert not failures
-    expected = ["Song B", "Song A", "Song C"] if user_reordered else ["Song C", "Song B", "Song A"]
+    expected = ["Song B", "Song C", "Song A"] if user_reordered else ["Song C", "Song B", "Song A"]
     if profile == "e3_850":
         assert not list(output.glob("*.MNG"))
         assert [window._row_raw_title(row) for row, *_ in window._preparation_song_rows()] == expected
@@ -108,7 +111,29 @@ def test_failed_conversion_does_not_reorder_remaining_native_songs(window, tmp_p
     monkeypatch.setattr(window, "_show_error_list", lambda *_args, **_kwargs: None)
     _apply(window)
     remaining = window._current_eseq_rows()
-    assert [Path(window.table.item(row, 1).text()).name for row in remaining] == ["B.FIL", "D.FIL"]
+    assert [Path(window.table.item(row, 1).text()).name for row in remaining] == ["D.FIL", "B.FIL"]
     assert not window._eseq_order_changed()
     assert not (window._image_eseq_order_key_edits() if image_source else window._regular_eseq_order_key_edits())
     assert {path.name: path.read_bytes() for path in source.iterdir()} == originals
+
+
+@pytest.mark.parametrize("common_header", [False, True], ids=["distinct-keys", "identical-keys"])
+def test_image_album_edit_preserves_catalog_order_and_song_headers(window, tmp_path, common_header):
+    _, originals = _load(window, tmp_path, image_source=True, common_header=common_header)
+    assert not window._has_pending_image_changes()
+    window.imagePianodirTitleEdit.setText("Another album title")
+    operations = window._collect_current_image_write_operations()
+    assert not operations["order_key_edits"]
+    output = tmp_path / "renamed.img"
+    window.image_session.export_to_images(
+        str(output), "img", DISK_FORMAT_BY_KEY["ibm.720"], **operations,
+    )
+    saved = FloppyImageSession.load(output)
+    try:
+        catalog = Path(saved.extract_file("PIANODIR.FIL")).read_bytes()
+        assert parse_pianodir_metadata(catalog).disk_title == "Another album title"
+        assert list(eseq_directory_records("PIANODIR.FIL", catalog)) == ["C.FIL", "B.FIL", "A.FIL"]
+        for name in ("A.FIL", "B.FIL", "C.FIL"):
+            assert Path(saved.extract_file(name)).read_bytes() == originals[name]
+    finally:
+        saved.cleanup()

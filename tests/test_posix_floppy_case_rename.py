@@ -220,6 +220,35 @@ def test_copy_verification_rejects_original_spelling(case_rename, monkeypatch, v
     assert diagnostics["restoration"]["unchanged"] == [case.original]
 
 
+def test_failed_case_rename_with_only_a_timestamp_change_restores_metadata(case_rename, monkeypatch):
+    case = case_rename
+    directory, slots = image._fat12_directory_slots(case.target, "")
+    entry = image._find_fat12_entry(directory, case.original, original_path=case.original)
+    with open(case.target, "r+b") as handle:
+        handle.seek(slots[entry["offset"] // 32] + 24)
+        handle.write((((1999 - 1980) << 9) | (6 << 5) | 17).to_bytes(2, "little"))
+    original = image.read_image_listing(case.target).entries[0]
+    run = case.session._run_mtools
+    injected = []
+
+    def wrong_spelling_and_timestamp(args, message, **kwargs):
+        if (not injected and os.path.basename(args[0]) == "mcopy"
+                and case.target in args and args[-1] == image.mtools_path(case.prepared)):
+            injected.append(True)
+            args = [arg for arg in args[:-1] if arg != "-m"] + [image.mtools_path(case.original)]
+        return run(args, message, **kwargs)
+
+    monkeypatch.setattr(case.session, "_run_mtools", wrong_spelling_and_timestamp)
+    with pytest.raises(image.FloppyImageError, match="filename differs"):
+        case.session._sync_modified_image_files_to_floppy_drive(case.source, case.target)
+    assert injected == [True]
+    assert_saved(case, case.original)
+    assert image.read_image_listing(case.target).entries[0].modified_time == original.modified_time
+    assert case.session.last_floppy_save_diagnostics["restoration"] == {
+        "status": "complete", "restored": [case.original], "unchanged": [],
+    }
+
+
 @pytest.mark.parametrize("verify_copies", [False, True])
 def test_final_verification_rejects_original_spelling(case_rename, monkeypatch, verify_copies):
     case = case_rename

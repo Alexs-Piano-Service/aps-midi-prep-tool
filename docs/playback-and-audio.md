@@ -313,8 +313,10 @@ independent performances.
 The floppy can omit songs that are present on the CD. Yamaha's MIDI metadata
 can contain the CD's track-start table and the intended song's position in that
 table. This identifies the CD track independently of the floppy catalog order.
-APS tries that reference first, but compares each song's two audio fingerprints
-with every CD track and requires one unique match. For
+APS tries that reference first and checks the available recordings for a
+unique match to both fingerprints. Automatic matching skips a readable track
+when its duration makes a match impossible. Truncated or unreadable audio
+and ambiguous matches still stop preparation. For
 example, four floppy songs can match CD tracks **1, 3, 4, and 5**, skipping CD
 track 2. The skipped recording remains in **WAV**, but has no prepared piano
 file. Prepared songs keep their floppy catalog numbers; **manifest.json**

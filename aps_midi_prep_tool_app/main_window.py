@@ -27,6 +27,7 @@ import wave
 import zipfile
 import glob
 from array import array
+from functools import wraps
 from math import exp, pi, sin
 from pathlib import Path
 
@@ -260,17 +261,19 @@ from .eseq_pianodir import (
     PianodirMetadata,
     PianodirTrackEntry,
     build_eseq_order_key_from_path,
+    build_regular_eseq_directory,
     build_music_dir_bytes,
     build_pianodir_bytes,
     clavinova_music_order_key,
     derive_catalog_number_from_image_filename,
     dos_filename_key,
+    eseq_directory_records,
+    regular_directory_order,
     eseq_type_display_label,
     is_clavinova_mda_file,
     is_eseq_directory_path,
     normalize_pianodir_catalog_number,
     normalize_eseq_order_key,
-    read_music_dir_order_keys_from_file,
     read_eseq_order_key_from_file,
     read_eseq_arrangement_type_label_from_file,
     is_eseq_filename,
@@ -9327,6 +9330,23 @@ class BulkExtractionProgressDialog(QDialog):
 
     def reject(self):
         return
+
+
+def _preserve_conversion_order(convert):
+    """Keep row numbers stable while each song changes name, title and type."""
+    @wraps(convert)
+    def wrapped(window, *args, **kwargs):
+        sorting = window.table.isSortingEnabled()
+        was_eseq = window._supports_eseq_reordering()
+        window.table.setSortingEnabled(False)
+        try:
+            return convert(window, *args, **kwargs)
+        finally:
+            # On entry to E-SEQ mode the visible order becomes the playback
+            # order. Sorting the new DOS filenames would change that order.
+            if sorting and (was_eseq or not window._supports_eseq_reordering()):
+                window.table.setSortingEnabled(True)
+    return wrapped
 
 
 class MidiTitleWindow(SelfUpdateMixin, PendingChangesMixin, CatalogActionsMixin, QMainWindow):
@@ -22274,11 +22294,13 @@ class MidiTitleWindow(SelfUpdateMixin, PendingChangesMixin, CatalogActionsMixin,
 
     def _regular_pianodir_path(self, base_dir=None):
         target_dir = os.path.abspath(base_dir or self.regularModeContextPath or os.path.expanduser("~"))
-        return os.path.join(target_dir, self._eseq_directory_filename(self.regularEseqVariant))
+        name = self._eseq_directory_filename(self.regularEseqVariant)
+        return catalog_output_path(target_dir, name)
 
     def _existing_regular_pianodir_path(self):
         source_path = os.path.abspath(self.regularPianodirSourcePath) if self.regularPianodirSourcePath else ""
-        if source_path and os.path.isfile(source_path):
+        if (source_path and os.path.isfile(source_path)
+                and os.path.basename(source_path).upper() == self._eseq_directory_filename(self.regularEseqVariant)):
             return source_path
         candidate = self._regular_pianodir_path()
         if os.path.isfile(candidate):
@@ -22351,10 +22373,17 @@ class MidiTitleWindow(SelfUpdateMixin, PendingChangesMixin, CatalogActionsMixin,
             return True
         if any(self._listed_file_title_mode(path) == "eseq" for path in self.pendingEdits):
             return True
+        if any(self._listed_file_title_mode(path) == "eseq"
+               for path in (*self.pendingRegularRenames, *self.pendingRegularConversions)):
+            return True
         if self._eseq_order_changed():
             return True
         if self._current_regular_eseq_paths() != self.loadedRegularEseqPaths:
             return True
+        if for_export:
+            # Staging checks again after image-specific DOS normalization.
+            names = [dos_filename_key(self._regular_row_output_filename(row)) for row in self._regular_eseq_rows()]
+            return list(self._regular_directory_records()) != names[:self._active_eseq_file_limit()]
         return False
 
     def _refresh_regular_eseq_mode(self):
@@ -22678,7 +22707,9 @@ class MidiTitleWindow(SelfUpdateMixin, PendingChangesMixin, CatalogActionsMixin,
         return removed
 
     def _regular_eseq_conversion_title(self, full_path, current_title):
-        if full_path in self.pendingEdits:
+        # A previous conversion can already have written the edit into its
+        # staged MIDI bytes and removed it from pendingEdits.
+        if full_path in self.pendingEdits or self.pendingRegularConversions.get(full_path, {}).get("title_edited"):
             return current_title
         metadata = smart_pianosoft_metadata_from_directory(os.path.dirname(os.path.abspath(full_path)))
         name = os.path.basename(full_path).casefold()
@@ -22764,6 +22795,76 @@ class MidiTitleWindow(SelfUpdateMixin, PendingChangesMixin, CatalogActionsMixin,
         self._set_loaded_regular_pianodir_metadata(metadata)
         self.pendingGeneratePianodir = False
         return self.regularPianodirPopulated
+
+    def _regular_directory_records(self):
+        """Read the matching native directory before assigning playback positions."""
+        path = self.regularPianodirSourcePath
+        if not path or not self.regularHasPianodir:
+            return {}
+        try:
+            return eseq_directory_records(path, Path(path).read_bytes())
+        except (OSError, ValueError):
+            # The songs can still be opened. Save validates the original again
+            # before permitting an in-place update.
+            return {}
+
+    def _discover_regular_directory(self, paths):
+        if self.regularHasPianodir or not self.regularModeContextPath:
+            return
+        directories = {os.path.dirname(os.path.abspath(path)) for path in paths}
+        if directories != {os.path.abspath(self.regularModeContextPath)}:
+            return
+        try:
+            candidate = self._regular_pianodir_path()
+        except OSError:
+            return
+        if os.path.isfile(candidate):
+            self._load_regular_pianodir_from_path(candidate)
+
+    def _catalog_order_key(self, variant, position):
+        # Keep the effective playback position separate from the song bytes.
+        # Only a subsequent user reorder should cause song header writes.
+        if variant == ESEQ_VARIANT_CLAVINOVA:
+            return clavinova_music_order_key(position)
+        return build_eseq_order_key_from_path(f"{position:08d}.FIL")
+
+    def _load_regular_drop_directory(self, paths):
+        """One drop or a sequence of drops may select only part of an album."""
+        rows = self._regular_eseq_rows()
+        if not rows or not paths:
+            return
+        songs = [self._regular_row_source_path(row) for row in rows]
+        existing = [path for path in songs if path not in paths]
+        if (not set(existing).issubset(self.loadedRegularEseqPaths)
+                or any(os.path.dirname(path) != self.regularModeContextPath for path in songs)):
+            return
+        keys = [self._listed_file_order_key(path) for path in existing]
+        if keys != sorted(keys) or self.pendingRegularOrderKeyEdits:
+            return
+        self._discover_regular_directory(songs)
+        records = self._regular_directory_records()
+        if not records:
+            return
+        self.table.setSortingEnabled(False)
+        positions = {key: index for index, key in enumerate(records)}
+        songs.sort(key=lambda path: positions.get(dos_filename_key(os.path.basename(path)), len(records)))
+        matched = []
+        for slot, (row, path) in enumerate(zip(rows, songs), start=1):
+            self._move_table_row(self._find_regular_row_for_path(path), row)
+            info = self.listedFileInfo[path]
+            info["order_key"] = self._catalog_order_key(self.regularEseqVariant, slot)
+            record = records.get(dos_filename_key(os.path.basename(path)))
+            if record is None:
+                continue
+            matched.append(path)
+            if (self.regularEseqVariant == ESEQ_VARIANT_DISKLAVIER and path in paths
+                    and path not in self.pendingRegularConversions):
+                field = info["pianodir_title_bytes"] = record[0x30:0x50]
+                title = field.split(b"\0", 1)[0].decode("cp1252", errors="replace").rstrip(" ")
+                if title and path not in self.pendingEdits:
+                    info["title"] = title
+                    self.table.setItem(row, 4, self._make_title_item(title, title_mode="eseq"))
+        self.loadedRegularEseqPaths = tuple(sorted(matched, key=str.upper))
 
     def _restore_imported_catalog(self, path):
         """Commit an explicit import only after its file and row are ready."""
@@ -22981,6 +23082,7 @@ class MidiTitleWindow(SelfUpdateMixin, PendingChangesMixin, CatalogActionsMixin,
 
         self._refresh_regular_eseq_mode()
         if self.regularEseqMode:
+            self._load_regular_drop_directory(set(accepted_paths))
             self._refresh_regular_pianodir_row()
         else:
             self._apply_midi_mode_ui()
@@ -23049,60 +23151,25 @@ class MidiTitleWindow(SelfUpdateMixin, PendingChangesMixin, CatalogActionsMixin,
         }
         album_titles = {metadata.disk_title for metadata in folder_metadata.values() if metadata.disk_title}
         fallback_disk_title = next(iter(album_titles)) if len(album_titles) == 1 else ""
-        loaded_pianodir_metadata = PianodirMetadata()
-        music_dir_order_keys = {}
-        if any(os.path.basename(path).upper() == MUSICDIR_FILENAME for path in file_paths):
+        if any(is_musicdir_path(path) or is_clavinova_mda_file(path) for path in file_paths):
             self.regularEseqVariant = ESEQ_VARIANT_CLAVINOVA
-        else:
-            for path in file_paths:
-                try:
-                    if os.path.isfile(path) and is_clavinova_mda_file(path):
-                        self.regularEseqVariant = ESEQ_VARIANT_CLAVINOVA
-                        break
-                except OSError:
-                    continue
+        catalog_name = self._eseq_directory_filename(self.regularEseqVariant)
+        catalog = next((path for path in file_paths if os.path.basename(path).upper() == catalog_name), None)
+        if catalog:
+            self._load_regular_pianodir_from_path(catalog)
         for full_path in sorted(file_paths, key=lambda path: (os.path.basename(path).upper(), path.upper())):
-            basename_upper = os.path.basename(full_path).upper()
-            if basename_upper in {PIANODIR_FILENAME, MUSICDIR_FILENAME}:
-                if basename_upper == MUSICDIR_FILENAME:
-                    self.regularEseqVariant = ESEQ_VARIANT_CLAVINOVA
-                    try:
-                        music_dir_order_keys.update(read_music_dir_order_keys_from_file(full_path))
-                    except Exception:
-                        pass
-                self.regularHasPianodir = True
-                self.regularPianodirSourcePath = full_path
-                try:
-                    size = os.path.getsize(full_path)
-                    populated = (
-                        musicdir_is_populated(size)
-                        if basename_upper == MUSICDIR_FILENAME
-                        else pianodir_is_populated(size)
-                    )
-                    self.regularPianodirPopulated = self.regularPianodirPopulated or populated
-                except OSError:
-                    pass
-                try:
-                    loaded_pianodir_metadata = (
-                        PianodirMetadata()
-                        if basename_upper == MUSICDIR_FILENAME
-                        else read_pianodir_metadata_from_file(full_path)
-                    )
-                except Exception:
-                    loaded_pianodir_metadata = PianodirMetadata()
+            if is_eseq_directory_path(full_path):
                 continue
             try:
                 title, midi_type, title_mode, _, order_key = self._probe_regular_file(full_path)
             except Exception as exc:
                 probe_errors.append(f"{os.path.basename(full_path) or full_path}: {exc}")
                 continue
-            if title_mode == "eseq" and dos_filename_key(os.path.basename(full_path)) in music_dir_order_keys:
-                order_key = music_dir_order_keys[dos_filename_key(os.path.basename(full_path))]
             metadata = folder_metadata[os.path.dirname(os.path.abspath(full_path))]
             catalog_song = next((song for song in metadata.songs
                                  if song.filename.casefold() == os.path.basename(full_path).casefold()), None)
-            if (title_mode == "eseq" or (title_mode == "midi" and catalogs_enabled(self))) and catalog_song is not None and catalog_song.title:
-                title = catalog_song.title
+            if (title_mode == "eseq" or (title_mode == "midi" and catalogs_enabled(self))) and catalog_song is not None:
+                title = catalog_song.title or title
                 if title_mode == "eseq" and catalog_song.pianodir_title_bytes is not None:
                     pianodir_titles[full_path] = catalog_song.pianodir_title_bytes
             regular_specs.append(
@@ -23127,17 +23194,27 @@ class MidiTitleWindow(SelfUpdateMixin, PendingChangesMixin, CatalogActionsMixin,
             )
         )
 
-        self.regularEseqMode = self.regularHasPianodir or any(spec[4] == "eseq" for spec in regular_specs)
+        if self.loadedRegularEseqPaths and not catalog:
+            self._discover_regular_directory(self.loadedRegularEseqPaths)
+        loaded_pianodir_metadata = self.loadedRegularPianodirMetadata
+        self.regularEseqMode = self.regularHasPianodir or bool(self.loadedRegularEseqPaths)
         if self.regularEseqMode:
+            records = self._regular_directory_records()
+            positions = {key: index for index, key in enumerate(records)}
             regular_specs.sort(
                 key=lambda spec: (
                     0 if spec[4] == "eseq" else 1,
+                    positions.get(dos_filename_key(spec[1]), len(records)),
                     spec[5] if spec[4] == "eseq" else b"",
                     spec[1].upper(),
                     spec[0].upper(),
                 )
             )
-        if self.regularEseqMode:
+            if records:
+                regular_specs = [
+                    (*spec[:5], self._catalog_order_key(self.regularEseqVariant, slot)) if spec[4] == "eseq" else spec
+                    for slot, spec in enumerate(regular_specs, start=1)
+                ]
             self._apply_local_eseq_mode_ui()
         else:
             self._apply_midi_mode_ui()
@@ -23707,36 +23784,63 @@ class MidiTitleWindow(SelfUpdateMixin, PendingChangesMixin, CatalogActionsMixin,
             info = self.listedFileInfo.get(source, {})
         return None if info.get("title_edited") else info.get("pianodir_title_bytes")
 
-    def _build_regular_pianodir_entries(self, path_remap=None):
-        entries = []
-        path_remap = path_remap or {}
+    def _regular_directory_source_name(self, path):
+        return self.listedFileInfo[path].get("catalog_source_name", os.path.basename(path))
 
-        for row in self._regular_file_rows():
-            full_path_item = self.table.item(row, 1)
-            if full_path_item is None:
-                continue
-            full_path = full_path_item.text()
-            if self._listed_file_title_mode(full_path) != "eseq":
-                continue
+    def _check_regular_directory_update(self):
+        """Check even a catalog that appeared after the songs were imported."""
+        path = Path(self._regular_pianodir_path())
+        matches = [entry for entry in path.parent.iterdir() if entry.name.upper() == path.name.upper()]
+        if len(matches) > 1 or path.is_symlink():
+            raise ValueError(f"Cannot identify a unique album catalog for {path.name}.")
+        rows = self._regular_eseq_rows()
+        sources = [self._regular_row_source_path(row) for row in rows]
+        if any(Path(source).absolute().parent != path.parent for source in sources):
+            raise ValueError(f"Use Save As to put songs from different folders together with {path.name}.")
+        template = path.read_bytes() if matches else b""
+        records = eseq_directory_records(path, template) if template else {}
+        source_names = [self._regular_directory_source_name(source) for source in sources]
+        regular_directory_order(
+            path, records, source_names, [self._regular_row_output_filename(row) for row in rows],
+            retain_unlisted=True,
+        )
+        retained = records.keys() - {dos_filename_key(name) for name in source_names}
+        if retained:
+            siblings = {dos_filename_key(entry.name) for entry in path.parent.iterdir() if entry.is_file()}
+            missing = retained - siblings
+            if missing:
+                raise ValueError(f"{path.name} lists missing songs: {', '.join(sorted(missing))}. "
+                                 "Use Save As to export only the listed songs.")
 
-            local_path = path_remap.get(full_path, full_path)
-            if not local_path or not os.path.isfile(local_path):
-                continue
-
-            display_title = self._row_raw_title(row)
-            entries.append(
-                PianodirTrackEntry(
-                    image_path=os.path.basename(local_path),
-                    local_path=local_path,
-                    title=display_title,
-                    catalog_title_bytes=self._pianodir_catalog_title_for_source(full_path),
-                )
-            )
-
-        return entries
+    def _regular_directory_payload(self, entries, sources, *, original=None):
+        """Exports describe just the staged songs. Save merges the on-disk album."""
+        name = self._eseq_directory_filename(self.regularEseqVariant)
+        template = original
+        if not template:
+            source = self._existing_regular_pianodir_path()
+            template = Path(source).read_bytes() if source else b""
+        metadata = self._regular_pianodir_metadata_for_save()
+        if template and not self._regular_pianodir_metadata_changed():
+            metadata = None
+        return build_regular_eseq_directory(
+            name, entries, [self._regular_directory_source_name(path) for path in sources],
+            template=template, retain_unlisted=bool(original), metadata=metadata,
+        )
 
     def _write_regular_pianodir(self, *, base_dir=None, path_remap=None):
-        entries = self._build_regular_pianodir_entries(path_remap=path_remap)
+        entries, sources = [], []
+        for row in self._regular_eseq_rows():
+            source = self._regular_row_source_path(row)
+            if path_remap is not None and source not in path_remap:
+                continue
+            local_path = path_remap[source] if path_remap is not None else source
+            if not os.path.isfile(local_path):
+                raise FileNotFoundError(local_path)
+            sources.append(source)
+            entries.append(PianodirTrackEntry(
+                os.path.basename(local_path), local_path, self._row_raw_title(row),
+                catalog_title_bytes=self._pianodir_catalog_title_for_source(source),
+            ))
         if not entries:
             raise FloppyImageError(
                 f"No E-SEQ files were available to build {self._eseq_directory_filename(self.regularEseqVariant)}."
@@ -23744,11 +23848,18 @@ class MidiTitleWindow(SelfUpdateMixin, PendingChangesMixin, CatalogActionsMixin,
 
         output_path = self._regular_pianodir_path(base_dir=base_dir)
         os.makedirs(os.path.dirname(output_path), exist_ok=True)
-        if self.regularEseqVariant == ESEQ_VARIANT_CLAVINOVA:
-            payload = build_music_dir_bytes(entries)
-        else:
-            payload = build_pianodir_bytes(entries, metadata=self._regular_pianodir_metadata_for_save())
-        atomic_write_bytes(output_path, payload)
+        original = None
+        if base_dir is None:
+            original = Path(output_path).read_bytes() if os.path.isfile(output_path) else b""
+        payload = self._regular_directory_payload(entries, sources, original=original)
+
+        def check_original(path):
+            if original is not None and Path(path).read_bytes() != original:
+                raise OSError(f"{output_path} changed while saving. The new catalog was kept.")
+
+        replace = base_dir is not None or os.path.isfile(output_path)
+        atomic_write_bytes(output_path, payload, replace_existing=replace,
+                           before_replace=check_original if replace and original is not None else None)
         return output_path
 
     def _export_image_session_files_to_folder(
@@ -24044,20 +24155,14 @@ class MidiTitleWindow(SelfUpdateMixin, PendingChangesMixin, CatalogActionsMixin,
                 output_path_map[full_path] = dest_path
             QApplication.processEvents()
 
-        if not errors and self.is_local_eseq_mode() and self._should_generate_pianodir(for_export=True):
+        if (not errors and self.is_local_eseq_mode() and not MidiTitleWindow._preparation_uses_file_output(self)
+                and (self._should_generate_pianodir(for_export=True) or self.regularHasPianodir)):
             if progress_callback is not None:
                 progress_callback(row_count, total_steps, self._lt("Generating {filename}...", filename=self._eseq_directory_filename(self.regularEseqVariant)))
             try:
                 output_paths.append(self._write_regular_pianodir(base_dir=export_dir, path_remap=output_path_map))
             except Exception as exc:
                 errors.append(f"Could not write {self._eseq_directory_filename(self.regularEseqVariant)}: {exc}")
-        elif (not errors and self.is_local_eseq_mode() and self.regularHasPianodir
-              and not MidiTitleWindow._preparation_uses_file_output(self)):
-            existing_pianodir = self._existing_regular_pianodir_path()
-            if existing_pianodir and os.path.isfile(existing_pianodir):
-                copied_pianodir = os.path.join(export_dir, self._eseq_directory_filename(self.regularEseqVariant))
-                shutil.copy2(existing_pianodir, copied_pianodir)
-                output_paths.append(copied_pianodir)
 
         if not errors:
             try:
@@ -27942,7 +28047,7 @@ class MidiTitleWindow(SelfUpdateMixin, PendingChangesMixin, CatalogActionsMixin,
         self.imageEseqVariant = ESEQ_VARIANT_DISKLAVIER
         self.imageTitlesLikelyCentered = False
         loaded_pianodir_metadata = PianodirMetadata()
-        image_order_overrides = {}
+        catalog_positions = {}
         pianodir_songs_by_directory = {}
 
         musicdir_entries = [entry for entry in entries if is_musicdir_path(entry.path)]
@@ -27957,7 +28062,8 @@ class MidiTitleWindow(SelfUpdateMixin, PendingChangesMixin, CatalogActionsMixin,
                 try:
                     local_path = self.image_session.extract_file(entry.path)
                     directory = os.path.dirname(entry.path).replace("\\", "/").casefold()
-                    image_order_overrides[directory] = read_music_dir_order_keys_from_file(local_path)
+                    records = eseq_directory_records(entry.path, Path(local_path).read_bytes())
+                    catalog_positions[directory] = {key: index for index, key in enumerate(records)}
                 except Exception:
                     pass
         if pianodir_entries:
@@ -27967,13 +28073,16 @@ class MidiTitleWindow(SelfUpdateMixin, PendingChangesMixin, CatalogActionsMixin,
             for entry in pianodir_entries:
                 try:
                     local_path = self.image_session.extract_file(entry.path)
-                    source_metadata = yamaha_metadata_from_pianodir_bytes(Path(local_path).read_bytes())
+                    payload = Path(local_path).read_bytes()
+                    source_metadata = yamaha_metadata_from_pianodir_bytes(payload)
                     if not pianodir_songs_by_directory:
                         loaded_pianodir_metadata = read_pianodir_metadata_from_file(local_path)
                     directory = os.path.dirname(entry.path).replace("\\", "/").casefold()
                     pianodir_songs_by_directory[directory] = {
                         song.filename.casefold(): song for song in source_metadata.songs
                     }
+                    records = eseq_directory_records(entry.path, payload)
+                    catalog_positions[directory] = {key: index for index, key in enumerate(records)}
                 except Exception:
                     pass
 
@@ -27986,6 +28095,7 @@ class MidiTitleWindow(SelfUpdateMixin, PendingChangesMixin, CatalogActionsMixin,
             midi_type = self._kind_for_image_file(entry.path)
             title = ""
             order_key = b""
+            directory = os.path.dirname(entry.path).replace("\\", "/").casefold()
             try:
                 local_path = self.image_session.extract_file(entry.path)
                 is_midi, title, midi_type, _, order_key = self._probe_image_file(
@@ -27993,7 +28103,6 @@ class MidiTitleWindow(SelfUpdateMixin, PendingChangesMixin, CatalogActionsMixin,
                     entry.size,
                     local_path,
                 )
-                directory = os.path.dirname(entry.path).replace("\\", "/").casefold()
                 catalog_song = catalogs_by_directory.get(directory, {}).get(entry.name.casefold())
                 if is_midi and catalog_song is not None and catalog_song.title:
                     title = catalog_song.title
@@ -28008,7 +28117,6 @@ class MidiTitleWindow(SelfUpdateMixin, PendingChangesMixin, CatalogActionsMixin,
                     info["title"] = title
                     if pianodir_song.title:
                         info["pianodir_title_bytes"] = pianodir_song.pianodir_title_bytes
-                order_key = image_order_overrides.get(directory, {}).get(dos_filename_key(entry.name), order_key)
             except Exception:
                 self._set_image_file_info(
                     entry.path,
@@ -28023,6 +28131,7 @@ class MidiTitleWindow(SelfUpdateMixin, PendingChangesMixin, CatalogActionsMixin,
             row_specs.append(
                 {
                     "image_path": entry.path,
+                    "directory": directory,
                     "filename": entry.name,
                     "size": entry.size,
                     "title": title,
@@ -28054,31 +28163,27 @@ class MidiTitleWindow(SelfUpdateMixin, PendingChangesMixin, CatalogActionsMixin,
         ):
             self.imageEseqVariant = ESEQ_VARIANT_CLAVINOVA
 
-        image_has_eseq_titles = self.imageHasPianodir or any(spec.get("title_mode") == "eseq" for spec in row_specs)
-        image_has_smart_pianosoft_titles = any(
-            spec.get("smart_pianosoft_track", 0) > 0
-            for spec in row_specs
-        )
-        if image_has_smart_pianosoft_titles:
-            row_specs.sort(
-                key=lambda spec: (
-                    0 if spec.get("smart_pianosoft_track", 0) > 0 else 1,
-                    spec.get("smart_pianosoft_track", 0),
-                    spec["filename"].upper(),
-                )
-            )
-        elif image_has_eseq_titles:
-            row_specs.sort(
-                key=lambda spec: (
-                    0 if spec.get("title_mode") == "eseq" else 1,
-                    spec.get("order_key", b"") if spec.get("title_mode") == "eseq" else b"",
-                    spec["filename"].upper(),
-                )
-            )
-        else:
-            row_specs.sort(key=lambda spec: spec["filename"].upper())
+        def playback_order(spec):
+            filename = spec["filename"]
+            if spec["smart_pianosoft_track"]:
+                return (0, spec["smart_pianosoft_track"], filename.upper())
+            if spec["title_mode"] == "eseq":
+                positions = catalog_positions.get(spec["directory"], {})
+                slot = positions.get(dos_filename_key(filename), len(positions))
+                return (1, spec["directory"], slot, spec["order_key"], filename.upper())
+            return (2, filename.upper())
+
+        row_specs.sort(key=playback_order)
+        slots = {}
         for spec in row_specs:
             self._pulse_disk_read_result()
+            directory = spec["directory"]
+            if spec["title_mode"] == "eseq" and catalog_positions.get(directory):
+                # Catalog order can disagree with embedded keys, even when all
+                # keys are identical. Use the loaded position as the baseline.
+                slots[directory] = slots.get(directory, 0) + 1
+                spec["order_key"] = self._catalog_order_key(self.imageEseqVariant, slots[directory])
+                self.imageFileInfo[spec["image_path"]]["order_key"] = spec["order_key"]
             self.add_image_table_row(
                 spec["image_path"],
                 spec["filename"],
@@ -28661,6 +28766,11 @@ class MidiTitleWindow(SelfUpdateMixin, PendingChangesMixin, CatalogActionsMixin,
     def _apply_path_remap(self, old_to_new):
         if not old_to_new:
             return
+        # A later catalog write may fail and be retried after the actual rename.
+        for path in old_to_new:
+            info = self.listedFileInfo.get(path)
+            if info and info.get("title_mode") == "eseq":
+                info.setdefault("catalog_source_name", os.path.basename(path))
         self.pendingEdits = {
             old_to_new.get(path, path): title
             for path, title in self.pendingEdits.items()
@@ -29240,6 +29350,7 @@ class MidiTitleWindow(SelfUpdateMixin, PendingChangesMixin, CatalogActionsMixin,
         return piano_checkbox.isChecked()
 
     @staged_batch
+    @without_table_sorting
     def convert_all_to_type0(self):
         if not self.choose_button.isEnabled() and show_busy_operation(self):
             return
@@ -29310,10 +29421,10 @@ class MidiTitleWindow(SelfUpdateMixin, PendingChangesMixin, CatalogActionsMixin,
 
             target_filename = self._regular_row_output_filename(row)
             output_temp_path = os.path.join(scratch_dir, f"{uuid.uuid4().hex}_{target_filename}")
-            source_material_path = self._regular_source_material_path(full_path)
             overlap_report = {}
             try:
                 source_sha256 = self._regular_conversion_source_digest(full_path)
+                source_material_path = self._regular_midi_utility_source_material_path(full_path, scratch_dir)
                 changed = convert_midi_file_to_type0_path(
                     source_material_path,
                     output_temp_path,
@@ -29391,6 +29502,7 @@ class MidiTitleWindow(SelfUpdateMixin, PendingChangesMixin, CatalogActionsMixin,
         return self._regular_midi_utility_source_material_path(full_path, scratch_dir)
 
     @manual_midi_batch
+    @without_table_sorting
     def _merge_channels_in_regular_rows(self, rows):
         progress_dialog = QProgressDialog(
             "Merging MIDI channels...",
@@ -29485,6 +29597,7 @@ class MidiTitleWindow(SelfUpdateMixin, PendingChangesMixin, CatalogActionsMixin,
             )
 
     @manual_midi_batch
+    @without_table_sorting
     def _apply_pedal_compatibility_to_regular_rows(self, rows, options):
         softening_requested = bool(options.get("soften_sustain_pedal"))
         progressDialog = QProgressDialog(
@@ -29599,6 +29712,7 @@ class MidiTitleWindow(SelfUpdateMixin, PendingChangesMixin, CatalogActionsMixin,
         return self._image_midi_utility_source_material_path(source_path)
 
     @manual_midi_batch
+    @without_table_sorting
     def _merge_channels_in_image_rows(self, rows):
         if self.image_session is None:
             QMessageBox.information(
@@ -29706,6 +29820,7 @@ class MidiTitleWindow(SelfUpdateMixin, PendingChangesMixin, CatalogActionsMixin,
             )
 
     @manual_midi_batch
+    @without_table_sorting
     def _apply_pedal_compatibility_to_image_rows(self, rows, options):
         if self.image_session is None:
             QMessageBox.information(
@@ -29810,6 +29925,7 @@ class MidiTitleWindow(SelfUpdateMixin, PendingChangesMixin, CatalogActionsMixin,
             )
 
     @manual_midi_batch
+    @without_table_sorting
     def _strip_xf_from_regular_rows(self, rows):
         progress_dialog = QProgressDialog(
             "Stripping Yamaha XF data...",
@@ -29896,6 +30012,7 @@ class MidiTitleWindow(SelfUpdateMixin, PendingChangesMixin, CatalogActionsMixin,
             )
 
     @manual_midi_batch
+    @without_table_sorting
     def _strip_xf_from_image_rows(self, rows):
         if self.image_session is None:
             QMessageBox.information(
@@ -30413,6 +30530,7 @@ class MidiTitleWindow(SelfUpdateMixin, PendingChangesMixin, CatalogActionsMixin,
         finally:
             self._floppy_read_conversion_active = False
 
+    @without_table_sorting
     def _convert_loaded_floppy_to_midi_after_read_impl(self):
         if not self.pendingFloppyReadConvertToMidi:
             return
@@ -30610,6 +30728,7 @@ class MidiTitleWindow(SelfUpdateMixin, PendingChangesMixin, CatalogActionsMixin,
         directory = output_dir or os.path.dirname(full_path)
         return os.path.join(directory, self._converted_regular_filename_for_kind(full_path, target_kind))
 
+    @without_table_sorting
     def _apply_regular_row_pending_conversion(
         self,
         row,
@@ -30684,6 +30803,7 @@ class MidiTitleWindow(SelfUpdateMixin, PendingChangesMixin, CatalogActionsMixin,
         self._update_compat_indicator(row, raw_title)
         self._update_midi_type_indicator(row, midi_type)
 
+    @_preserve_conversion_order
     def _convert_all_regular_rows(self, source_kind, target_kind, *, confirm=True):
         if self.is_image_mode():
             return False
@@ -30904,6 +31024,7 @@ class MidiTitleWindow(SelfUpdateMixin, PendingChangesMixin, CatalogActionsMixin,
             )
         return True
 
+    @_preserve_conversion_order
     def _convert_all_image_rows(self, source_kind, target_kind, *, confirm=True):
         reason = MidiTitleWindow._preparation_conversion_restriction(self, target_kind)
         if reason:
@@ -34787,6 +34908,7 @@ class MidiTitleWindow(SelfUpdateMixin, PendingChangesMixin, CatalogActionsMixin,
         export_rows = MidiTitleWindow._regular_export_rows(self)
         row_count = len(export_rows)
         file_specs = []
+        track_sources = []
         catalog_path_map = {}
         used_names = set()
         regular_order_key_edits = self._regular_eseq_order_key_edits() if self.is_local_eseq_mode() else {}
@@ -34832,6 +34954,8 @@ class MidiTitleWindow(SelfUpdateMixin, PendingChangesMixin, CatalogActionsMixin,
             if error_msg:
                 raise FloppyImageError(error_msg)
 
+            if self._listed_file_title_mode(full_path) == "eseq":
+                track_sources.append(full_path)
             file_specs.append(
                 {
                     "host_path": staged_path,
@@ -34843,7 +34967,8 @@ class MidiTitleWindow(SelfUpdateMixin, PendingChangesMixin, CatalogActionsMixin,
                 }
             )
 
-        if self.is_local_eseq_mode() and self._should_generate_pianodir(for_export=True):
+        if (self.is_local_eseq_mode() and not MidiTitleWindow._preparation_uses_file_output(self)
+                and (self._should_generate_pianodir(for_export=True) or self.regularHasPianodir)):
             track_entries = [
                 PianodirTrackEntry(
                     image_path=spec["image_path"],
@@ -34856,47 +34981,16 @@ class MidiTitleWindow(SelfUpdateMixin, PendingChangesMixin, CatalogActionsMixin,
             ]
             if track_entries:
                 if allow_split:
-                    # A native catalog describes at most one disk. Use a
-                    # bounded template to retain metadata and playback order;
-                    # the packer builds each disk's catalog from its songs.
+                    # The packer creates a separate catalog for each disk.
                     track_entries = track_entries[:self._active_eseq_file_limit()]
                 directory_name = self._eseq_directory_filename(self.regularEseqVariant)
                 generated_path = os.path.join(temp_dir, directory_name)
-                with open(generated_path, "wb") as handle:
-                    if self.regularEseqVariant == ESEQ_VARIANT_CLAVINOVA:
-                        handle.write(build_music_dir_bytes(track_entries))
-                    else:
-                        handle.write(
-                            build_pianodir_bytes(
-                                track_entries,
-                                metadata=self._regular_pianodir_metadata_for_save(),
-                            )
-                        )
-                file_specs.append(
-                    {
-                        "host_path": generated_path,
-                        "image_path": directory_name,
-                        "display_name": directory_name,
-                        "title": "",
-                        "title_mode": "",
-                    }
-                )
-        elif (self.is_local_eseq_mode() and self.regularHasPianodir
-              and not MidiTitleWindow._preparation_uses_file_output(self)):
-            existing_pianodir = self._existing_regular_pianodir_path()
-            if existing_pianodir and os.path.isfile(existing_pianodir):
-                directory_name = self._eseq_directory_filename(self.regularEseqVariant)
-                staged_pianodir = os.path.join(temp_dir, directory_name)
-                shutil.copy2(existing_pianodir, staged_pianodir)
-                file_specs.append(
-                    {
-                        "host_path": staged_pianodir,
-                        "image_path": directory_name,
-                        "display_name": directory_name,
-                        "title": "",
-                        "title_mode": "",
-                    }
-                )
+                payload = self._regular_directory_payload(track_entries, track_sources[:len(track_entries)])
+                atomic_write_bytes(generated_path, payload, replace_existing=False)
+                file_specs.append({
+                    "host_path": generated_path, "image_path": directory_name,
+                    "display_name": directory_name, "title": "", "title_mode": "",
+                })
 
         image_catalog_records = {}
         for path in write_catalog_payloads(regular_catalog_payloads(
@@ -35323,6 +35417,8 @@ class MidiTitleWindow(SelfUpdateMixin, PendingChangesMixin, CatalogActionsMixin,
             return
         try:
             yamaha_payloads = regular_catalog_payloads(self, retain_unlisted=True)
+            if should_write_local_pianodir:
+                self._check_regular_directory_update()
             self._validate_regular_save_destinations(
                 file_updates, yamaha_payloads, pianodir=should_write_local_pianodir,
                 tags=should_write_tag_sidecars, summary=should_write_metadata_summary,
@@ -35451,6 +35547,8 @@ class MidiTitleWindow(SelfUpdateMixin, PendingChangesMixin, CatalogActionsMixin,
                 self.regularPianodirPopulated = True
                 self.loadedRegularPianodirMetadata = self._current_regular_pianodir_metadata()
                 self.loadedRegularEseqPaths = self._current_regular_eseq_paths()
+                for path in self.loadedRegularEseqPaths:
+                    self.listedFileInfo[path].pop("catalog_source_name", None)
                 self.pendingGeneratePianodir = False
                 self._refresh_regular_pianodir_row()
             except Exception as exc:
@@ -35659,7 +35757,7 @@ class MidiTitleWindow(SelfUpdateMixin, PendingChangesMixin, CatalogActionsMixin,
         if self.is_local_eseq_mode() and not MidiTitleWindow._preparation_uses_file_output(self) and (
             self._should_generate_pianodir(for_export=True) or self.regularHasPianodir
         ):
-            paths.append(os.path.join(export_dir, self._eseq_directory_filename(self.regularEseqVariant)))
+            paths.append(self._regular_pianodir_path(base_dir=export_dir))
         paths.extend(catalog_output_path(export_dir, name) for name in sorted(catalog_names))
         if self._metadata_summary_enabled():
             paths.append(self._metadata_summary_path_for_directory(export_dir))
@@ -35696,16 +35794,28 @@ class MidiTitleWindow(SelfUpdateMixin, PendingChangesMixin, CatalogActionsMixin,
                     return
                 prepared = [
                     (str(path), catalog_output_path(export_dir, path.name)
-                     if catalogs_enabled(self) and path.name.upper() in {"PSONG.MNG", "PDISK.MNG"}
+                     if is_eseq_directory_path(path.name) or (
+                         catalogs_enabled(self) and path.name.upper() in {"PSONG.MNG", "PDISK.MNG"})
                      else os.path.join(export_dir, str(path.relative_to(staging_dir))))
                     for path in sorted(Path(staging_dir).rglob("*")) if path.is_file()
                 ]
                 expected_hashes = {}
-                for _source, destination in prepared:
+                catalog_changes = []
+                for source, destination in prepared:
                     if os.path.lexists(destination):
                         if os.path.islink(destination) or not os.path.isfile(destination):
                             raise FloppyImageError(f"Destination is not a regular file: {destination}")
-                        expected_hashes[destination] = hashlib.sha256(Path(destination).read_bytes()).hexdigest()
+                        previous = Path(destination).read_bytes()
+                        expected_hashes[destination] = hashlib.sha256(previous).hexdigest()
+                        if previous and is_eseq_directory_path(destination):
+                            old = eseq_directory_records(destination, previous)
+                            new = eseq_directory_records(destination, Path(source).read_bytes())
+                            removed = [name for name in old if name not in new]
+                            if removed:
+                                catalog_changes.append(self._lt(
+                                    "{filename} will no longer list these songs",
+                                    filename=os.path.basename(destination),
+                                ) + "\n" + ", ".join(removed))
                     else:
                         expected_hashes[destination] = None
                 existing = [path for path, digest in expected_hashes.items() if digest is not None]
@@ -35713,6 +35823,7 @@ class MidiTitleWindow(SelfUpdateMixin, PendingChangesMixin, CatalogActionsMixin,
                     lines = [os.path.relpath(path, export_dir) for path in existing[:12]]
                     if len(existing) > 12:
                         lines.append(self._t("error.more_count", count=len(existing) - 12))
+                    lines.extend("\n" + change for change in catalog_changes)
                     answer = QMessageBox.question(
                         self, self._t("save_as.overwrite.title"),
                         self._t("save_as.overwrite.prompt", count=len(existing), folder=export_dir,

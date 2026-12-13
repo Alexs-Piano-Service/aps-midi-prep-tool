@@ -17,6 +17,7 @@ from typing import BinaryIO
 import zipfile
 
 from .paths import is_link
+from ..smart_pianosoft import parse_smart_pianosoft_song_catalog
 from ..yamaha_catalogs import yamaha_metadata_from_pianodir_bytes
 
 _TEXT_LIMIT = 1024 * 1024
@@ -167,6 +168,22 @@ def read_music_title(path: Path) -> str | None:
 
 
 def _management_tracks(data: bytes) -> dict[str, dict]:
+    try:
+        songs = parse_smart_pianosoft_song_catalog(data)
+    except ValueError:
+        return _legacy_management_tracks(data)
+
+    result = {}
+    for song in songs:
+        metadata = {"track_number": song.track_number, "metadata_source": "PSONG.MNG"}
+        if song.title.strip():
+            metadata["title"] = song.title
+        result[song.filename.casefold()] = metadata
+    return result
+
+
+def _legacy_management_tracks(data: bytes) -> dict[str, dict]:
+    """Read older four-line headers with records shorter than 0xB0 bytes."""
     lines = data.splitlines()
     if len(lines) < 4 or lines[0][:11] != b"PSONG   MNG":
         return {}

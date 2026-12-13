@@ -10,6 +10,19 @@ def _translations(*values):
 
 
 CATALOG_INSPECTION_TRANSLATIONS = {
+    "{filename} will no longer list these songs": _translations(
+        "Estas canciones dejarán de figurar en {filename}",
+        "Ces morceaux ne figureront plus dans {filename}",
+        "Diese Titel werden nicht mehr in {filename} aufgeführt",
+        "Questi brani non saranno più elencati in {filename}",
+        "Estas músicas deixarão de aparecer em {filename}",
+        "Следните песни вече няма да присъстват в {filename}",
+        "Deze nummers staan straks niet meer in {filename}",
+        "Te utwory nie będą już wymienione w pliku {filename}",
+        "次の曲は {filename} に表示されなくなります",
+        "다음 곡은 더 이상 {filename}에 표시되지 않습니다",
+        "以下曲目将不再列于 {filename} 中",
+    ),
     "Remove Yamaha Catalogs?": _translations(
         "¿Eliminar los catálogos Yamaha?",
         "Supprimer les catalogues Yamaha ?",

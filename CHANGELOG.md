@@ -34,6 +34,19 @@ with release sections grouped by version and date.
 
 ### Fixed
 
+- Fix Windows disk-image extraction when the fallback reader mistakes a
+  temporary folder's drive letter for a floppy drive.
+- Keep the album title, playback order and unlisted songs when saving a
+  selection from a Disklavier or Clavinova folder. Reuse the catalog's
+  existing filename, including lowercase names on Linux.
+- Check PIANODIR.FIL and MUSIC.DIR against the final song names and playback
+  order on export. Account for automatic DOS naming and manual renames.
+- Use native catalog order when opening folders and images. Keep each song's
+  title and performance together during sorted batch conversions, and keep
+  pending title edits when converting to MIDI Type 0.
+- Read both current and older Yamaha PSONG.MNG records for Mark IV preparation.
+  Skip readable CD tracks that cannot fit the Smart PianoSoft references
+  during automatic matching.
 - Check generated catalogs, summaries and tag filenames before saving
   songs in place. Back up existing tags and summaries when backups are
   enabled, and report duplicate tag destinations before writing files.
@@ -42,7 +55,8 @@ with release sections grouped by version and date.
   reject duplicate DOS paths during file-level saves.
 - Include songs in ordinary SYSTEM~1 folders in disk listings. Compare all
   FAT12 files during IMG and HFE verification, including hidden files.
-  Restore and verify DOS flags and modification times on Linux rollback.
+  Restore and verify DOS flags and modification times on Linux rollback,
+  even when a failed rename leaves the original name and song bytes intact.
 - Preserve overlapping PianoDisc notes on the same or different channels.
   Report damaged SysEx per song and check each converted MIDI file.
 - Refresh the FIL note-channel mask after changing channel routing in

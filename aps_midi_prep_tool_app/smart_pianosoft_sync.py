@@ -30,6 +30,10 @@ class FingerprintMismatch(SynchronizationError):
     """A completed comparison found no matching audio fingerprint."""
 
 
+class TrackTooShort(SynchronizationError):
+    """A readable recording cannot contain both reference windows."""
+
+
 @dataclass(frozen=True)
 class Alignment:
     offset_seconds: float
@@ -186,11 +190,29 @@ def synchronize(metadata, audio_path, cancel=None, progress=None):
         with wave.open(str(Path(audio_path)), "rb") as audio:
             if (audio.getnchannels(), audio.getsampwidth(), audio.getframerate(), audio.getcomptype()) != (2, 2, SAMPLE_RATE, "NONE"):
                 raise SynchronizationError("Synchronization needs stereo, 16-bit, 44.1 kHz PCM WAV audio.")
-            head_time, head_score = _match(audio, metadata.head, 4.0, cancel)
+            head_radius = 4.0
+            tail_radius = max(0.25, min(6.0, metadata.tail.reference_seconds * (
+                0.025 if metadata.tail.flags & 15 else 0.007
+            )))
+            # A match needs 256 envelope samples within each search window.
+            # Allow pre-track silence and the full offset tolerance, including
+            # a last sample on the final decimation boundary.
+            frames = audio.getnframes()
+            if not frames:
+                raise SynchronizationError("The audio file is truncated.")
+            latest_start = ((frames - 1) // DECIMATION - (FINGERPRINT_SIZE - 1)) * _STEP
+            earliest_required = max(metadata.head.reference_seconds - head_radius,
+                                    metadata.tail.reference_seconds - tail_radius)
+            if earliest_required > latest_start:
+                # A WAV header alone cannot rule out an unreadable candidate.
+                audio.setpos(frames - 1)
+                if len(audio.readframes(1)) != 4:
+                    raise SynchronizationError("The audio file is truncated.")
+                raise TrackTooShort("The CD reference falls outside this audio track.")
+            head_time, head_score = _match(audio, metadata.head, head_radius, cancel)
             if progress:
                 progress(0.5)
-            radius = min(6.0, metadata.tail.reference_seconds * (0.025 if metadata.tail.flags & 15 else 0.007))
-            tail_time, tail_score = _match(audio, metadata.tail, max(radius, 0.25), cancel)
+            tail_time, tail_score = _match(audio, metadata.tail, tail_radius, cancel)
     except (OSError, EOFError, wave.Error) as exc:
         raise SynchronizationError(f"Could not read CD audio: {exc}") from exc
     scale = (tail_time - head_time) / span

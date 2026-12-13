@@ -78,6 +78,29 @@ def test_mcopy_extraction_fallback_reads_brackets_literally(tmp_path, monkeypatc
         session.cleanup()
 
 
+@pytest.mark.parametrize("destination", ["Recovered song.mid", "Café.mid"])
+def test_mcopy_fallback_to_host_path_with_or_without_staging(tmp_path, monkeypatch, destination):
+    payload = _song("Recovered", 70)
+    source = _make_image(tmp_path, {"SONG.MID": payload})
+    session = image.FloppyImageSession.load(source)
+    output = tmp_path / "Output [12]" / destination
+    output.parent.mkdir()
+    staging = tmp_path / "staging"
+    staging.mkdir()
+    monkeypatch.setattr(image.tempfile, "tempdir", str(staging))
+
+    def require_mcopy(*args):
+        raise image.FloppyImageError("Use the mtools reader")
+
+    try:
+        monkeypatch.setattr(image, "_read_fat12_file_bytes", require_mcopy)
+        session._extract_from_image(session.working_img_path, "SONG.MID", output)
+        assert output.read_bytes() == payload
+        assert not list(staging.iterdir())
+    finally:
+        session.cleanup()
+
+
 def test_ambiguous_short_alias_stops_before_deletion(tmp_path, monkeypatch):
     name = "Song [12].mid"
     source = _make_image(tmp_path, {name: _song("First", 60), "OTHER.MID": _song("Second", 61)})

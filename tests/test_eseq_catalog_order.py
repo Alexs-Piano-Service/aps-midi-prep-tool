@@ -9,7 +9,8 @@ from aps_midi_prep_tool_app.eseq_converter import (
     ESEQ_CONTAINER_CLAVINOVA_MDA, convert_midi_bytes_to_eseq_bytes,
 )
 from aps_midi_prep_tool_app.eseq_pianodir import (
-    build_pianodir_bytes, parse_music_dir, read_eseq_order_key_from_file,
+    PianodirTrackEntry, build_music_dir_bytes, build_pianodir_bytes, parse_music_dir,
+    read_eseq_order_key_from_file,
 )
 from test_eseq_output_filtering import window, _load, _catalog_tracks
 from test_save_as_overwrite import _song
@@ -103,7 +104,8 @@ def test_catalog_and_header_order_follow_visible_rows(window, tmp_path, monkeypa
 
 
 @pytest.mark.parametrize("reorder", [False, True])
-def test_clavinova_catalog_uses_visible_order_with_different_embedded_keys(window, tmp_path, reorder):
+@pytest.mark.parametrize("with_catalog", [False, True])
+def test_clavinova_catalog_uses_visible_order_with_different_embedded_keys(window, tmp_path, reorder, with_catalog):
     names = [name.replace(".FIL", ".MDA") for name, _ in SONGS]
     songs = {
         name: convert_midi_bytes_to_eseq_bytes(
@@ -112,8 +114,22 @@ def test_clavinova_catalog_uses_visible_order_with_different_embedded_keys(windo
         )
         for index, (name, (_, title)) in enumerate(zip(names, SONGS))
     }
+    expected = sorted(names)
+    if with_catalog:
+        tracks = []
+        for name in names:
+            path = tmp_path / name
+            path.write_bytes(songs[name])
+            tracks.append(PianodirTrackEntry(name, str(path), ""))
+        catalog = bytearray(build_music_dir_bytes(tracks))
+        catalog[0x60:0x60 + len(names)] = bytes(reversed(range(len(names))))
+        songs["MUSIC.DIR"] = bytes(catalog)
+        expected = list(reversed(names))
     _load(window, tmp_path, songs, "image_to_image")
-    expected = names if reorder else sorted(names)
+    assert _visible_paths(window) == expected
+    assert not window._eseq_order_changed()
+    if reorder:
+        expected = names
     for index, name in enumerate(expected):
         rows = window._image_eseq_rows()
         source = next(row for row in rows if window.table.item(row, 1).text() == name)
