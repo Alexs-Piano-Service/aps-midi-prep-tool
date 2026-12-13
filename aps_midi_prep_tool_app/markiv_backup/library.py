@@ -116,27 +116,31 @@ def _directory_destinations(root: Path, relatives, used: set[str], cancel) -> di
 
 
 def _walk(root: Path, warnings: list[str], cancel, *, error_sources=None):
-    def report(message, path):
+    def report(message, path: Path):
         warnings.append(message)
         if error_sources is not None:
-            error_sources[message] = Path(path).relative_to(root).as_posix()
+            error_sources[message] = path.relative_to(root).as_posix()
 
-    def relevant(path):
-        rel = Path(path).relative_to(root)
+    def relevant(path: Path):
+        rel = path.relative_to(root)
         # System symlinks and inaccessible program directories aren't music.
         return (rel.parts[0] not in {'local', 'tgm4', 'firm', 'postgres', 'lost+found'}
                 or rel.suffix.lower() in MUSIC_EXTENSIONS
                 or rel.parts[:3] == ('local', 'pgsql', 'data'))
+
     def on_error(error):
-        if relevant(error.filename):
-            report(f'Could not scan {error.filename}: {error.strerror}', error.filename)
+        path = Path(error.filename)
+        if relevant(path):
+            report(f'Could not scan {path.as_posix()}: {error.strerror}', path)
+
     for folder, dirs, files in os.walk(root, followlinks=False, onerror=on_error):
         check_cancel(cancel)
         dirs.sort()
         for name in dirs[:]:
-            if is_link(Path(folder) / name):
-                if relevant(Path(folder, name)):
-                    report(f'Skipped symbolic link: {Path(folder, name).relative_to(root)}', Path(folder, name))
+            path = Path(folder) / name
+            if is_link(path):
+                if relevant(path):
+                    report(f'Skipped symbolic link: {path.relative_to(root).as_posix()}', path)
                 dirs.remove(name)
         for name in sorted(files):
             p = Path(folder) / name
@@ -144,11 +148,11 @@ def _walk(root: Path, warnings: list[str], cancel, *, error_sources=None):
                 st = p.lstat()
                 if not stat.S_ISREG(st.st_mode):
                     if relevant(p) and (p.suffix.lower() in MUSIC_EXTENSIONS or p.relative_to(root).parts[0] == 'songs'):
-                        report(f'Skipped non-regular file: {p.relative_to(root)}', p)
+                        report(f'Skipped non-regular file: {p.relative_to(root).as_posix()}', p)
                     continue
                 yield p, st
             except OSError as exc:
-                report(f'Could not inspect {p.relative_to(root)}: {exc}', p)
+                report(f'Could not inspect {p.relative_to(root).as_posix()}: {exc}', p)
 
 
 def _extension_kind(path: Path) -> str:

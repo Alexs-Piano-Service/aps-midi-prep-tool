@@ -4,7 +4,7 @@ import builtins
 import errno
 import io
 import json
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 
 import mido
 import pytest
@@ -60,6 +60,29 @@ def _assert_scan_error_policy(plan, tmp_path, music_failure):
         assert backup.verify_backup(result.folder) == []
 
 
+def test_windows_scan_error_uses_portable_path(monkeypatch):
+    root = PureWindowsPath(r'D:\Mark IV')
+    folder = root / 'songs/user/2'
+
+    def inaccessible(path, *, followlinks, onerror):
+        onerror(PermissionError(errno.EACCES, 'Access denied', str(folder)))
+        return ()
+
+    monkeypatch.setattr(library, 'Path', PureWindowsPath)
+    monkeypatch.setattr(library.os, 'walk', inaccessible)
+    errors, sources = [], {}
+    assert list(library._walk(root, errors, None, error_sources=sources)) == []
+
+    assert errors == ['Could not scan D:/Mark IV/songs/user/2: Access denied']
+    assert sources == {errors[0]: 'songs/user/2'}
+
+
+def test_legacy_windows_scan_error_retains_original_message_and_portable_source():
+    message = r'Could not scan D:\Mark IV\songs\user\2: Access denied'
+    manifest = {'source': r'D:\Mark IV', 'errors': [message]}
+    assert library._archived_scan_errors(manifest) == ([message], {message: 'songs/user/2'})
+
+
 @pytest.mark.parametrize('music_failure', (False, True))
 @pytest.mark.parametrize('failure', ('directory', 'file'))
 def test_raw_diagnostic_scan_failures_are_excluded_by_original_path(
@@ -88,6 +111,7 @@ def test_raw_diagnostic_scan_failures_are_excluded_by_original_path(
             patch.setattr(Path, 'lstat', inaccessible)
         plan = library.scan_library(source)
 
+    assert all(relative in message for message, relative in plan.scan_error_sources.items())
     _assert_scan_error_policy(plan, tmp_path, music_failure)
 
 
