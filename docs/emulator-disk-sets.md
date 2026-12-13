@@ -78,19 +78,29 @@ size, even though the HFE specification defines an extended-density mode.
 
 ## Choose how folders become disks
 
-Song discovery checks the contents of `.mid`, `.midi`, `.fil`, `.mda`, and
+Song discovery checks the contents of `.mid`, `.midi`, `.fil`, `.esq`, `.mda`, and
 extensionless files. It ignores backup/temp suffixes such as `.bak`, `.orig`,
 `.tmp`, and `~`, other unrecognized extensions, dot-prefixed files, and hidden
 dot-prefixed subfolders. This keeps editor backups from becoming duplicate songs
 while retaining extensionless Yamaha performances. Rename an intended song to
 its normal extension if it was stored under a backup or recovery suffix.
 
+APS marks newly created backup folders with an empty `.aps-backup` file.
+Both layouts skip those folders during recursive scans. Select **Include APS
+backup folders** for a single build to include the originals, or choose a backup
+folder directly as the source. Older unmarked folders and user-created albums
+named `backup` remain visible.
+
+Both layouts follow the track order in a valid `PIANODIR.FIL` before splitting
+an album across disks. Unlisted songs follow in natural filename order.
+**Shuffle** overrides this order.
+
 **One album per folder** starts a new disk for every folder containing songs.
 An album that exceeds one disk's capacity continues on extra disks; different
 folders never share a disk. Empty folders are skipped.
 
 This layout always includes nested folders. Each folder's own songs form an
-album, including songs directly in the selected folder. Folders and songs use
+album, including songs directly in the selected folder. Folders use
 natural number order, so `Album 2` comes before `Album 10`. Shuffle randomizes
 songs within each album.
 
@@ -123,8 +133,8 @@ as the completion dialog.
 
 ## Keep album and song titles
 
-Leave existing `PDISK.MNG`, `PSONG.MNG`, and `INDEX.csv` files with the songs they
-describe. The builder reads catalogs separately in each folder.
+Leave existing `PDISK.MNG`, `PSONG.MNG`, `PIANODIR.FIL`, and `INDEX.csv` files
+with the songs they describe. The builder reads catalogs separately in each folder.
 
 For **E-SEQ output**, the builder creates `PIANODIR.FIL` automatically. In
 **One album per folder**, the album title comes from that folder's `PDISK.MNG`,
@@ -134,9 +144,13 @@ under **Naming and capacity options** overrides those album titles.
 Song titles use the first available matching source:
 
 1. The folder's `INDEX.csv`, then the collection's `INDEX.csv`.
-2. The folder's `PSONG.MNG` song catalog.
+2. The folder's `PSONG.MNG` or `PIANODIR.FIL` song catalog.
 3. The title embedded in the song file.
 4. The filename, if no title is available.
+
+When names repeat, specify the output folder and filename in `INDEX.csv`.
+Qualified paths and exact catalog filenames take precedence. The builder
+uses fallback names only when they identify a single match.
 
 Catalog matching supports original filenames, numbered long filenames from
 extraction, older numeric extraction names such as `01 - 01.mid`, and identical

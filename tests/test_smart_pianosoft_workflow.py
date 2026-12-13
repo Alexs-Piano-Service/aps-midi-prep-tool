@@ -208,6 +208,27 @@ def test_mp3_input_requires_lame_before_creating_encoded_wav_album(tmp_path, alb
     assert set(tmp_path.iterdir()) == before
 
 
+def test_truncated_mp3_never_reaches_synchronization(tmp_path, album_files, monkeypatch):
+    if not audio_tools.find_lame_command():
+        pytest.skip("LAME is unavailable")
+    from aps_midi_prep_tool_app import smart_pianosoft_sync
+
+    source, audio, _pcm = album_files
+    mp3 = tmp_path / "truncated.mp3"
+    audio_tools.encode_mp3(audio, mp3)
+    damaged = mp3.read_bytes()[:mp3.stat().st_size // 3]
+    mp3.write_bytes(damaged)
+    monkeypatch.setattr(smart_pianosoft_sync, "synchronize",
+                        lambda *_a, **_kw: pytest.fail("Truncated audio reached synchronization"))
+    with pytest.raises(AlbumBuildError, match="Truncated MP3") as caught:
+        prepare_album(_scan(tmp_path, source), tmp_path, audio_paths={1: mp3})
+    folder = caught.value.output_directory
+    assert json.loads((folder / "manifest.json").read_text())["status"] == "failed"
+    assert (folder / "MP3/Paired01.mp3").read_bytes() == damaged == mp3.read_bytes()
+    assert not list((folder / "WAV").iterdir())
+    assert not list((folder / "Disklavier").iterdir())
+
+
 def test_cancelled_mp3_decode_retains_verified_original_without_partial_pcm(tmp_path, album_files, monkeypatch):
     source, _audio, _pcm = album_files
     mp3 = tmp_path / "music.mp3"
@@ -378,6 +399,66 @@ def test_paired_catalog_failure_retains_music_and_does_not_report_complete(tmp_p
         assert (folder / "ENSPIRE/PDISK.MNG").read_bytes() == b"Another writer's catalog"
     else:
         assert not (folder / "ENSPIRE/PDISK.MNG").exists()
+
+
+@pytest.mark.parametrize("extension,catalogs,replace_file", [
+    (".mp3", True, False), (".mp3", False, True), (".mid", False, True),
+    (".wav", False, False), (".wav", False, True),
+])
+def test_revalidate_earlier_playback_before_catalogs_or_completion(
+        tmp_path, album_files, extension, catalogs, replace_file):
+    paired = extension != ".wav"
+    if paired and not audio_tools.find_lame_command():
+        pytest.skip("LAME is unavailable")
+    source, audio, _pcm = album_files
+    shutil.copyfile(source / "01.MID", source / "02.MID")
+    (source / "PSONG.MNG").write_bytes(_psong_bytes([("01.MID", "First"), ("02.MID", "Second")]))
+    album = _scan(tmp_path, source)
+    changed = None
+
+    def progress(detail):
+        nonlocal changed
+        if (changed is None and detail["phase"] in {"encode", "export_pairs"}
+                and detail["message"] == "Second"):
+            playback = next(tmp_path.glob("Smart PianoSoft*")) / ("ENSPIRE" if paired else "Disklavier")
+            changed = next(playback.glob("01*" + extension))
+            if replace_file:
+                original = changed.read_bytes()
+                changed.write_bytes(original[:-1] + bytes([original[-1] ^ 1]))
+            else:
+                changed.unlink()
+
+    with pytest.raises(AlbumBuildError, match="missing or changed") as caught:
+        prepare_album(album, tmp_path, audio_paths={1: audio, 2: audio}, progress=progress,
+                      output_format="midi_mp3" if paired else "encoded_wav",
+                      generate_yamaha_catalogs=catalogs)
+    folder = caught.value.output_directory
+    report = json.loads((folder / "manifest.json").read_text())
+    assert report["status"] == "failed"
+    assert changed.name in report["error"]
+    assert report["tracks"][0]["output_status"] == "unverified"
+    assert changed.exists() == replace_file
+    assert not list(changed.parent.glob("*.MNG"))
+
+
+def test_pair_changed_while_publishing_catalogs_cannot_be_complete(tmp_path, album_files, monkeypatch):
+    if not audio_tools.find_lame_command():
+        pytest.skip("LAME is unavailable")
+    from aps_midi_prep_tool_app.helpers import file_batch
+
+    source, audio, _pcm = album_files
+    publish = file_batch.publish_file_batch
+
+    def change_pair(outputs, **kwargs):
+        publish(outputs, **kwargs)
+        (kwargs["recovery_parent"] / "01.mp3").unlink()
+
+    monkeypatch.setattr(file_batch, "publish_file_batch", change_pair)
+    with pytest.raises(AlbumBuildError, match="missing or changed.*01.mp3") as caught:
+        prepare_album(_scan(tmp_path, source), tmp_path, audio_paths={1: audio}, output_format="midi_mp3",
+                      generate_yamaha_catalogs=True)
+    folder = caught.value.output_directory
+    assert json.loads((folder / "manifest.json").read_text())["status"] == "failed"
 
 
 def test_ordinary_cataloged_midi_is_not_mistaken_for_smart_pianosoft(tmp_path, album_files):
@@ -770,11 +851,13 @@ def test_failed_first_audio_copy_removes_only_new_output(tmp_path, album_files, 
     originals = {path.name: path.read_bytes() for path in source.iterdir()}
     before = set(tmp_path.iterdir())
 
-    def fail_copy(_source, destination, **_kwargs):
-        destination.write_bytes(b"unfinished audio")
+    def fail_copy(staged, destination, **_kwargs):
+        assert staged.read_bytes() == audio.read_bytes()
+        assert not destination.exists()
+        staged.write_bytes(b"unfinished audio")
         raise OSError("The output disk is full.")
 
-    monkeypatch.setattr(workflow, "_copy_wav", fail_copy)
+    monkeypatch.setattr(workflow, "publish_new_file", fail_copy)
     with pytest.raises(AlbumBuildError, match="output disk is full") as caught:
         prepare_album(album, tmp_path, audio_paths={1: audio}, random_suffixes=False)
 
@@ -786,6 +869,7 @@ def test_failed_first_audio_copy_removes_only_new_output(tmp_path, album_files, 
 
 def test_cleanup_failure_reports_remaining_folder_for_user_decision(tmp_path, album_files, monkeypatch):
     from aps_midi_prep_tool_app import smart_pianosoft_workflow as workflow
+    from aps_midi_prep_tool_app.helpers import file_batch
 
     source, audio, _pcm = album_files
     album = _scan(tmp_path, source)
@@ -793,11 +877,12 @@ def test_cleanup_failure_reports_remaining_folder_for_user_decision(tmp_path, al
     def fail_copy(*_args, **_kwargs):
         raise OSError("The output disk is full.")
 
-    def fail_cleanup(*_args, **_kwargs):
-        raise PermissionError("The output folder could not be removed.")
+    def fail_cleanup(_prepared, *, delete_files, **kwargs):
+        assert any(path.name == "01.MID" for path in delete_files)
+        raise PermissionError("The output file could not be removed.")
 
     monkeypatch.setattr(workflow, "_copy_wav", fail_copy)
-    monkeypatch.setattr(shutil, "rmtree", fail_cleanup)
+    monkeypatch.setattr(file_batch, "publish_file_batch", fail_cleanup)
     with pytest.raises(AlbumBuildError, match="output disk is full") as caught:
         prepare_album(album, tmp_path, audio_paths={1: audio})
 
@@ -805,6 +890,65 @@ def test_cleanup_failure_reports_remaining_folder_for_user_decision(tmp_path, al
     assert folder.is_dir()
     assert json.loads((folder / "manifest.json").read_text())["status"] == "failed"
     assert (folder / "MIDI/01.MID").read_bytes() == (source / "01.MID").read_bytes()
+
+
+@pytest.mark.parametrize("relative", ["independent.txt", "WAV/independent.txt", "MIDI/01.MID",
+                                      "MIDI/PSONG.MNG", "manifest.json", "manifest.json.tmp"])
+def test_cancel_before_first_audio_preserves_and_reports_other_writers(tmp_path, album_files, relative):
+    source, audio, _pcm = album_files
+    cancel = threading.Event()
+
+    def progress(detail):
+        if detail["phase"] == "prepare_audio":
+            folder = next(tmp_path.glob("Smart PianoSoft*"))
+            (folder / relative).write_bytes(b"independent data")
+            cancel.set()
+
+    with pytest.raises(AlbumBuildError, match="retained") as caught:
+        prepare_album(_scan(tmp_path, source), tmp_path, audio_paths={1: audio}, cancel=cancel, progress=progress)
+    folder = caught.value.output_directory
+    assert caught.value.protected_output
+    assert str(folder / relative) in str(caught.value)
+    assert (folder / relative).read_bytes() == b"independent data"
+    assert not (folder / "MIDI/PDISK.MNG").exists()
+    assert not (folder / "Disklavier").exists()
+    if relative != "manifest.json":
+        report = json.loads((folder / "manifest.json").read_text())
+        assert report["status"] == "cancelled"
+        assert str(Path(relative)) in report["retained_paths"]
+
+
+def test_cancel_preserves_a_replacement_arriving_at_the_cleanup_rename(tmp_path, album_files, monkeypatch):
+    from aps_midi_prep_tool_app.helpers import file_batch
+
+    source, audio, _pcm = album_files
+    cancel = threading.Event()
+    independent = tmp_path / "replacement"
+    independent.write_bytes(b"another writer")
+    captured = []
+    rename = file_batch.os.rename
+
+    def replace_before_capture(path, destination, *args, **kwargs):
+        if Path(path).name == "01.MID" and Path(destination).name == "captured":
+            independent.replace(path)
+            captured.append(Path(destination))
+        return rename(path, destination, *args, **kwargs)
+
+    def progress(detail):
+        if detail["phase"] == "prepare_audio":
+            cancel.set()
+
+    monkeypatch.setattr(file_batch.os, "rename", replace_before_capture)
+    with pytest.raises(AlbumBuildError, match="retained") as caught:
+        prepare_album(_scan(tmp_path, source), tmp_path, audio_paths={1: audio}, cancel=cancel, progress=progress)
+    kept, = captured
+    assert kept.read_bytes() == b"another writer"
+    assert str(kept) in str(caught.value)
+    folder = caught.value.output_directory
+    assert caught.value.protected_output
+    report = json.loads((folder / "manifest.json").read_text())
+    assert report["status"] == "cancelled"
+    assert str(kept.relative_to(folder)) in report["retained_paths"]
 
 
 @pytest.mark.parametrize("cancel_message", ["Audio track saved.", "Calculating audio checksum…"])

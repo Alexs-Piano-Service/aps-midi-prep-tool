@@ -766,6 +766,13 @@ WORKFLOW_TEXT_TRANSLATIONS.update({
         "nl": "Submappen meenemen", "pl": "Uwzględnij podfoldery",
         "ja": "サブフォルダーを含める", "ko": "하위 폴더 포함", "zh-Hans": "包含嵌套文件夹",
     },
+    "Include APS backup folders": {
+        "es": "Incluir carpetas de copias de seguridad de APS", "fr": "Inclure les dossiers de sauvegarde APS",
+        "de": "APS-Sicherungsordner einbeziehen", "it": "Includi cartelle di backup di APS",
+        "pt-BR": "Incluir pastas de backup do APS", "bg": "Включване на папките с резервни копия на APS",
+        "nl": "APS-back-upmappen meenemen", "pl": "Uwzględnij foldery kopii zapasowych APS",
+        "ja": "APS のバックアップフォルダーを含める", "ko": "APS 백업 폴더 포함", "zh-Hans": "包含 APS 备份文件夹",
+    },
     "Output disks": {
         "es": "Discos de salida", "fr": "Disques de sortie",
         "de": "Ausgabedisketten", "it": "Dischi di destinazione",

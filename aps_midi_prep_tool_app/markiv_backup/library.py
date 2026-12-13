@@ -12,12 +12,13 @@ import stat
 import unicodedata
 
 from ..helpers.portable_filename import is_windows_device_name
-from ..eseq_converter import is_eseq_file
+from ..eseq_converter import ELECTONE_EVT_HEADER_SIZE, is_eseq_file, is_eseq_header
 from .paths import is_link
 
 MUSIC_EXTENSIONS = {'.mid', '.midi', '.fil', '.mda', '.eseq', '.esq', '.e-seq', '.seq', '.wav', '.mp3', '.pspg'}
 CATEGORIES = {'user': 'User', 'pianosoft': 'PianoSoft', 'audio': 'Audio',
               'demo': 'Demo', 'diag': 'Diagnostics', 'pspg': 'PianoSoft presentations'}
+SOURCE_ARCHIVE_WARNING = 'The source archive was incomplete. Some albums or songs may be missing.'
 
 
 class CancelledError(Exception):
@@ -48,6 +49,14 @@ class Album:
     metadata: dict = field(default_factory=dict)
 
 
+@dataclass(frozen=True)
+class UnavailableSource:
+    """Association evidence only. There is no safe file to open or copy."""
+    original_source: str
+    kind: str
+    add_file: str = ''
+
+
 @dataclass
 class BackupPlan:
     source: Path
@@ -59,6 +68,8 @@ class BackupPlan:
     sync_links: list[dict] = field(default_factory=list)
     source_backup: bool = False
     scan_error_sources: dict[str, str] = field(default_factory=dict)
+    unavailable_sources: list[UnavailableSource] = field(default_factory=list)
+    source_archive_incomplete: bool = False
 
 
 def check_cancel(cancel):
@@ -140,18 +151,41 @@ def _walk(root: Path, warnings: list[str], cancel, *, error_sources=None):
                 report(f'Could not inspect {p.relative_to(root)}: {exc}', p)
 
 
-def _kind(path: Path) -> str:
+def _extension_kind(path: Path) -> str:
     return {'.mid': 'MIDI', '.midi': 'MIDI', '.fil': 'E-SEQ', '.mda': 'E-SEQ', '.eseq': 'E-SEQ',
             '.esq': 'E-SEQ', '.e-seq': 'E-SEQ', '.seq': 'E-SEQ', '.wav': 'WAV', '.mp3': 'MP3', '.pspg': 'PianoSoft package'}.get(
                 path.suffix.lower(), 'Album asset')
 
 
-def is_conversion_candidate(path: Path, kind: str) -> bool:
-    """Share content-based eligibility between scan previews and conversion."""
+def _can_probe(path: Path, kind: str) -> bool:
     return (kind not in {'Metadata', 'PianoSoft package'}
             and path.suffix.lower() != '.pspg'
-            and not is_link(path)
-            and is_eseq_file(str(path)))
+            and not is_link(path))
+
+
+def _classify(path: Path, archived_kind: str = '') -> tuple[str, bool]:
+    """Prefer the performance header over suffixes and older archive labels."""
+    fallback = archived_kind or _extension_kind(path)
+    if not _can_probe(path, fallback):
+        return fallback, False
+    try:
+        with path.open('rb') as stream:
+            header = stream.read(ELECTONE_EVT_HEADER_SIZE)
+    except OSError:
+        # Leave unreadable originals in the plan for per-file verification.
+        return fallback, False
+    # Identification is deliberately separate from full playback validation.
+    # Truncated performances must still reach the appropriate error handler.
+    if header.startswith(b'MThd'):
+        return 'MIDI', False
+    if is_eseq_header(path, header):
+        return 'E-SEQ', True
+    return fallback, False
+
+
+def is_conversion_candidate(path: Path, kind: str) -> bool:
+    """Check unclassified sources without routing standalone MIDI twice."""
+    return kind != 'MIDI' and _can_probe(path, kind) and is_eseq_file(str(path))
 
 
 def _archive_relative(value: object) -> str:
@@ -169,76 +203,64 @@ def _archive_album_source(value: object) -> str:
     return '.' if value == '.' else _archive_relative(value)
 
 
+def _archived_scan_errors(manifest):
+    """Carry forward inventory gaps, independently of past conversion failures."""
+    if 'scan_errors' in manifest:
+        return list(manifest['scan_errors']), dict(manifest.get('scan_error_sources', {}))
+    # Earlier schema-1 backups put scan failures in both warnings and errors.
+    # Match the original walk diagnostics too, in case warnings were omitted.
+    warnings = set(manifest.get('warnings', []))
+    prefixes = ('Could not scan ', 'Could not inspect ', 'Skipped symbolic link: ', 'Skipped non-regular file: ')
+    errors = [message for message in manifest.get('errors', [])
+              if message in warnings or message.startswith(prefixes)]
+    sources = {}
+    root = str(manifest.get('source') or '').replace('\\', '/').rstrip('/')
+    for message in errors:
+        if message.startswith('Could not scan '):
+            path = message.removeprefix('Could not scan ').rsplit(': ', 1)[0].replace('\\', '/')
+            if root and path.startswith(root + '/'):
+                sources[message] = path[len(root) + 1:]
+    return errors, sources
+
+
 def _scan_archive(source: Path, progress, cancel) -> BackupPlan:
     """Plan from verified archival originals, retaining their original identities."""
     from .backup import _contained, _load_manifest
+    from .manifest import validate_manifest
     from .metadata import load_metadata
 
     try:
         manifest = _load_manifest(source)
     except (AttributeError, TypeError) as exc:
         raise ValueError('Unrecognized backup manifest') from exc
-    if not isinstance(manifest.get('albums', []), list):
-        raise ValueError('Unrecognized backup album records')
+    replacements, album_folders = validate_manifest(manifest, cancel)
     metadata_root = _contained(source, '_metadata/original')
     catalog = load_metadata(metadata_root) if metadata_root.is_dir() else None
     warnings = list(catalog.warnings) if catalog else ['No archived Mark IV database found; using backup metadata.']
-    scan_errors = []
-    scan_error_sources = {}
+    scan_errors, scan_error_sources = _archived_scan_errors(manifest)
+    incomplete = bool(scan_errors or manifest.get('status', 'complete') != 'complete'
+                      or (source / '.incomplete').exists())
+    if incomplete:
+        warnings.append(SOURCE_ARCHIVE_WARNING)
+    unavailable = []
     files = []
-    seen_sources, seen_destinations, selected_destinations = set(), set(), set()
-    replacements = {}
-    for record in manifest.get('derivatives', []):
-        if not isinstance(record, dict):
-            raise ValueError('Unrecognized backup derivative record')
-        destination = _archive_relative(record.get('destination'))
-        if destination in replacements:
-            raise ValueError(f'Duplicate backup derivative destination: {destination}')
-        replacements[destination] = record
+    album_members = defaultdict(list)
     for record in manifest['files']:
         check_cancel(cancel)
-        if not isinstance(record, dict) or not isinstance(record.get('metadata', {}), dict):
-            raise ValueError('Unrecognized backup file record')
-        original = _archive_relative(record.get('original_source') or record.get('source'))
-        destination = _archive_relative(record.get('destination'))
-        if original in seen_sources or destination.casefold() in seen_destinations:
-            raise ValueError(f'Ambiguous duplicate backup file record: {original}')
-        seen_sources.add(original)
-        seen_destinations.add(destination.casefold())
+        original = _archive_relative(record.get('original_source') or record['source'])
+        destination = _archive_relative(record['destination'])
+        tags = dict(record.get('metadata', {}))
+        if catalog:
+            tags.update({k: v for k, v in catalog.tracks.get(original, {}).items() if v not in (None, '')})
         # Isolate unsafe files without substituting generated derivatives.
         # Manifest syntax and identity checks above remain fatal.
+        chosen = record
         try:
             path = _contained(source, destination)
-            missing_original = (record.get('status') in {'replaced', 'replacement_pending'}
-                                and not path.exists())
-        except (OSError, ValueError) as exc:
-            message = f'{destination}: {exc}'
-            scan_errors.append(message)
-            scan_error_sources[message] = original
-            continue
-        chosen = record
-        if missing_original:
-            replacement = replacements.get(record.get('replacement'), {})
-            options = manifest.get('options', {})
-            if (not isinstance(options, dict) or options.get('convert_eseq') is not True
-                    or options.get('keep_originals') is not False
-                    or replacement.get('original') != destination
-                    or replacement.get('source') != record.get('source')
-                    or replacement.get('status') != 'verified'):
-                message = f'{destination}: Original has no verified MIDI replacement'
-                scan_errors.append(message)
-                scan_error_sources[message] = original
-                continue
-            chosen = replacement
-            destination = _archive_relative(chosen.get('destination'))
-            try:
+            if record.get('status') in {'replaced', 'replacement_pending'} and not path.exists():
+                chosen = replacements[record['replacement']]
+                destination = _archive_relative(chosen.get('destination'))
                 path = _contained(source, destination)
-            except (OSError, ValueError) as exc:
-                message = f'{destination}: {exc}'
-                scan_errors.append(message)
-                scan_error_sources[message] = original
-                continue
-        try:
             if chosen.get('status') not in {'verified', 'replaced', 'replacement_pending'}:
                 raise ValueError('File was not verified during backup')
             digest = chosen.get('sha256')
@@ -253,13 +275,11 @@ def _scan_archive(source: Path, progress, cancel) -> BackupPlan:
             message = f'{destination}: {exc}'
             scan_errors.append(message)
             scan_error_sources[message] = original
+            unavailable.append(UnavailableSource(
+                original, record.get('kind') or _extension_kind(Path(original)), tags.get('add_file', ''),
+            ))
             continue
-        if destination.casefold() in selected_destinations:
-            raise ValueError(f'Ambiguous shared backup original: {destination}')
-        selected_destinations.add(destination.casefold())
-        tags = dict(record.get('metadata', {}))
         if catalog:
-            tags.update({k: v for k, v in catalog.tracks.get(original, {}).items() if v not in (None, '')})
             original_album = str(PurePosixPath(original).parent)
             while original_album != '.':
                 album_tags = catalog.albums.get(original_album)
@@ -268,23 +288,23 @@ def _scan_archive(source: Path, progress, cancel) -> BackupPlan:
                         tags['cd_id'] = album_tags.get('cd_id', '')
                     break
                 original_album = str(PurePosixPath(original_album).parent)
-        kind = chosen.get('kind') or _kind(path)
+        kind, convertible = _classify(path, chosen.get('kind'))
         files.append(PlannedFile(destination, destination, info.st_size, kind, tags,
-                                 info.st_mtime_ns, is_conversion_candidate(path, kind),
+                                 info.st_mtime_ns, convertible,
                                  original, digest.lower()))
+        if record['source'] in album_folders:
+            album_members[album_folders[record['source']]].append(files[-1])
     if not any(item.kind != 'Metadata' for item in files):
         raise ValueError('No verified music or album assets were found in this backup.')
     albums = []
     assigned = set()
     for record in manifest.get('albums', []):
         check_cancel(cancel)
-        if not isinstance(record, dict) or not isinstance(record.get('metadata', {}), dict):
-            raise ValueError('Unrecognized backup album record')
+        if record.get('source') == record.get('destination') == '':
+            continue
         folder = _archive_relative(record.get('destination'))
         original = _archive_album_source(record.get('metadata', {}).get('original_source') or record.get('source'))
-        members = [item for item in files if item.kind != 'Metadata'
-                   and (PurePosixPath(item.original_source).parent == PurePosixPath('.') if original == '.'
-                        else item.original_source == original or item.original_source.startswith(original + '/'))]
+        members = album_members[record['destination']]
         if not members:
             continue
         tags = dict(record.get('metadata', {}))
@@ -312,7 +332,8 @@ def _scan_archive(source: Path, progress, cancel) -> BackupPlan:
         progress({'event': 'scan_complete', 'message': f'Found {len(albums)} albums and {len(files)} files.',
                   'completed': len(files), 'total': len(files)})
     return BackupPlan(source, files, albums, warnings, sum(item.size for item in files), scan_errors, links,
-                      source_backup=True, scan_error_sources=scan_error_sources)
+                      source_backup=True, scan_error_sources=scan_error_sources, unavailable_sources=unavailable,
+                      source_archive_incomplete=incomplete)
 
 
 def scan_library(source: Path, progress=None, cancel=None) -> BackupPlan:
@@ -429,6 +450,7 @@ def scan_library(source: Path, progress=None, cancel=None) -> BackupPlan:
                 track_tags.setdefault((rel.parent, rel.stem.casefold()), {}).update(tags)
         named_groups = {}
         reserved_names = set()
+        next_suffix = {}
         companion_suffixes = defaultdict(set)
         for rel, _ in members:
             if rel.suffix.lower() in MUSIC_EXTENSIONS:
@@ -459,24 +481,29 @@ def scan_library(source: Path, progress=None, cancel=None) -> BackupPlan:
                 stem = safe_name(prefix + str(title))
                 group = (rel.parent, rel.stem.casefold(), stem)
                 if group not in named_groups:
-                    candidate = stem
-                    counter = 2
                     suffixes = companion_suffixes[(rel.parent, rel.stem.casefold())]
-                    while any(key in used or key in reserved_names
-                              for key in (_path_key(parent / (candidate + suffix)) for suffix in suffixes)):
-                        candidate = f'{stem} ({counter})'
-                        counter += 1
+                    # A rejected name stays occupied. A different set of
+                    # companion extensions can still use an earlier number.
+                    key = (_path_key(parent / stem), frozenset(s.casefold() for s in suffixes))
+                    number = next_suffix.get(key, 1)
+                    while True:
+                        candidate = stem if number == 1 else f'{stem} ({number})'
+                        names = [_path_key(parent / (candidate + suffix)) for suffix in suffixes]
+                        number += 1
+                        if not any(name in used or name in reserved_names for name in names):
+                            break
+                    next_suffix[key] = number
                     named_groups[group] = candidate
-                    reserved_names.update(_path_key(parent / (candidate + suffix)) for suffix in suffixes)
+                    reserved_names.update(names)
                 destination = parent / (named_groups[group] + rel.suffix)
             destination = _unique(destination, used)
             tags.update(album=str(album_name), category=category, title=str(title),
                         original_filename=rel.name)
             if not tags.get('cd_id'):
                 tags['cd_id'] = db_album.get('cd_id', '')
+            kind, convertible = _classify(source / rel)
             files.append(PlannedFile(rel.as_posix(), destination.as_posix(), st.st_size,
-                                     _kind(rel), tags, st.st_mtime_ns,
-                                     is_conversion_candidate(source / rel, _kind(rel)), rel.as_posix()))
+                                     kind, tags, st.st_mtime_ns, convertible, rel.as_posix()))
         albums.append(Album(str(album_name), category, len(members),
                             sum(st.st_size for _, st in members), dest_folder.as_posix(),
                             album_dir.as_posix(), {**side_album, **{

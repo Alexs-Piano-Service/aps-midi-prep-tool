@@ -29,8 +29,10 @@ original drive is connected, the files and recovery folder are accessible, and
 another APS instance is not still working on the rename. Close the other instance
 normally before retrying.
 
-Unexpected or changed files stop recovery; APS does not overwrite those conflicts
-automatically. Do not delete temporary files or recovery copies to clear the
+If another program creates a file under a planned name, APS stops the move
+and protects that file, including during rollback. Identify the conflicting
+file and move it to a separate folder before retrying recovery.
+Do not delete temporary files or recovery copies to clear the
 message. If the problem continues, use **Help → Report a Bug…** and include the
 error details and recovery location. Recovery can be retried after another
 interruption.

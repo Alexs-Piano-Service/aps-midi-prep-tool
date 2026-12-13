@@ -123,7 +123,10 @@ def test_ordinary_83_rename_corrects_retained_mtools_flags(case_image, original,
     raw, _ = _entry_bytes(prepared, renamed)
     assert raw[:11] == b"OTHER   MID"
     assert raw[12] & 0x18 == flags
-    assert len(case.calls) == 1
+    assert len(case.calls) == 2
+    assert case.calls[0][0] == original
+    assert case.calls[0][1] == case.calls[1][0]
+    assert case.calls[1][1] == renamed
     _assert_source_unchanged(case)
 
 

@@ -155,8 +155,11 @@ To check an existing backup:
 
 Verification checks retained originals, converted MIDI files, both files of
 each generated MIDI/MP3 pair, encoded WAVs, and generated `PDISK.MNG` and
-`PSONG.MNG` files against the manifest. It checks recorded completion status, file sizes, and
-checksums. For older backups where an E-SEQ copy was intentionally removed,
+`PSONG.MNG` files against the manifest. It checks recorded completion status,
+file sizes and checksums. Verification and reopening both check for duplicate
+file identities, conflicting destinations and incorrect totals. Each completed
+performance must have all its recorded outputs, including both matching files
+for a MIDI/MP3 pair. For older backups where an E-SEQ copy was intentionally removed,
 verification checks its recorded MIDI replacement. A prepared export can be
 verified without
 the original archive: verification checks its output files, while the manifest
@@ -177,6 +180,12 @@ keeps completed files. Review **View report...** and the manifest for failures o
 unfinished work; an `.incomplete` marker identifies an unfinished result.
 Verification continues to report that incomplete status. Starting another
 operation creates a new folder.
+
+When you prepare music from an incomplete archive, the new README reports the
+source archive's status separately. An album that the original scan could not
+read still counts as missing, even if every available song prepares successfully.
+USB preparation excludes scan errors known to affect only diagnostics. To
+recover missing music, restore access to the original drive and scan it again.
 
 An unreadable MIDI song or unsupported key-signature metadata is reported with
 its source path and skipped, while other songs continue. The result remains
@@ -343,8 +352,12 @@ output is selected, APS validates and copies its original bytes. MIDI/MP3 output
 uses the recovered performance and clean music on their existing shared timeline.
 No Smart PianoSoft fingerprint matching is needed for that standalone control
 stream. When a separate MIDI performance is associated with the audio, that
-MIDI supplies the performance; any embedded control audio is removed before the
-music is used.
+MIDI supplies the performance and APS removes embedded control audio from the
+playback copy. The MIDI must play at least one note and release every played
+note. If it contains only controller messages or ends with active notes, APS
+reports the song as incomplete and preserves the original audio. Extra MIDI
+chunks between tracks are skipped during playback inspection and retained in
+archival and standalone MIDI copies.
 
 ### Where playback files go
 
@@ -363,11 +376,13 @@ Each MIDI/MP3 pair has matching filenames, such as `01 - Song.mid` and
 In Archival Mode, standalone MIDI performances are copied byte for byte into a
 separate **MIDI** tree with the same album organization, for either playback
 format. USB playback mode puts these copies alongside the album's other prepared
-songs. These copies
-are checksum-verified and included in the prepared-song count. Catalog wrappers
-and MIDI files containing no played notes are omitted. A MIDI whose required
-accompaniment is missing remains in the pairing report rather than being
-presented as a complete standalone performance.
+songs. These copies are checksum-verified and included in the prepared-song
+count. Catalog wrappers and MIDI files containing no played notes are omitted.
+
+If an archived pair is missing its MIDI or audio file, APS reports the
+incomplete pair. It skips standalone export of the remaining file, including
+any different performance embedded in the audio. Both outputs must pass
+verification before the pair appears in a Yamaha playback catalog.
 
 Older Yamaha MIDI profiles use DOS 8.3 names and album/song catalogs beside
 paired output and standalone MIDI. ENSPIRE / DKC-900 and E3 / DKC-850 use

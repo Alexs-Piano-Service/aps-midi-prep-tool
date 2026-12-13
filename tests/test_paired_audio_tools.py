@@ -3,6 +3,7 @@
 from pathlib import Path
 import subprocess
 import threading
+import wave
 
 import pytest
 
@@ -62,3 +63,36 @@ def test_decoder_never_starts_over_an_existing_file(tmp_path, monkeypatch):
     with pytest.raises(FileExistsError):
         audio_tools.decode_mp3(tmp_path / "song.mp3", destination)
     assert destination.read_bytes() == b"keep"
+
+
+@pytest.mark.parametrize("vbr", [False, True])
+def test_lame_truncation_is_detected_from_info_bytes_or_xing_frames(tmp_path, vbr):
+    lame = audio_tools.find_lame_command()
+    if not lame:
+        pytest.skip("LAME is unavailable")
+    original = tmp_path / "original.wav"
+    with wave.open(str(original), "wb") as pcm:
+        pcm.setparams((2, 2, 44100, 0, "NONE", ""))
+        pcm.writeframes(b"\x12\x34" * 2 * 44100 * 3)
+    source = tmp_path / "music.mp3"
+    if vbr:
+        subprocess.run([lame, "--silent", "-V2", "--add-id3v2", "--tt", "Test", original, source],
+                       check=True)
+    else:
+        audio_tools.encode_mp3(original, source)
+    audio_tools.decode_mp3(source, tmp_path / "complete.wav")
+    data = source.read_bytes()
+    truncated = bytearray(data[:len(data) // 3])
+    if vbr:
+        # Keep the frame count but omit the byte count. LAME still decodes
+        # the surviving audio, so only checking the file size would miss it.
+        index = truncated.index(b"Xing")
+        truncated[index + 4:index + 8] = (1).to_bytes(4, "big")
+    else:
+        assert b"Info" in truncated
+    source.write_bytes(truncated)
+    destination = tmp_path / "partial.wav"
+    with pytest.raises(RuntimeError, match="Incomplete MP3.*samples" if vbr else "Truncated MP3.*bytes"):
+        audio_tools.decode_mp3(source, destination)
+    assert not destination.exists()
+    assert source.read_bytes() == truncated

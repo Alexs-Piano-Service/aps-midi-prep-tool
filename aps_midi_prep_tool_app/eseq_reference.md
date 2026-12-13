@@ -81,6 +81,10 @@ Review notes for v0.8.2 release preparation:
 - The app stages MIDI-to-E-SEQ, E-SEQ-to-MIDI, and SMF1-to-SMF0 conversions before writing them to disk.
 - In E-SEQ modes, dropped MIDI files are converted through Type 0 before E-SEQ output.
 - E-SEQ-to-MIDI output includes the short APS conversion text marker by default, but does not embed large archival `APS-ESEQ-TIMING` or `APS-ESEQ-HEADER` text metadata unless archival metadata is explicitly requested.
+- Archival MDA exports store their header through offset `0x56`. When writing
+  FIL from that MIDI, APS generates the title, channel mask and timing fields
+  from the performance. It also recognizes the short MDA prefix in older
+  archives and ignores any FIL header slice containing MDA event bytes.
 - Fresh Disklavier output converts continuous CC64/67 into Yamaha's channel-1 binary and channel-3 detailed layers when channel 3 has no notes or matching pedal lane. It uses controller-specific edges, suppresses repeated detail, and emits both layers at the original scheduled tick. CC66 stays on its source channel. Explicit `pedal_policy="preserve"`, recognized E-SEQ returns, and MDA retain their existing events.
 - Static inspection of Mark IV playback and conversion code established the zero-tempo sentinel, integer FB arithmetic, header meter, and several header flags. The reader uses 117 BPM for a zero selected tempo byte. Fresh writers choose a nonzero tempo byte and derive supported header flags from the resulting events, with the legacy and archival preservation exceptions described below.
 - Generated `PIANODIR.FIL` records copy the relevant E-SEQ header slice for normal files and use the Q11 recipe for `Q11V1.00` files.
@@ -984,6 +988,11 @@ event before expanding or suppressing it; companions never add scheduler calls
 and suppressed duplicates never remove source scheduler calls. Notes, retained
 pedal events, and the end tick keep their existing timing under both writers.
 
+APS restarts both pedal histories at zero after GM, GM2, GS or XG resets,
+including resets split across timed SysEx packets. CC121 on the source
+channel 1 resets both histories. CC121 on channel 3 clears only the detail
+history. A repeated press after a reset therefore reaches the affected layer.
+
 Fresh automatically prepared output also derives the supported playback
 header flags below, including when using MID2ESEQ timing. Returning recognized
 E-SEQ-origin MIDI and MDA preserve routing by
@@ -1011,6 +1020,10 @@ Tick-grid conversion:
 ```python
 eseq_tick = round(midi_tick * 384 / midi_division)
 ```
+
+When tempo changes land on the same E-SEQ tick, the preservation writer
+uses the last one in merged source order for both the header and FB commands.
+This includes a return to the base tempo at tick zero.
 
 For SMPTE-timed MIDI divisions, require a special conversion mode because E-SEQ writer behavior is PPQN/music-grid oriented.
 
@@ -1054,6 +1067,10 @@ back writes the delay between payload fragments without transmitting an extra
 leading `F7`. This follows the legacy ESEQ2MID packet handling at
 `0x4015E6–0x401635` and the embedded `F4 03 00` patterns in the EC001/EP002 corpus.
 Same-tick fragments may coalesce without changing their transmitted bytes.
+If a tempo or meter change follows the closing packet at the same tick,
+both conversion directions keep it after that packet and ahead of any
+subsequent SysEx message. A change before the closing packet still
+interrupts the message even when both events share a tick.
 
 Standalone SMF `F7` escapes, unterminated SysEx, and channel/prefix/tempo/meter
 events interleaved with an open message are rejected before writing output;
@@ -2065,6 +2082,12 @@ strong MDA signature is absent. The resolved layout controls stream offsets,
 declared lengths, pedal handling, and header edits. The inserted piano program
 follows the initial MDA `F9` command, preserving filename-assisted recognition;
 the same fallback does not apply to a `.FIL` source.
+
+Archival MIDI exports from standard FIL songs store the measured source note
+channels in `APS-ESEQ-HEADER` as `source_note_mask`. When routing changes,
+the return conversion writes the new mask at `0x54..0x55`. Unchanged routing
+preserves the source bytes, including opaque flag values. For older archives
+without this field, the stored FIL mask supplies the comparison.
 
 Use this checklist before considering APS MIDI Prep Tool E-SEQ support complete:
 

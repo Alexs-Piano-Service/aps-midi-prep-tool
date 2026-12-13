@@ -795,6 +795,29 @@ def test_cancel_or_close_during_cd_read_waits_for_cleanup(dialog, source, tmp_pa
         assert dialog.options.isEnabled()
 
 
+def test_early_cancel_keeps_unexpected_files_without_offering_discard(dialog, source, tmp_path, monkeypatch):
+    monkeypatch.setattr(media, "read_cd_toc", lambda *_a, **_k: (media.CDTrack(1, 0, 75),))
+    prompts = []
+
+    def rip(_device, _track, destination, *, cancel, progress):
+        (destination.parent / "independent.txt").write_bytes(b"keep")
+        cancel.set()
+        raise InterruptedError("Cancelled")
+
+    monkeypatch.setattr(media, "rip_cd_track", rip)
+    monkeypatch.setattr(dialogs.QMessageBox, "exec", lambda box: prompts.append(box.text()))
+    dialog.source_edit.setText(str(source))
+    dialog.output_edit.setText(str(tmp_path))
+    dialog.cd_combo.setEditText("/dev/test-cd")
+    dialog.start_preparation()
+    _wait(lambda: not dialog.is_busy)
+    assert not prompts
+    assert dialog.status.text() == dialog.text("cancelled")
+    assert dialog.open_button.isEnabled()
+    assert (dialog.result_folder / "WAV/independent.txt").read_bytes() == b"keep"
+    assert "independent.txt" in dialog.details.toPlainText()
+
+
 @pytest.mark.parametrize("ending", ["failure", "cancel", "close"])
 @pytest.mark.parametrize("save", [False, True])
 def test_incomplete_audio_is_saved_or_discarded_after_worker_stops(

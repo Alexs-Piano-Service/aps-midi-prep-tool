@@ -113,7 +113,8 @@ def test_unchanged_catalogs_are_preserved_byte_for_byte_without_original_reads(t
 
 
 @pytest.mark.parametrize("problem,match", [
-    ("ordinary", "fingerprints"), ("missing_tail", "fingerprints"),
+    ("ordinary", "fingerprints"),
+    ("missing_tail", "starting Smart PianoSoft CD fingerprint but no ending fingerprint"),
     ("uncataloged", "No PSONG"), ("missing_identity", "No PSONG"),
     ("duplicate_identity", "Duplicate"), ("duplicate_display", "Ambiguous current-list"),
     ("ambiguous_catalog", "Ambiguous MIDI identity"), ("missing_catalog", "PSONG"),

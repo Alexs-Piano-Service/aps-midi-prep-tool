@@ -333,8 +333,31 @@ def test_emulator_disk_set_dialog_persists_and_forwards_recursive_option(tmp_pat
         window.SETTING_EMULATOR_IMAGE_INCLUDE_SUBFOLDERS
     ] is True
     assert window.build_call[1]["include_subfolders"] is True
+    assert window.build_call[1]["include_backups"] is False
     assert window.build_call[1]["disk_layout"] == "fill"
 
+    window.deleteLater()
+    app.processEvents()
+
+
+def test_including_aps_backups_requires_an_explicit_choice_on_each_build(tmp_path):
+    app = QApplication.instance() or QApplication([])
+    window = _EmulatorDialogHarness(tmp_path)
+
+    def opt_in(dialog):
+        backups = dialog.findChild(QCheckBox, "emulatorIncludeBackupsCheckbox")
+        assert not backups.isChecked() and not backups.isEnabled()
+        dialog.findChild(QRadioButton, "emulatorFoldersRadio").setChecked(True)
+        assert backups.isEnabled()
+        backups.click()
+        return QDialog.Accepted
+
+    window.inspect_dialog = opt_in
+    window.show_emulator_image_utility()
+    assert window.build_call[1]["include_backups"] is True
+    window.inspect_dialog = lambda dialog: QDialog.Accepted
+    window.show_emulator_image_utility()
+    assert window.build_call[1]["include_backups"] is False
     window.deleteLater()
     app.processEvents()
 

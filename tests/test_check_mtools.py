@@ -50,7 +50,7 @@ def test_reports_every_missing_command_and_checks_remaining_tools(commands, caps
     assert "mformat: not found on PATH" in captured.err
     assert "mren: not found on PATH" in captured.err
     assert "Working mtools commands are required" in captured.err
-    assert run.call_count == 3
+    assert run.call_count == len(paths)
     assert "mcopy:" in captured.out
 
 

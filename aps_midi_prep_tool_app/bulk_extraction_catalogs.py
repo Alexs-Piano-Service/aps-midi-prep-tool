@@ -1,5 +1,6 @@
 """Build folder-local Yamaha MIDI catalogs from verified extraction outputs."""
 
+import hashlib
 import os
 from collections import defaultdict
 
@@ -7,6 +8,7 @@ from .dos83_renamer import build_dos83_midi_filename, is_dos83_filename
 from .eseq_pianodir import (
     _pianodir_subset_template, decode_dos83_name, parse_pianodir_metadata,
 )
+from .floppy_image import FloppyImageError, FloppyOperationCancelled
 from .helpers.atomic_file import atomic_write_bytes
 from .helpers.portable_filename import is_windows_device_name
 from .midi_metadata import normalize_title_spacing, read_first_title_from_midi
@@ -45,11 +47,13 @@ class ExtractedMidiCatalogs:
         self.trim_title_spaces = trim_title_spaces
         self.generate_yamaha_catalogs = generate_yamaha_catalogs
         self.metadata = {}
+        self.read_errors = {}
+        pianodir_title = pdisk_title = ""
         self.outputs = defaultdict(list)
         for entry in entries:
             parts = str(entry.path).replace("\\", "/").split("/")
             name = parts[-1].upper()
-            if name not in CATALOG_NAMES | {"PIANODIR.FIL"}:
+            if name not in CATALOG_NAMES | {"PIANODIR.FIL"} or entry.path in self.read_errors:
                 continue
             parent = "/".join(parts[:-1]).casefold()
             metadata = {}
@@ -57,6 +61,12 @@ class ExtractedMidiCatalogs:
             try:
                 with open(session.extract_file(entry.path), "rb") as handle:
                     payload = handle.read()
+            except FloppyOperationCancelled:
+                raise
+            except (FloppyImageError, OSError, ValueError) as exc:
+                self.read_errors[entry.path] = str(exc)
+                continue
+            try:
                 if name == "PSONG.MNG":
                     songs = parse_smart_pianosoft_song_catalog(payload)
                     metadata["song_template"] = payload
@@ -66,18 +76,22 @@ class ExtractedMidiCatalogs:
                     }
                 elif name == "PDISK.MNG":
                     metadata["disk_title"] = parse_smart_pianosoft_disk_title(payload)
+                    pdisk_title = pdisk_title or metadata["disk_title"]
                     metadata["disk_template"] = payload
                 else:
-                    records, _label = _pianodir_subset_template(payload)
                     metadata["eseq_disk_title"] = parse_pianodir_metadata(payload).disk_title
+                    pianodir_title = pianodir_title or metadata["eseq_disk_title"].strip()
+                    records, _label = _pianodir_subset_template(payload)
                     metadata["eseq_songs"] = {
                         decode_dos83_name(record[:11]).casefold(): (
                             index, record[0x30:0x50].split(b"\0", 1)[0].decode("cp1252", errors="replace").rstrip(), b"",
                         ) for index, record in enumerate(records)
                     }
-            except (OSError, ValueError):
+            except ValueError:
+                # An unfamiliar catalog may still be copied as a regular file.
                 continue
             self.metadata.setdefault(parent, {}).update(metadata)
+        self.album_title = pianodir_title or pdisk_title
 
     def applies_to(self, source):
         parent = os.path.dirname(str(source).replace("\\", "/")).casefold()
@@ -157,15 +171,20 @@ class ExtractedMidiCatalogs:
                 with os.scandir(directory) as entries:
                     if any(entry.name.casefold() == name.casefold() and entry.name != name for entry in entries):
                         raise FileExistsError(f"A different catalog already exists: {destination}")
+                previous = job.verified_catalog_digest(image_name, destination) if job is not None else None
+                digest = hashlib.sha256(payload).hexdigest()
+                if previous == digest:
+                    continue
+
+                def check_previous(path):
+                    # Recheck ownership after staging, just before replacement.
+                    if path != destination or job.verified_catalog_digest(image_name, path) != previous:
+                        raise FileExistsError(f"A different catalog already exists: {path}")
+
+                atomic_write_bytes(destination, payload, replace_existing=previous is not None,
+                                   before_replace=check_previous if previous is not None else None)
                 if job is not None:
-                    job.safe_output_path(destination)
-                    if job.catalog_matches(image_name, destination, payload):
-                        continue
-                # Fixed catalog filenames cannot be made unique without breaking
-                # playback. Preserve conflicting files and report the collision.
-                atomic_write_bytes(destination, payload, replace_existing=False)
-                if job is not None:
-                    job.checkpoint_catalog(image_name, destination)
+                    job.checkpoint_catalog(image_name, destination, digest)
         if job is not None:
             job.image(image_name)["catalogs_complete"] = True
             job.save()

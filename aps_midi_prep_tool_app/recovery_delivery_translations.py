@@ -171,6 +171,32 @@ RECOVERY_DELIVERY_TRANSLATIONS["Raw floppy image (*.img)"] = {
 
 _STATUS_LOCALES = ("es", "fr", "de", "it", "pt-BR", "bg", "nl", "pl", "ja", "ko", "zh-Hans")
 _STATUS_COPIES = {
+    "Some sectors could not be read. Songs may be damaged. Keep the original and use Save As Image to create a separate copy.": (
+        "No se pudieron leer algunos sectores. Las canciones podrían estar dañadas. Conserva el original y usa Guardar como imagen para crear una copia aparte.",
+        "Certains secteurs sont illisibles. Des morceaux peuvent être endommagés. Conservez l’original et utilisez Enregistrer sous forme d’image pour créer une copie séparée.",
+        "Einige Sektoren waren nicht lesbar. Stücke können beschädigt sein. Behalten Sie das Original und erstellen Sie mit „Als Image speichern“ eine separate Kopie.",
+        "Alcuni settori sono illeggibili. I brani potrebbero essere danneggiati. Conserva l’originale e usa Salva come immagine per creare una copia separata.",
+        "Não foi possível ler alguns setores. As músicas podem estar danificadas. Mantenha o original e use Salvar como imagem para criar uma cópia separada.",
+        "Някои сектори не можаха да бъдат прочетени. Песните може да са повредени. Запазете оригинала и използвайте „Запиши като образ“, за да създадете отделно копие.",
+        "Sommige sectoren waren onleesbaar. Nummers kunnen beschadigd zijn. Bewaar het origineel en maak met Opslaan als image een aparte kopie.",
+        "Nie udało się odczytać niektórych sektorów. Utwory mogą być uszkodzone. Zachowaj oryginał i użyj opcji Zapisz jako obraz, aby utworzyć osobną kopię.",
+        "一部のセクターを読み取れませんでした。曲が破損している可能性があります。元のファイルを残し、「イメージとして保存」で別のコピーを作成してください。",
+        "일부 섹터를 읽지 못했습니다. 곡이 손상되었을 수 있습니다. 원본을 유지하고 이미지로 저장을 사용하여 별도의 사본을 만드세요.",
+        "部分扇区无法读取。乐曲可能已损坏。请保留原件，并使用“另存为映像”创建单独的副本。",
+    ),
+    "The image was saved, but the working copy could not be refreshed. Reopen the saved image before making further changes.": (
+        "La imagen se guardó, pero no se pudo actualizar la copia de trabajo. Vuelve a abrir la imagen guardada antes de hacer más cambios.",
+        "L’image a été enregistrée, mais la copie de travail n’a pas pu être actualisée. Rouvrez l’image enregistrée avant toute autre modification.",
+        "Das Image wurde gespeichert, aber die Arbeitskopie konnte nicht aktualisiert werden. Öffnen Sie das gespeicherte Image vor weiteren Änderungen erneut.",
+        "L’immagine è stata salvata, ma non è stato possibile aggiornare la copia di lavoro. Riapri l’immagine salvata prima di apportare altre modifiche.",
+        "A imagem foi salva, mas não foi possível atualizar a cópia de trabalho. Reabra a imagem salva antes de fazer outras alterações.",
+        "Образът е записан, но работното копие не можа да бъде обновено. Отворете отново записания образ преди следващи промени.",
+        "De image is opgeslagen, maar de werkkopie kon niet worden bijgewerkt. Open de opgeslagen image opnieuw voordat u verdere wijzigingen aanbrengt.",
+        "Obraz zapisano, ale nie udało się odświeżyć kopii roboczej. Przed wprowadzeniem kolejnych zmian otwórz ponownie zapisany obraz.",
+        "イメージは保存されましたが、作業用コピーを更新できませんでした。さらに変更する前に、保存したイメージを開き直してください。",
+        "이미지를 저장했지만 작업 복사본을 새로 고치지 못했습니다. 추가로 변경하기 전에 저장된 이미지를 다시 여세요.",
+        "映像已保存，但无法刷新工作副本。请先重新打开已保存的映像，再继续更改。",
+    ),
     "Present": (
         "Presente", "Présent", "Vorhanden", "Presente", "Presente", "Наличен", "Aanwezig", "Obecny", "あり", "있음", "已存在",
     ),

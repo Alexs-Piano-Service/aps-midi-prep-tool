@@ -179,6 +179,7 @@ class SmartPianoSoftWorker(QThread):
         except Exception as exc:
             self.failed.emit({"error": str(exc), "cancelled": self.cancelled.is_set(),
                               "output": getattr(exc, "output_directory", None),
+                              "protected_output": getattr(exc, "protected_output", False),
                               "cd_read_error": getattr(exc, "cd_read_error", False),
                               "album": getattr(exc, "album_snapshot", None)})
 
@@ -792,7 +793,13 @@ class SmartPianoSoftDialog(QDialog):
         self.status.setText(self.text(status))
         self.details.appendPlainText(result["error"])
         if result.get("output"):
-            self._incomplete_output = Path(result["output"])
+            if result.get("protected_output"):
+                # Startup cleanup found contents that do not belong to us.
+                # Never offer to recursively discard that directory.
+                self.result_folder = Path(result["output"])
+                self.details.appendPlainText(self.text("retained", folder=str(self.result_folder)))
+            else:
+                self._incomplete_output = Path(result["output"])
         if cd_read_error:
             self.details.appendPlainText(self.text("cd_read_retry"))
         self.progress.setRange(0, 100)

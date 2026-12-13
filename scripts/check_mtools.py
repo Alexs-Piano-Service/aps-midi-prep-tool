@@ -6,6 +6,8 @@ import sys
 
 
 MTOOLS_COMMANDS = ("mformat", "mcopy", "mdir", "mdel", "mren")
+if sys.platform != "win32":
+    MTOOLS_COMMANDS += ("mattrib",)
 
 
 def main():

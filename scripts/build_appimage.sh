@@ -73,7 +73,7 @@ BUNDLE_LAME="${BUNDLE_LAME:-1}"
 BUNDLE_CDDA="${BUNDLE_CDDA:-1}"
 BUNDLE_FLUIDSYNTH="${BUNDLE_FLUIDSYNTH:-0}"
 GREASEWEAZLE_REQUIREMENT="${GREASEWEAZLE_REQUIREMENT:-git+https://github.com/keirf/greaseweazle.git@v1.23}"
-MTOOLS_COMMANDS=(mformat mcopy mdel mren mdir)
+MTOOLS_COMMANDS=(mformat mcopy mdel mren mdir mattrib)
 SOUNDFONT_PATH="${SOUNDFONT_PATH:-}"
 SOUNDFONT_CANDIDATES=(
     "$ROOT_DIR/aps_midi_prep_tool_app/soundfonts/default.sf2"

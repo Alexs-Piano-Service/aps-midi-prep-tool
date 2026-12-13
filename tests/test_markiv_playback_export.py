@@ -17,6 +17,7 @@ from aps_midi_prep_tool_app.disklavier_audio_decode import decode_disklavier_aud
 from aps_midi_prep_tool_app.eseq_converter import convert_midi_bytes_to_eseq_bytes
 from aps_midi_prep_tool_app.markiv_backup import backup
 from aps_midi_prep_tool_app.markiv_backup.library import scan_library
+from aps_midi_prep_tool_app.smart_pianosoft import parse_smart_pianosoft_song_catalog
 
 
 def _native_source(tmp_path, *, eseq=False, encoded=False):
@@ -125,6 +126,74 @@ def test_known_pair_uses_its_midi_while_cleaning_embedded_audio_control(tmp_path
     notes = [data[1] for _, data in read_midi_events(result.folder / midi_row['destination'])
              if data[0] == 0x90]
     assert notes == [60]  # Embedded track plays 67; the cataloged MIDI is selected.
+
+
+@pytest.mark.parametrize('missing', ['MIDI', 'WAV'])
+@pytest.mark.parametrize('association', ['same_stem', 'add_file'])
+def test_damaged_archive_never_substitutes_the_remaining_half_of_a_pair(tmp_path, missing, association):
+    _require_lame(MIDI_MP3)
+    source = _native_source(tmp_path, encoded=True)
+    album = source / 'songs/user/1'
+    (album / 'Good.mid').write_bytes((album / 'Song.mid').read_bytes())
+    if association == 'add_file':
+        (album / 'Song.wav').rename(album / 'Accompaniment.wav')
+    plan = scan_library(source)
+    if association == 'add_file':
+        song = next(item for item in plan.files if item.source.endswith('/Song.mid'))
+        song.metadata['add_file'] = 'Accompaniment.wav'
+    archive = backup.run_backup(plan, tmp_path / 'archives')
+    assert archive.status == 'complete'
+    damaged = next(item for item in plan.files if item.kind == missing and not item.source.endswith('/Good.mid'))
+    (archive.folder / damaged.destination).unlink()
+    recovered = scan_library(archive.folder)
+    assert set(recovered.scan_error_sources.values()) == {damaged.source}
+    assert all(item.original_source != damaged.source for item in recovered.files)
+
+    result = backup.run_backup(recovered, tmp_path / 'usb', archival_mode=False, generate_yamaha_catalogs=True)
+    manifest = _manifest(result)
+    assert result.status == 'incomplete'
+    assert result.decoded == 1
+    midi, = [row for row in manifest['derivatives'] if row['kind'] == 'MIDI']
+    assert midi['source'].endswith('/Good.mid')
+    assert not any(row['kind'] == 'MP3' for row in manifest['derivatives'])
+    issue, = manifest['playback_issues']
+    assert issue['code'] == ('missing_midi' if missing == 'MIDI' else 'missing_audio')
+    assert issue['midi_source'] == 'songs/user/1/Song.mid'
+    assert issue['audio_source'] == 'songs/user/1/' + ('Song.wav' if association == 'same_stem' else 'Accompaniment.wav')
+    catalog, = result.folder.rglob('PSONG.MNG')
+    song, = parse_smart_pianosoft_song_catalog(catalog.read_bytes())
+    assert song.filename == Path(midi['destination']).name
+
+
+@pytest.mark.parametrize('split', [False, True], ids=['usb-playback', 'archive-decode'])
+def test_catalog_excludes_verified_midi_half_of_failed_mp3_pair(tmp_path, monkeypatch, split):
+    _require_lame(MIDI_MP3)
+    from aps_midi_prep_tool_app import paired_audio
+
+    source = _native_source(tmp_path, encoded=True)
+    album = source / 'songs/user/1'
+    (album / 'Other.wav').write_bytes((album / 'Song.wav').read_bytes())
+    export = paired_audio.export_midi_mp3
+    removed = []
+
+    def lose_mp3(*args, **kwargs):
+        output = export(*args, **kwargs)
+        if not removed:
+            removed.append(Path(str(args[2]) + '.mp3'))
+            removed[0].unlink()
+        return output
+
+    monkeypatch.setattr(paired_audio, 'export_midi_mp3', lose_mp3)
+    result = backup.run_backup(scan_library(source), tmp_path / 'prepared', archival_mode=split,
+                               split_audio=split, generate_yamaha_catalogs=True)
+    assert result.status == 'incomplete' and result.decoded == 1
+    rows = _manifest(result)['derivatives']
+    assert [row['status'] for row in rows if row['kind'] == 'MIDI'] == ['verified', 'verified']
+    assert [row['status'] for row in rows if row['kind'] == 'MP3'] == ['failed', 'verified']
+    catalog, = result.folder.rglob('PSONG.MNG')
+    song, = parse_smart_pianosoft_song_catalog(catalog.read_bytes())
+    assert (catalog.parent / song.filename).with_suffix('.mp3').is_file()
+    assert 'Prepared songs: 1' in (result.folder / 'README.txt').read_text()
 
 
 def test_existing_encoded_wav_keeps_identical_bytes_for_encoded_output(tmp_path):
@@ -324,3 +393,87 @@ def test_legacy_split_option_prepares_existing_backup(tmp_path):
     result = backup.run_backup(scan_library(original.folder), tmp_path / 'output', split_audio=True)
     assert result.status == 'complete' and result.decoded == 1, result.errors
     assert backup.verify_backup(result.folder) == []
+
+
+@pytest.mark.parametrize('messages, reason', [
+    ([b'\xb0\x07\x7f'], 'no played notes'),
+    ([b'\x90\x3c\x40'], 'active notes'),
+    ([b'\x90\x3c\x40', b'\x90\x3c\x40', b'\x80\x3c\x00'], 'active notes'),
+    ([b'\x90\x3c\x40', b'\x81\x3c\x00', b'\xb1\x7b\x00'], 'active notes'),
+])
+def test_invalid_performance_cannot_replace_embedded_piano(tmp_path, messages, reason):
+    source = _native_source(tmp_path, encoded=True)
+    album = source / 'songs/user/1'
+    midi = mido.MidiFile(type=0)
+    midi.tracks.append(mido.MidiTrack(mido.Message.from_bytes(data) for data in messages))
+    midi.save(album / 'Song.mid')
+
+    result = backup.run_backup(scan_library(source), tmp_path / 'output', audio_output=ENCODED_WAV)
+    assert result.status == 'incomplete' and result.decoded == 0
+    assert any(reason in error for error in result.errors)
+    manifest = _manifest(result)
+    assert not manifest['derivatives']
+    for row in manifest['files']:
+        assert (result.folder / row['destination']).read_bytes() == (source / row['source']).read_bytes()
+
+
+@pytest.mark.parametrize('paired', [True, False])
+def test_extra_smf_chunks_are_skipped_only_during_playback(tmp_path, paired):
+    source = _native_source(tmp_path)
+    album = source / 'songs/user/1'
+    path = album / 'Song.mid'
+    midi = mido.MidiFile(path)
+    midi.type = 1
+    midi.tracks.insert(0, mido.MidiTrack([mido.MetaMessage('track_name', name='Conductor')]))
+    midi.save(path)
+    original = path.read_bytes()
+    second = original.index(b'MTrk', 18)
+    payload = original[:second] + b'Xtra\x00\x00\x00\x08MTrkJunk' + original[second:] + b'trailer'
+    path.write_bytes(payload)
+    if not paired:
+        (album / 'Song.wav').unlink()
+    plan = scan_library(source)
+    if paired:
+        next(item for item in plan.files if item.kind == 'MIDI').metadata['type'] = 'AUDIO'
+
+    result = backup.run_backup(plan, tmp_path / 'output', audio_output=ENCODED_WAV)
+    assert (result.status, result.decoded) == ('complete', 1), result.errors
+    manifest = _manifest(result)
+    original = next(row for row in manifest['files'] if row['kind'] == 'MIDI')
+    assert (result.folder / original['destination']).read_bytes() == path.read_bytes() == payload
+    derivative, = manifest['derivatives']
+    playback = result.folder / derivative['destination']
+    if paired:
+        decoded = decode_disklavier_audio(playback, tmp_path / 'decoded.wav')
+        assert any(event.data == b'\x90\x3c\x46' for event in decoded.events)
+    else:
+        assert playback.read_bytes() == payload
+    assert backup.verify_backup(result.folder) == []
+
+
+def test_verify_and_reopen_require_both_recorded_halves_of_a_pair(tmp_path):
+    _require_lame(MIDI_MP3)
+    result = backup.run_backup(scan_library(_native_source(tmp_path)), tmp_path / 'archive', audio_output=MIDI_MP3)
+    assert result.status == 'complete' and not backup.verify_backup(result.folder)
+    manifest = _manifest(result)
+    midi, mp3 = manifest['derivatives']
+    outcome = next(record['playback_prepare'] for record in manifest['files'] if record['kind'] == 'MIDI')
+    path = result.folder / 'manifest.json'
+
+    def rejected():
+        path.write_text(json.dumps(manifest))
+        assert backup.verify_backup(result.folder)
+        with pytest.raises(ValueError):
+            scan_library(result.folder)
+
+    mp3['audio_source'] = midi['source']
+    rejected()
+    mp3['audio_source'] = midi['audio_source']
+    mp3['kind'] = 'MIDI'
+    rejected()
+    mp3['kind'] = 'MP3'
+    manifest['derivatives'].remove(mp3)
+    (result.folder / mp3['destination']).unlink()
+    rejected()
+    outcome['destinations'].remove(mp3['destination'])
+    rejected()

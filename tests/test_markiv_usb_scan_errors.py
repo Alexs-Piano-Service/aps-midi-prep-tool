@@ -193,3 +193,98 @@ def test_archive_with_unsafe_diagnostic_files_can_prepare_intact_music(
     assert set(plan.scan_error_sources.values()) == set(unavailable)
     assert all(item.original_source not in unavailable for item in plan.files)
     _assert_scan_error_policy(plan, tmp_path, music_failure)
+
+
+@pytest.mark.parametrize('legacy', [False, True])
+@pytest.mark.parametrize('music_failure', [False, True])
+def test_source_inventory_gaps_survive_archive_reopening(tmp_path, monkeypatch, legacy, music_failure):
+    source, names = _source(tmp_path, music_failure)
+    denied = {(source / name).parent for name in names}
+    scandir = library.os.scandir
+
+    def inaccessible(path):
+        if Path(path) in denied:
+            raise PermissionError(errno.EACCES, 'Synthetic access denied', str(path))
+        return scandir(path)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(library.os, 'scandir', inaccessible)
+        original = library.scan_library(source)
+    archive = backup.run_backup(original, tmp_path / 'archives')
+    assert archive.status == 'incomplete'
+    if legacy:
+        path = archive.folder / 'manifest.json'
+        manifest = json.loads(path.read_text())
+        del manifest['scan_errors'], manifest['scan_error_sources']
+        path.write_text(json.dumps(manifest))
+
+    reopened = library.scan_library(archive.folder)
+    assert reopened.scan_errors == original.scan_errors
+    assert reopened.scan_error_sources == original.scan_error_sources
+    result = backup.run_backup(reopened, tmp_path / 'usb', archival_mode=False)
+    assert result.status == ('incomplete' if music_failure else 'complete')
+    assert result.decoded == 1
+    readme = (result.folder / 'README.txt').read_text()
+    assert 'SOURCE ARCHIVE INCOMPLETE' in readme
+    assert 'songs/DiAg' not in readme
+    assert str(source) not in readme
+    if music_failure:
+        assert 'songs/user/2' in readme and 'Status: INCOMPLETE' in readme
+        assert any('songs/user/2' in error for error in result.errors)
+        assert backup.verify_backup(result.folder)
+    else:
+        assert not result.errors and not backup.verify_backup(result.folder)
+
+
+@pytest.mark.parametrize('damage', ['duplicate', 'source', 'case', 'file_count', 'album_bytes',
+                                     'total_bytes', 'copied', 'verified', 'converted', 'decoded', 'audio_skipped'])
+def test_verify_and_reopen_agree_on_original_identities_and_counts(tmp_path, damage):
+    source, _ = _source(tmp_path, False)
+    archive = backup.run_backup(library.scan_library(source), tmp_path / 'archives')
+    assert archive.status == 'complete' and not backup.verify_backup(archive.folder)
+    path = archive.folder / 'manifest.json'
+    manifest = json.loads(path.read_text())
+    first, second = manifest['files']
+    if damage == 'duplicate':
+        (archive.folder / second['destination']).unlink()
+        manifest['files'][1] = first.copy()
+    elif damage == 'source':
+        second['source'] = first['source']
+    elif damage == 'case':
+        second['destination'] = first['destination'].swapcase()
+    elif damage in ('file_count', 'album_bytes'):
+        manifest['albums'][0]['file_count' if damage == 'file_count' else 'total_bytes'] += 1
+    else:
+        manifest[damage] += 1
+    path.write_text(json.dumps(manifest))
+    assert backup.verify_backup(archive.folder)
+    with pytest.raises(ValueError):
+        library.scan_library(archive.folder)
+
+
+def test_legacy_conversion_error_does_not_become_a_missing_album(tmp_path):
+    source, _ = _source(tmp_path, False)
+    archive = backup.run_backup(library.scan_library(source), tmp_path / 'archives')
+    path = archive.folder / 'manifest.json'
+    manifest = json.loads(path.read_text())
+    del manifest['scan_errors'], manifest['scan_error_sources']
+    failure = 'Old.FIL: E-SEQ conversion failed'
+    manifest.update(status='incomplete', errors=[failure], conversion_errors=[failure])
+    path.write_text(json.dumps(manifest))
+
+    plan = library.scan_library(archive.folder)
+    assert not plan.scan_errors and plan.source_archive_incomplete
+    result = backup.run_backup(plan, tmp_path / 'usb', archival_mode=False)
+    assert result.status == 'complete' and not result.errors
+    assert 'SOURCE ARCHIVE INCOMPLETE' in (result.folder / 'README.txt').read_text()
+
+
+def test_usb_verification_checks_recorded_playback_album(tmp_path):
+    source, _ = _source(tmp_path, False)
+    usb = backup.run_backup(library.scan_library(source), tmp_path / 'usb', archival_mode=False)
+    assert not backup.verify_backup(usb.folder)
+    path = usb.folder / 'manifest.json'
+    manifest = json.loads(path.read_text())
+    manifest['albums'][0]['playback_destination'] = 'Another album'
+    path.write_text(json.dumps(manifest))
+    assert any('playback destination' in error for error in backup.verify_backup(usb.folder))

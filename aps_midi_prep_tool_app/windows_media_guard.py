@@ -10,11 +10,77 @@ establish a fresh baseline. An unavailable or malformed counter must stop the
 save; a matching serial number or file listing cannot replace this check.
 """
 
+import hashlib
+
 
 _FILE_READ_ATTRIBUTES = 0x0080
 _FILE_SHARE_ALL = 0x0007
 _OPEN_EXISTING = 3
 _IOCTL_STORAGE_CHECK_VERIFY2 = 0x002D0800
+_GENERIC_READ = 0x80000000
+_DELETE = 0x00010000
+_FILE_FLAG_OPEN_REPARSE_POINT = 0x00200000
+_FILE_DISPOSITION_INFO = 4
+
+
+def delete_checked_original(path, windows_api, *, size, sha256, before_delete):
+    """Compare and remove the same exclusively held file, or leave it intact.
+
+    Do not delete by pathname after the check. FileDispositionInfo lets us
+    request deletion on this handle only after all checks have succeeded.
+    https://learn.microsoft.com/windows/win32/api/fileapi/nf-fileapi-setfileinformationbyhandle
+    """
+    ctypes, _wintypes, kernel32 = windows_api
+    dword, pointer = ctypes.c_uint32, ctypes.c_void_p
+    kernel32.CreateFileW.argtypes = [ctypes.c_wchar_p, dword, dword, pointer, dword, dword, pointer]
+    kernel32.CreateFileW.restype = pointer
+    kernel32.GetFileSizeEx.argtypes = [pointer, ctypes.POINTER(ctypes.c_int64)]
+    kernel32.GetFileSizeEx.restype = ctypes.c_int
+    kernel32.ReadFile.argtypes = [pointer, pointer, dword, ctypes.POINTER(dword), pointer]
+    kernel32.ReadFile.restype = ctypes.c_int
+    kernel32.SetFileInformationByHandle.argtypes = [pointer, ctypes.c_int, pointer, dword]
+    kernel32.SetFileInformationByHandle.restype = ctypes.c_int
+    kernel32.CloseHandle.argtypes = [pointer]
+    kernel32.CloseHandle.restype = ctypes.c_int
+
+    # Zero sharing blocks existing and new writers, renames and replacements.
+    handle = kernel32.CreateFileW(
+        str(path), _GENERIC_READ | _DELETE, 0, None, _OPEN_EXISTING,
+        _FILE_FLAG_OPEN_REPARSE_POINT, None,
+    )
+    if handle is None or handle == pointer(-1).value:
+        raise ctypes.WinError(ctypes.get_last_error())
+    try:
+        length = ctypes.c_int64()
+        if not kernel32.GetFileSizeEx(handle, ctypes.byref(length)):
+            raise ctypes.WinError(ctypes.get_last_error())
+        if length.value != size:
+            return False
+        if sha256 is not None:
+            digest = hashlib.sha256()
+            remaining = size
+            buffer = ctypes.create_string_buffer(64 * 1024)
+            count = dword()
+            while remaining:
+                requested = min(remaining, len(buffer))
+                if not kernel32.ReadFile(handle, buffer, requested, ctypes.byref(count), None):
+                    raise ctypes.WinError(ctypes.get_last_error())
+                if not 0 < count.value <= requested:
+                    return False
+                digest.update(buffer[:count.value])
+                remaining -= count.value
+            if digest.hexdigest() != sha256:
+                return False
+        before_delete()
+        disposition = ctypes.c_ubyte(1)  # FILE_DISPOSITION_INFO contains a single BOOLEAN.
+        if not kernel32.SetFileInformationByHandle(
+            handle, _FILE_DISPOSITION_INFO, ctypes.byref(disposition), ctypes.sizeof(disposition),
+        ):
+            raise ctypes.WinError(ctypes.get_last_error())
+    finally:
+        if not kernel32.CloseHandle(handle):
+            raise ctypes.WinError(ctypes.get_last_error())
+    return True
 
 
 class WindowsMediaGuard:

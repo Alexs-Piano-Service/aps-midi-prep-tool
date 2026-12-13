@@ -1,11 +1,37 @@
 """Use actual Windows file attributes and replacement on disposable host files."""
 
+import hashlib
 import json
+import os
 from types import SimpleNamespace
 
 import pytest
 
 from aps_midi_prep_tool_app import floppy_image as image
+
+
+def test_checked_deletion_excludes_other_writers_and_renames(tmp_path):
+    path = tmp_path / "SONG.MID"
+    independent = tmp_path / "EDIT.MID"
+    original = b"original song"
+    path.write_bytes(original)
+    independent.write_bytes(b"another recording")
+    attempts = []
+
+    def before_delete():
+        with pytest.raises(PermissionError):
+            path.write_bytes(b"new version")
+        with pytest.raises(PermissionError):
+            os.replace(independent, path)
+        attempts.append(path)
+
+    assert image.windows_media_guard.delete_checked_original(
+        path, image._windows_ctypes(), size=len(original),
+        sha256=hashlib.sha256(original).hexdigest(), before_delete=before_delete,
+    )
+    assert attempts == [path]
+    assert not path.exists()
+    assert independent.read_bytes() == b"another recording"
 
 
 @pytest.mark.parametrize("deny_clear", [False, True])

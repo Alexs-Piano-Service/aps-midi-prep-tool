@@ -85,3 +85,19 @@ def test_recorded_volume_after_reset_is_still_scaled():
                     (0, b"\x90\x3c\x50"), (240, b"\x80\x3c\x00")])
     prepared = main_window._filter_midi_bytes_to_channels(source, {1}, {1: 50})
     assert _settings_at_notes(prepared)[0][-1] == {"program": 0, "volume": 40}
+
+
+def test_split_reset_releases_sustain_and_restores_overrides_only_after_termination():
+    packets = [(360, b"\xF0\x02\x7E\x7F"), (480, b"\xF7\x03\x09\x01\xF7")]
+    source = _midi(packets, [
+        (0, b"\x90\x3C\x64"), (120, b"\xB0\x40\x7F"), (240, b"\x80\x3C\x00"),
+        (600, b"\xB0\x40\x7F"), (720, b"\xB0\x40\x00"),
+    ])
+    inspected = main_window._inspect_midi_bytes(source)
+    notes = main_window._notes_with_sustain_pedal(inspected["notes"], inspected["pedals"])
+    assert notes[0]["end_sec"] == .5
+    prepared = main_window._filter_midi_bytes_to_channels(source, {1}, {1: 50}, {1: 16})
+    late_events = [(event[0], event[-1]) for event, port in _routed_events(prepared)[1]
+                   if 360 <= event[0] <= 480]
+    assert late_events == packets + [(480, raw) for raw in
+                                      (b"\xb0\x00\x00", b"\xb0\x20\x00", b"\xc0\x10", b"\xb0\x07\x40")]

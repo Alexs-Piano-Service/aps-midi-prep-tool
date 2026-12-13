@@ -243,6 +243,7 @@ class EseqTimingHint:
 class EseqHeaderHint:
     slice_27_77: bytes | None = None
     prefix_00_stream: bytes | None = None
+    source_note_mask: int | None = None
 
 
 def _looks_like_electone_evt_file(file_path, header):
@@ -269,15 +270,20 @@ def _looks_like_electone_evt_file(file_path, header):
     )
 
 
+def is_eseq_header(file_path, header):
+    """Identify E-SEQ from a file prefix, excluding Electone EVT containers."""
+    return (
+        len(header) >= 15
+        and header[7:15] == ESEQ_SIGNATURE
+        and not _looks_like_electone_evt_file(file_path, header)
+    )
+
+
 def is_eseq_file(file_path):
     try:
         with open(file_path, "rb") as handle:
             header = handle.read(ELECTONE_EVT_HEADER_SIZE)
-        return (
-            len(header) >= 15
-            and header[7:15] == ESEQ_SIGNATURE
-            and not _looks_like_electone_evt_file(file_path, header)
-        )
+        return is_eseq_header(file_path, header)
     except OSError:
         return False
 
@@ -746,6 +752,14 @@ def parse_eseq_bytes(eseq_bytes, filename=""):
     or physical-EOF fallback applies. Incomplete commands are rejected. Without
     a filename, container detection retains the byte-only behavior.
     """
+    return _parse_eseq_bytes(eseq_bytes, filename, include_midi_timing=False)
+
+
+def _parse_eseq_bytes(eseq_bytes, filename, *, include_midi_timing):
+    # During MIDI export, retain timing commands in stream order. Grouping
+    # them ahead of all events at a tick can split a SysEx message just
+    # before its terminating continuation packet. Tick zero uses the final
+    # effective header values.
     if len(eseq_bytes) < CLAVINOVA_MDA_HEADER_SIZE:
         raise EseqConversionError("File is too small to be a valid Yamaha E-SEQ file.")
     if eseq_bytes[7:15] != ESEQ_SIGNATURE:
@@ -814,7 +828,10 @@ def parse_eseq_bytes(eseq_bytes, filename=""):
             pos += 2
             # Match Yamaha's integer microsecond header clock. Every FB is
             # relative to that original clock, not the preceding FB.
-            tempo_events.append((abs_tick, max(1, initial_mpqn * 1000 // factor)))
+            mpqn = max(1, initial_mpqn * 1000 // factor)
+            tempo_events.append((abs_tick, mpqn))
+            if include_midi_timing and abs_tick:
+                events.append((abs_tick, 0, _write_midi_tempo(mpqn)))
             continue
 
         if status == 0xF9:
@@ -828,6 +845,8 @@ def parse_eseq_bytes(eseq_bytes, filename=""):
             if last_time_signature != marker[1:]:
                 time_signature_events.append(marker)
                 last_time_signature = marker[1:]
+                if include_midi_timing and abs_tick:
+                    events.append((abs_tick, 0, _write_midi_time_signature(numerator, denominator_power)))
             continue
 
         if status == 0xFF:
@@ -963,27 +982,24 @@ def convert_eseq_bytes_to_midi_bytes(
     include_conversion_text=True,
 ):
     midi_metadata_policy = _normalize_midi_metadata_policy(midi_metadata_policy)
-    parsed = parse_eseq_bytes(eseq_bytes, filename)
+    parsed = _parse_eseq_bytes(eseq_bytes, filename, include_midi_timing=True)
     track_events = []
-    event_sequence = 0
     title_candidate = title_override if title_override is not None else parsed.title
     title = title_candidate if title_candidate and title_candidate.strip() else "Yamaha File"
 
     def add_track_event(abs_tick, raw):
-        nonlocal event_sequence
-        track_events.append((abs_tick, event_sequence, raw))
-        event_sequence += 1
+        track_events.append((abs_tick, raw))
 
     initial_mpqn = _effective_initial_mpqn(parsed.tempo_events)
     add_track_event(0, _write_midi_tempo(initial_mpqn))
-    if parsed.time_signature_events:
-        numerator, denominator_power = DEFAULT_TIME_SIGNATURE
-        for tick, next_numerator, next_denominator in parsed.time_signature_events:
-            if tick == 0:
-                numerator, denominator_power = next_numerator, next_denominator
-        add_track_event(0, _write_midi_time_signature(numerator, denominator_power))
-    else:
-        numerator, denominator_power = DEFAULT_TIME_SIGNATURE
+    # MDA can have its first meter change later, without an initial meter.
+    initial_meter = None
+    for tick, numerator, denominator_power in parsed.time_signature_events:
+        if tick:
+            break
+        initial_meter = (numerator, denominator_power)
+    if initial_meter:
+        add_track_event(0, _write_midi_time_signature(*initial_meter))
     add_track_event(0, _write_midi_key_signature(*DEFAULT_KEY_SIGNATURE))
     add_track_event(0, _write_midi_track_name(title))
     if include_conversion_text:
@@ -1008,27 +1024,18 @@ def convert_eseq_bytes_to_midi_bytes(
                 f"source_title_blank={1 if not parsed.title.strip() else 0}"
             ),
         )
-        add_track_event(
-            0,
-            _write_midi_text(
-                f"{_ESEQ_HEADER_META_PREFIX} slice27_77="
-                f"{bytes(eseq_bytes[ESEQ_ORDER_KEY_START:ESEQ_TITLE_END + 1]).hex()} "
-                f"prefix00_stream="
-                f"{bytes(eseq_bytes[:stream_start]).hex()}"
-            ),
-        )
-
-    # Source order decides the effective state at a shared tick; an A/B/A
-    # sequence must keep its final A even though that value occurred earlier.
-    for tick, mpqn in parsed.tempo_events:
-        if tick == 0:
-            continue
-        add_track_event(tick, _write_midi_tempo(mpqn))
-
-    for tick, numerator, denominator_power in parsed.time_signature_events:
-        if tick == 0:
-            continue
-        add_track_event(tick, _write_midi_time_signature(numerator, denominator_power))
+        # MDA events start where a FIL would store its 32-byte title.
+        prefix = bytes(eseq_bytes[:stream_start])
+        fields = [_ESEQ_HEADER_META_PREFIX]
+        if container_variant != ESEQ_CONTAINER_CLAVINOVA_MDA:
+            fields.append(f"slice27_77={prefix[ESEQ_ORDER_KEY_START:ESEQ_TITLE_END + 1].hex()}")
+        if container_variant == ESEQ_CONTAINER_DISKLAVIER:
+            # Some imported flags are opaque or unset. Remember the actual
+            # routing separately so an unchanged song retains those bytes.
+            source_flags = analyze_eseq_playback_flags(raw for _, _, raw in parsed.events)
+            fields.append(f"source_note_mask={source_flags.note_channel_mask:04X}")
+        fields.append(f"prefix00_stream={prefix.hex()}")
+        add_track_event(0, _write_midi_text(" ".join(fields)))
 
     cc7_indexes = _cc7_indexes_for_policy(parsed.events, cc7_policy)
     for index, (abs_tick, order, raw) in enumerate(parsed.events):
@@ -1039,11 +1046,7 @@ def convert_eseq_bytes_to_midi_bytes(
             raw = _encode_midi_sysex_event(raw)
         add_track_event(abs_tick, raw)
 
-    track_events.sort(key=lambda item: (item[0], item[1]))
-    track_bytes = _build_midi_track(
-        ((abs_tick, raw) for abs_tick, _, raw in track_events),
-        end_tick=parsed.end_tick,
-    )
+    track_bytes = _build_midi_track(track_events, end_tick=parsed.end_tick)
     header = struct.pack(">4sIHHH", b"MThd", 6, 0, 1, ESEQ_MIDI_DIVISION)
     return header + struct.pack(">4sI", b"MTrk", len(track_bytes)) + track_bytes
 
@@ -1175,11 +1178,17 @@ def _extract_eseq_header_hint(merged_events):
     expected_length = ESEQ_TITLE_END + 1 - ESEQ_ORDER_KEY_START
     header_slice = None
     header_prefix = None
+    source_note_mask = None
     for _, _, _, raw in merged_events:
         text = _decode_midi_meta_text(raw).strip()
         if not text.startswith(_ESEQ_HEADER_META_PREFIX):
             continue
         for token in text[len(_ESEQ_HEADER_META_PREFIX):].strip().split():
+            if token.startswith("source_note_mask="):
+                value = token.split("=", 1)[1]
+                if len(value) == 4 and all(char in "0123456789abcdefABCDEF" for char in value):
+                    source_note_mask = int(value, 16)
+                continue
             if token.startswith("slice27_77="):
                 value = token.split("=", 1)[1].strip()
                 try:
@@ -1195,12 +1204,19 @@ def _extract_eseq_header_hint(merged_events):
                     candidate = bytes.fromhex(value)
                 except ValueError:
                     continue
-                if len(candidate) >= ESEQ_HEADER_SIZE and candidate[7:15] == ESEQ_SIGNATURE:
+                if candidate[7:15] != ESEQ_SIGNATURE:
+                    continue
+                if len(candidate) == CLAVINOVA_MDA_HEADER_SIZE:
+                    # Older exports also stored a FIL slice containing MDA
+                    # events. Retain E-SEQ provenance but no FIL header fields.
+                    return EseqHeaderHint()
+                if len(candidate) >= ESEQ_HEADER_SIZE:
                     header_prefix = candidate
         if header_slice is not None or header_prefix is not None:
             return EseqHeaderHint(
                 slice_27_77=header_slice,
                 prefix_00_stream=header_prefix,
+                source_note_mask=source_note_mask,
             )
     return None
 
@@ -1428,13 +1444,24 @@ def _build_time_signature_markers(time_signature_events, last_tick):
     ]
 
 
+_GENERATED_BARLINE_ORDER = 1
+
+
 def _iter_eseq_stream_parts(combined_events, last_tick, visible_before, visible_after):
     """Plan delays and payloads without allocating the encoded delays."""
     previous_tick = 0
     first_nonzero_delta = True
     sysex_open = False
-    for abs_tick, _, raw in combined_events:
+    for abs_tick, order, raw in combined_events:
         if sysex_open and raw[:1] != b"\xF7":
+            # Generated barlines can be omitted. Never drop or transmit
+            # an explicit timing command as part of the SysEx payload.
+            if order == _GENERATED_BARLINE_ORDER and raw[:1] == b"\xF9":
+                continue
+            if raw[:1] in (b"\xF9", b"\xFB"):
+                raise EseqConversionError(
+                    "Cannot preserve a tempo or meter change during MIDI SysEx continuation packets in E-SEQ."
+                )
             raise EseqConversionError(
                 "Cannot preserve an event interleaved with MIDI SysEx continuation packets in E-SEQ."
             )
@@ -1631,13 +1658,13 @@ def convert_midi_bytes_to_eseq_bytes(
             raw = replacements.get(index, raw)
             if raw is not None:
                 prepared_events.append((tick, track, order, raw))
+        pedals = YamahaPedalConverter(controllers) if controllers else None
         result = build_legacy_eseq_bytes(
             prepared_events, division,
             title=_choose_eseq_title(merged_events, title_override, filename_hint),
             filename_hint=filename_hint,
-            channel_message_transform=(
-                YamahaPedalConverter(controllers).convert_message if controllers else None
-            ),
+            channel_message_transform=pedals.convert_message if pedals else None,
+            sysex_observer=pedals.observe_sysex if pedals else None,
         )
         if use_yamaha_pedals:
             # Describe the emitted data, including synthesized binary events
@@ -1655,30 +1682,36 @@ def convert_midi_bytes_to_eseq_bytes(
     if controllers:
         merged_events = list(_yamaha_pedal_events(merged_events, controllers))
     normalized_events = []
-    tempo_events = []
+    tempo_by_tick = {}
     time_signature_events = []
-    event_sequence = 0
+    tempo_orders = {}
+    meter_orders = {}
 
-    for abs_tick, _, _, raw in merged_events:
+    # Reserve order zero for F1 and one for synthetic barlines. Explicit
+    # timing changes retain their place relative to packets at the same tick.
+    for event_sequence, (abs_tick, _, _, raw) in enumerate(merged_events, start=2):
         scaled_tick = _rescale_tick(abs_tick, division, ESEQ_MIDI_DIVISION)
 
         if raw[:2] == b"\xFF\x51":
             meta_len, payload_start = _read_vlq_from_bytes(raw, 2)
             payload = raw[payload_start:payload_start + meta_len]
-            tempo_events.append((scaled_tick, int.from_bytes(payload, "big")))
+            # Distinct input ticks can round to the same E-SEQ tick. Only
+            # the final tempo applies, including a return to the base at zero.
+            tempo_by_tick[scaled_tick] = int.from_bytes(payload, "big")
+            tempo_orders[scaled_tick] = event_sequence
             continue
 
         if raw[:2] == b"\xFF\x58":
             meta_len, payload_start = _read_vlq_from_bytes(raw, 2)
             payload = raw[payload_start:payload_start + meta_len]
             time_signature_events.append((scaled_tick, payload[0], payload[1]))
+            meter_orders[scaled_tick] = event_sequence
             continue
 
         if raw[:2] == b"\xFF\x20":
             meta_len, payload_start = _read_vlq_from_bytes(raw, 2)
             payload = raw[payload_start:payload_start + meta_len]
             normalized_events.append((scaled_tick, event_sequence, b"\xFF" + payload))
-            event_sequence += 1
             continue
 
         if raw and raw[0] == 0xFF:
@@ -1686,13 +1719,11 @@ def convert_midi_bytes_to_eseq_bytes(
 
         if raw and raw[0] in (0xF0, 0xF7):
             normalized_events.append((scaled_tick, event_sequence, _decode_midi_sysex_event(raw)))
-            event_sequence += 1
             continue
 
         normalized_events.append((scaled_tick, event_sequence, raw))
-        event_sequence += 1
 
-    tempo_events.sort(key=lambda item: item[0])
+    tempo_events = sorted(tempo_by_tick.items())
     time_signature_events.sort(key=lambda item: item[0])
     normalized_events.sort(key=lambda item: (item[0], item[1]))
     cc7_indexes = _cc7_indexes_for_policy(normalized_events, cc7_policy)
@@ -1748,29 +1779,7 @@ def convert_midi_bytes_to_eseq_bytes(
             last_real_event_tick = max(tick for tick, _, _ in normalized_events)
             last_tick = max(last_tick, last_real_event_tick + int(desired_after))
 
-    sysex_intervals = []
-    sysex_start_tick = None
-    for tick, _order, raw in normalized_events:
-        if raw[:1] == b"\xF0" and not raw[1:].endswith(b"\xF7"):
-            sysex_start_tick = tick
-        elif raw[:1] == b"\xF7" and raw[1:].endswith(b"\xF7"):
-            sysex_intervals.append((sysex_start_tick, tick))
-            sysex_start_tick = None
-
-    def inside_sysex(tick):
-        return any(start < tick <= end for start, end in sysex_intervals)
-
-    # Tempo/meter commands cannot occur within an E-SEQ SysEx body. They
-    # would be mistaken for transmitted payload. Repeated generated barlines
-    # can simply be omitted; actual input changes must be reported instead.
-    if any(inside_sysex(tick) for tick, _mpqn in tempo_events) or any(
-        inside_sysex(tick) for tick, _numerator, _denominator in time_signature_events
-    ):
-        raise EseqConversionError(
-            "Cannot preserve a tempo or meter change during MIDI SysEx continuation packets in E-SEQ."
-        )
     marker_events = _build_time_signature_markers(time_signature_events, last_tick) if time_signature_events else []
-    marker_events = [event for event in marker_events if not inside_sysex(event[0])]
     if timing_hint and normalized_events and (
         timing_hint.visible_before_ticks is None or timing_hint.visible_before_ticks > 0
     ):
@@ -1808,9 +1817,11 @@ def convert_midi_bytes_to_eseq_bytes(
                 for tick, numerator, denominator_power in marker_events:
                     shifted[max(first_stream_tick, tick)] = (numerator, denominator_power)
                 marker_events = [(tick, *meter) for tick, meter in sorted(shifted.items())]
-            marker_events = [event for event in marker_events if not inside_sysex(event[0])]
     combined_events = [(0, 0, b"\xF1\x00")]
-    combined_events.extend((tick, 1, b"\xF9" + bytes([numerator, denominator_power])) for tick, numerator, denominator_power in marker_events)
+    combined_events.extend(
+        (tick, meter_orders.get(tick, _GENERATED_BARLINE_ORDER), b"\xF9" + bytes([numerator, denominator_power]))
+        for tick, numerator, denominator_power in marker_events
+    )
 
     for tick, mpqn in tempo_events:
         if mpqn <= 0:
@@ -1818,9 +1829,9 @@ def convert_midi_bytes_to_eseq_bytes(
         factor = max(1, min(round(Fraction((60_000_000 // base_bpm) * 1000, mpqn)), ESEQ_DELAY15_MAX))
         if tick == 0 and factor == 1000:
             continue
-        combined_events.append((tick, 2, b"\xFB" + _encode_15(factor)))
+        combined_events.append((tick, tempo_orders[tick], b"\xFB" + _encode_15(factor)))
 
-    combined_events.extend((tick, order + 10, raw) for tick, order, raw in normalized_events)
+    combined_events.extend(normalized_events)
     combined_events.sort(key=lambda item: (item[0], item[1]))
     playback_flags = analyze_eseq_playback_flags(raw for _tick, _order, raw in normalized_events)
 
@@ -1906,6 +1917,13 @@ def convert_midi_bytes_to_eseq_bytes(
         # flag values and unrelated/opaque imported metadata.
         if controllers and playback_flags.has_half_pedal and not header[0x51]:
             header[0x51] = 1
+        # Older archival MIDI lacks the measured source mask. Its header
+        # mask is the only available record of the original routing.
+        original_mask = header_hint.source_note_mask
+        if original_mask is None:
+            original_mask = int.from_bytes(header[0x54:0x56], "little")
+        if original_mask != playback_flags.note_channel_mask:
+            header[0x54:0x56] = playback_flags.note_channel_mask.to_bytes(2, "little")
     return _pad_eseq_output(bytes(header) + bytes(stream))
 
 

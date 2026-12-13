@@ -8,6 +8,7 @@ import re
 import textwrap
 
 from . import APP_NAME, COMPANY_NAME
+from .library import SOURCE_ARCHIVE_WARNING
 from ..app_info import APP_DISPLAY_VERSION
 
 
@@ -54,6 +55,11 @@ def _report_entries(manifest, messages):
 
     def clean(message):
         text = _line(message)
+        source = manifest.get('scan_error_sources', {}).get(message)
+        if source and text.startswith('Could not scan '):
+            # Reopened archives have a different root. Show the affected
+            # album without disclosing the previous workstation's path.
+            text = f'Could not scan {_line(source)}: {text.rsplit(": ", 1)[-1]}'
         for identity in ordered:
             text = text.replace(identity, identities[identity])
         if source_root:
@@ -91,6 +97,26 @@ def _report_entries(manifest, messages):
     return entries
 
 
+def playback_groups(manifest):
+    """Yield each source's outputs and completion state for catalogs and notes."""
+    # A verified MIDI half of a failed pair is not a successfully prepared song.
+    # Group by conversion because an archive may also contain an independent
+    # E-SEQ conversion of the same performance.
+    groups = defaultdict(list)
+    for record in manifest.get('derivatives', []):
+        if record.get('kind') in {'MIDI', 'MP3', 'WAV'}:
+            groups[(record.get('source'), record.get('conversion'))].append(record)
+    originals = {record.get('source'): record for record in manifest.get('files', [])}
+    for (source, conversion), group in groups.items():
+        original = originals.get(source, {})
+        outcome = ({} if conversion == 'E-SEQ to MIDI' else
+                   original.get('audio_decode' if conversion == 'Yamaha encoded audio to MIDI/MP3'
+                                else 'playback_prepare', {}))
+        complete = (all(record.get('status') == 'verified' for record in group)
+                    and outcome.get('status', 'prepared') in {'prepared', 'decoded'})
+        yield source, group, complete
+
+
 def build_readme(manifest):
     """Describe actual output and every reported problem without local paths."""
     options = manifest.get('options', {})
@@ -101,23 +127,9 @@ def build_readme(manifest):
     derivatives = [record for record in manifest.get('derivatives', [])
                    if record.get('status') == 'verified']
     playback = [record for record in derivatives if record.get('kind') in {'MIDI', 'MP3', 'WAV'}]
-    # A verified MIDI half of a failed pair is not a successfully prepared song.
-    # Group by conversion because an archive may also contain an independent
-    # E-SEQ conversion of the same performance.
-    groups = defaultdict(list)
-    for record in manifest.get('derivatives', []):
-        if record.get('kind') in {'MIDI', 'MP3', 'WAV'}:
-            groups[(record.get('source'), record.get('conversion'))].append(record)
-    originals = {record.get('source'): record for record in manifest.get('files', [])}
     songs = set()
     partial_files = 0
-    for (source, conversion), group in groups.items():
-        original = originals.get(source, {})
-        outcome = ({} if conversion == 'E-SEQ to MIDI' else
-                   original.get('audio_decode' if conversion == 'Yamaha encoded audio to MIDI/MP3'
-                                else 'playback_prepare', {}))
-        complete = (all(record.get('status') == 'verified' for record in group)
-                    and outcome.get('status', 'prepared') in {'prepared', 'decoded'})
+    for source, group, complete in playback_groups(manifest):
         if complete and any(record.get('kind') in {'MIDI', 'WAV'} for record in group):
             songs.add(source)
         elif not complete:
@@ -147,6 +159,10 @@ def build_readme(manifest):
         problem_text = 'problem is' if len(errors) == 1 else 'problems are'
         paragraph(f'{len(errors)} {problem_text} listed below. File verification does not '
                   'mean every song could be prepared for playback.')
+
+    if manifest.get('source_archive_incomplete'):
+        section('SOURCE ARCHIVE INCOMPLETE')
+        paragraph(SOURCE_ARCHIVE_WARNING + ' Only available, verified originals could be prepared.')
 
     if errors:
         section(f'PROBLEMS ({len(errors)})')
@@ -208,7 +224,7 @@ def build_readme(manifest):
         paragraph('Check playback on the intended piano before relying on the prepared songs.')
 
     warnings = _report_entries(manifest, [message for message in manifest.get('warnings', [])
-                                         if message not in manifest.get('errors', [])])
+                                         if message != SOURCE_ARCHIVE_WARNING and message not in manifest.get('errors', [])])
     if warnings:
         section('ADDITIONAL NOTES')
         for label, detail in warnings:

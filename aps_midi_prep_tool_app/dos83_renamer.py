@@ -7,6 +7,7 @@ import uuid
 from pathlib import Path
 
 from .eseq_pianodir import dos_filename_key
+from .helpers.atomic_file import _rename_noreplace
 from .helpers.file_backup import (
     copy_file_backup as _copy_backup,
     default_backup_path as _default_backup_path,
@@ -249,13 +250,15 @@ class _RenameTransaction:
         source = record["location"]
         if not self.matches(source, record):
             raise RuntimeError(f"File changed or is unavailable: {source}. Recovery copies are preserved.")
-        if os.path.lexists(destination) and not (
-            destination == record["temporary_path"] and self.reserved(destination)
-        ):
-            raise FileExistsError(f"Rename destination is occupied: {destination}")
+        if os.path.lexists(destination):
+            if destination != record["temporary_path"] or not self.reserved(destination):
+                raise FileExistsError(f"Rename destination is occupied: {destination}")
+            # Release our permission probe before recording intent. Any file
+            # arriving during the journal write must block even a staging move.
+            os.unlink(destination)
         self.manifest["pending"] = {"index": index, "source": source, "destination": destination}
         self.save()  # Write-ahead intent survives death between rename and the next journal update.
-        os.replace(source, destination)
+        _rename_noreplace(source, destination)
         record["location"] = destination
         _fault_hook(phase, index)
         for directory in {os.path.dirname(source), os.path.dirname(destination)}:

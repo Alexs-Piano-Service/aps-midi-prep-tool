@@ -7,6 +7,7 @@ import unicodedata
 import pytest
 
 from aps_midi_prep_tool_app.markiv_backup.backup import run_backup, verify_backup
+from aps_midi_prep_tool_app.markiv_backup import library
 from aps_midi_prep_tool_app.markiv_backup.library import BackupPlan, PlannedFile, scan_library
 from test_markiv_backup_tags import midi, title
 
@@ -106,6 +107,37 @@ def test_midi_title_collision_keeps_audio_companions_together(tmp_path, director
     assert song.with_suffix('.wav') == audio
     assert song.stem == 'Evening (2)'
     assert _key(destinations[f'{album}/{directory_name}/info.txt'].parent) not in {_key(song), _key(audio)}
+
+
+def test_repeated_titles_reuse_suffix_search_and_preserve_companions(tmp_path, monkeypatch):
+    source = tmp_path / 'source'
+    album = 'songs/user/1'
+    originals = {f'{album}/First.mid': midi(title('Repeated (2)'), kind=0),
+                 f'{album}/Repeated (3).wav/info.txt': b'existing folder'}
+    count = 80
+    for number in range(count):
+        stem = f'{album}/Take{number:03}'
+        originals[stem + '.mid'] = midi(title('Repeated' if number % 2 else 'REPEATED'), kind=0)
+        originals[stem + '.wav'] = b'audio'
+    _write_source(source, originals)
+    key = library._path_key
+    probes = 0
+
+    def counted(path):
+        nonlocal probes
+        probes += 1
+        return key(path)
+
+    monkeypatch.setattr(library, '_path_key', counted)
+    plan = scan_library(source)
+    # Bound allocator work independently of machine speed.
+    assert probes < 12 * len(originals)
+    destinations = {item.source: Path(item.destination) for item in plan.files}
+    for number in range(count):
+        stem = f'{album}/Take{number:03}'
+        song = destinations[stem + '.mid']
+        assert song.with_suffix('.wav') == destinations[stem + '.wav']
+        assert song.stem.casefold() == ('repeated' if number == 0 else f'repeated ({number + 3})')
 
 
 @pytest.mark.parametrize('reverse', [False, True], ids=['file-first', 'directory-first'])

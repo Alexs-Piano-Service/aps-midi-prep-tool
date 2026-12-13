@@ -383,8 +383,8 @@ def count_plausible_notes(tokens: Sequence[Token], start_offset: int, end_offset
     return count
 
 
-def choose_main_bar_run(tokens: Sequence[Token], track_ids: set[int]) -> Tuple[List[Token], int]:
-    """Choose the most likely real sequence pass.
+def choose_main_bar_run(tokens: Sequence[Token], track_ids: set[int]) -> Tuple[List[Token], int, Optional[int]]:
+    """Return the chosen bar run, start offset and exclusive end (None at EOF).
 
     Some files contain short stale/preview bar runs before the actual sequence.
     The best heuristic across the uploaded examples is: prefer valid bar runs
@@ -394,7 +394,8 @@ def choose_main_bar_run(tokens: Sequence[Token], track_ids: set[int]) -> Tuple[L
     if not runs:
         raise ValueError("No valid bar/time-signature markers were found")
 
-    best_run: Optional[List[Token]] = None
+    best_run = runs[0]
+    best_end = None
     best_score: Tuple[int, int, int, int, int] = (-1, -1, -1, -1, -1)
     for idx, run in enumerate(runs):
         start = run[0].offset
@@ -407,11 +408,9 @@ def choose_main_bar_run(tokens: Sequence[Token], track_ids: set[int]) -> Tuple[L
         if score > best_score:
             best_score = score
             best_run = run
+            best_end = end
 
-    if best_run is None:
-        best_run = max(runs, key=len)
-    start_offset = best_run[0].offset
-    return best_run, start_offset
+    return best_run, best_run[0].offset, best_end
 
 
 def build_bar_start_ticks(bar_run: Sequence[Token]) -> Dict[int, int]:
@@ -456,7 +455,7 @@ def extract_notes(data: bytes) -> Tuple[str, int, float, List[TrackInfo], List[N
     tokens = list(tokenize_event_stream(data, event_start))
     if not tokens:
         raise ValueError("No event stream tokens were found")
-    bar_run, start_offset = choose_main_bar_run(tokens, track_ids)
+    bar_run, start_offset, end_offset = choose_main_bar_run(tokens, track_ids)
     bar_starts = build_bar_start_ticks(bar_run)
     start_bar = bar_run[0].data[0]
     end_bar = bar_run[-1].data[0]
@@ -473,12 +472,13 @@ def extract_notes(data: bytes) -> Tuple[str, int, float, List[TrackInfo], List[N
     notes: List[NoteEvent] = []
     control_changes: List[ControlChangeEvent] = []
     seen_notes: set[Tuple[int, int, int, int, int]] = set()
-    seen_control_changes: set[Tuple[int, int, int, int]] = set()
     current_tick = 0
     active = False
-    for tok in tokens:
+    for index, tok in enumerate(tokens):
         if tok.offset < start_offset:
             continue
+        if end_offset is not None and tok.offset >= end_offset:
+            break
         if tok.kind == "bar":
             bar, num, den = tok.data
             if valid_bar_sig(bar, num, den) and bar in bar_starts:
@@ -507,10 +507,12 @@ def extract_notes(data: bytes) -> Tuple[str, int, float, List[TrackInfo], List[N
                 continue
             if not (0 <= controller <= 127 and 0 <= value <= 127):
                 continue
-            key = (current_tick, track_id, controller, value)
-            if key in seen_control_changes:
+            # Only adjacent identical state messages are redundant. A pedal
+            # can change several times at one tick, and repeated commands
+            # such as Data Increment (CC96) are meaningful even back to back.
+            if (controller < 96 and index and tokens[index - 1].kind == "cc"
+                    and tokens[index - 1].data == tok.data):
                 continue
-            seen_control_changes.add(key)
             control_changes.append(ControlChangeEvent(current_tick, track_id, controller, value))
 
     if not notes:

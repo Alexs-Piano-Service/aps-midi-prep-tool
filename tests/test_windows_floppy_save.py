@@ -3,6 +3,7 @@
 import ctypes
 import hashlib
 import json
+import os
 from ctypes import wintypes
 from pathlib import Path
 from types import SimpleNamespace
@@ -128,6 +129,41 @@ def test_successful_space_query_still_uses_actual_cluster_size(monkeypatch):
     assert floppy_image._windows_floppy_disk_space("A:\\", {}) == (2048, 512)
 
 
+def _disposable_file_api(root):
+    """Run the native deletion protocol on a simulated drive on every CI OS."""
+    def create(path, access, sharing, security, creation, flags, template):
+        assert Path(path).parent == root
+        assert (access, sharing, creation, flags) == (0x80010000, 0, 3, 0x00200000)
+        fd = os.open(path, os.O_RDONLY | getattr(os, "O_BINARY", 0))
+        return SimpleNamespace(path=path, fd=fd, delete=False)
+
+    def size(handle, result):
+        result._obj.value = os.fstat(handle.fd).st_size
+        return True
+
+    def read(handle, buffer, count, result, overlapped):
+        data = os.read(handle.fd, count)
+        ctypes.memmove(buffer, data, len(data))
+        result._obj.value = len(data)
+        return True
+
+    def dispose(handle, info, value, length):
+        assert info == 4 and value._obj.value == 1 and length == 1
+        handle.delete = True
+        return True
+
+    def close(handle):
+        os.close(handle.fd)
+        if handle.delete:
+            os.remove(handle.path)
+        return True
+
+    return ctypes, wintypes, SimpleNamespace(
+        CreateFileW=create, GetFileSizeEx=size, ReadFile=read,
+        SetFileInformationByHandle=dispose, CloseHandle=close,
+    )
+
+
 @pytest.fixture
 def mounted_drive(tmp_path, monkeypatch):
     root = tmp_path / "floppy"
@@ -140,6 +176,8 @@ def mounted_drive(tmp_path, monkeypatch):
         return str(root) if resolved == "A:\\" else resolved
 
     monkeypatch.setattr(floppy_image, "_windows_filesystem_root", filesystem_root)
+    windows_api = _disposable_file_api(root)
+    monkeypatch.setattr(floppy_image, "_windows_ctypes", lambda: windows_api)
     monkeypatch.setattr(floppy_image.shutil, "disk_usage", lambda _: SimpleNamespace(free=700000))
     monkeypatch.setattr(floppy_image, "_windows_legacy_disk_space", lambda _: (700000, 1024))
     monkeypatch.setenv("APS_FLOPPY_SAVE_RECOVERY_DIR", str(tmp_path / "recovery"))

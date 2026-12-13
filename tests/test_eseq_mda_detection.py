@@ -13,6 +13,7 @@ from aps_midi_prep_tool_app.eseq_converter import (
     EseqConversionError,
     convert_eseq_bytes_to_midi_bytes,
     convert_eseq_file_to_midi_path,
+    convert_midi_bytes_to_eseq_bytes,
     parse_eseq_bytes,
 )
 from aps_midi_prep_tool_app.eseq_inspection import inspect_eseq_header
@@ -44,6 +45,42 @@ def _midi_events(data):
 def _notes(data):
     return [(tick, bytes(message.bytes())) for tick, message in _midi_events(data)
             if message.type in ("note_on", "note_off")]
+
+
+@pytest.mark.parametrize("legacy_metadata", [False, True])
+@pytest.mark.parametrize("filename_assisted", [False, True])
+def test_mda_archival_metadata_cannot_replace_a_fil_header(mda, legacy_metadata, filename_assisted):
+    if filename_assisted:
+        source = mda
+        channel_mask = (1 << 4) | (1 << 5)
+    else:
+        notes = b"".join(bytes((0x90, key, 90, 0xF3, 10, 0x80, key, 0)) for key in range(60, 68))
+        source = _eseq(b"\xF1\x00" + notes + b"\xF2", "mda")
+        channel_mask = 1
+    midi = convert_eseq_bytes_to_midi_bytes(
+        source, filename="SONG.MDA", midi_metadata_policy="archival", include_conversion_text=False,
+    )
+    if legacy_metadata:
+        song = mido.MidiFile(file=io.BytesIO(midi))
+        header = next(event for event in song.tracks[0]
+                      if event.type == "text" and event.text.startswith("APS-ESEQ-HEADER"))
+        # Earlier exports appended the first 32 bytes of music to this slice.
+        header.text = f"APS-ESEQ-HEADER slice27_77={source[0x27:0x77].hex()} prefix00_stream={source[:0x57].hex()}"
+        buffer = io.BytesIO()
+        song.save(file=buffer)
+        midi = buffer.getvalue()
+    else:
+        assert b"slice27_77=" not in midi
+        assert b"prefix00_stream=" + source[:0x57].hex().encode() in midi
+    output = convert_midi_bytes_to_eseq_bytes(midi, filename_hint="SONG.FIL")
+    original = parse_eseq_bytes(source, filename="SONG.MDA")
+    restored = parse_eseq_bytes(output)
+    assert restored.events == original.events
+    assert restored.base_bpm == original.base_bpm
+    assert restored.end_tick == original.end_tick
+    assert restored.title == ""
+    assert int.from_bytes(output[0x54:0x56], "little") == channel_mask
+    assert int.from_bytes(output[0x37:0x3B], "little") == original.end_tick
 
 
 def _expected_notes(merged=False):

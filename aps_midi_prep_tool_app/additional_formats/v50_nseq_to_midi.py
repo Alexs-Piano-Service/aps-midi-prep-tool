@@ -661,12 +661,11 @@ def scan_v50_sequence_slots(filedata: bytes) -> Iterator[V50SeqSlot]:
         tracks: list[V50TrackSlice] = []
         pos = payload_start
         while pos + 2 <= next_off and filedata[pos] == 0xF0:
-            end = filedata.find(b"\xF2", pos + 2, next_off)
-            if end < 0:
+            end = _nseq_track_end(filedata, pos, next_off)
+            if end is None:
                 break
-            raw = filedata[pos : end + 1]
-            tracks.append(V50TrackSlice(pos, end + 1, filedata[pos + 1], raw))
-            pos = end + 1
+            tracks.append(V50TrackSlice(pos, end, filedata[pos + 1], filedata[pos:end]))
+            pos = end
 
         yield V50SeqSlot(
             slot_index=slot_index,
@@ -691,12 +690,11 @@ def split_raw_nseq_tracks(nseq: bytes) -> list[V50TrackSlice]:
         if nseq[pos] != 0xF0:
             pos += 1
             continue
-        end = nseq.find(b"\xF2", pos + 2)
-        if end < 0:
+        end = _nseq_track_end(nseq, pos, len(nseq))
+        if end is None:
             break
-        raw = nseq[pos : end + 1]
-        tracks.append(V50TrackSlice(pos, end + 1, nseq[pos + 1], raw))
-        pos = end + 1
+        tracks.append(V50TrackSlice(pos, end, nseq[pos + 1], nseq[pos:end]))
+        pos = end
     return tracks
 
 
@@ -780,14 +778,48 @@ def parse_time_bytes(time_bytes: Sequence[int]) -> int:
     return value
 
 
+def _nseq_event_spans(raw: bytes, start: int, limit: int) -> Iterator[tuple[int, int]]:
+    """Walk NSEQ timing groups and opcodes without splitting their operands."""
+    pos = start + 2  # F0 and track ID
+    while pos < limit:
+        status = raw[pos]
+        if status < 0x80:
+            stop = pos + 1
+            while stop < limit and raw[stop] < 0x80:
+                stop += 1
+        elif status in (0xF2, 0xF5, 0xF8):
+            stop = pos + 1
+        elif status in CONTROL_LENGTHS:
+            stop = pos + CONTROL_LENGTHS[status]
+        else:
+            # Short notes have a one-byte duration, long notes have two.
+            # A high key bit supplies default velocity, even for F2 (key 114).
+            key = pos + (1 if status < 0xC0 else 2)
+            if status >= 0xC0 and pos + 1 < limit and raw[pos + 1] & 0x80:
+                stop = pos + 1  # Resynchronize after an invalid duration.
+            else:
+                stop = key + (1 if key < limit and raw[key] & 0x80 else 2)
+        yield pos, stop
+        if status == 0xF2:
+            return
+        pos = stop
+
+
+def _nseq_track_end(raw: bytes, start: int, limit: int) -> int | None:
+    """Return the exclusive end only for an F2 at an event boundary."""
+    for pos, stop in _nseq_event_spans(raw, start, limit):
+        if raw[pos] == 0xF2:
+            return stop
+    return None
+
+
 def parse_nseq_track(raw: bytes) -> NSeqParseResult:
     if len(raw) < 3 or raw[0] != 0xF0:
         raise ValueError("NSEQ track must begin with F0 <track-id> and end with/contain F2")
 
     track_id = raw[1]
     track_number = track_id & 0x0F
-    end = len(raw) - 1 if raw[-1] == 0xF2 else len(raw)
-    pos = 2
+    end = len(raw)
     time_units = 0
     order = 0
     events: list[NSeqEvent] = []
@@ -801,160 +833,74 @@ def parse_nseq_track(raw: bytes) -> NSeqParseResult:
         counts[kind] += 1
         order += 1
 
-    while pos < end:
-        time_start = pos
-        time_bytes: list[int] = []
-        while pos < end and raw[pos] < 0x80:
-            time_bytes.append(raw[pos])
-            pos += 1
-        if time_bytes:
-            delta = parse_time_bytes(time_bytes)
-            time_units += delta
+    for start, stop in _nseq_event_spans(raw, 0, end):
+        b = raw[start]
+        if b < 0x80:
+            time_units += parse_time_bytes(raw[start:stop])
             counts["time_groups"] += 1
-            counts["time_bytes"] += len(time_bytes)
-
-        if pos >= end:
-            break
-
-        start = pos
-        b = raw[pos]
-
+            counts["time_bytes"] += stop - start
+            continue
         if b == 0xF2:
             break
-
         if b == 0xF5:
-            add_event("measure_mark", start, start + 1)
-            pos += 1
+            add_event("measure_mark", start, stop)
             continue
-
         if b == 0xF8:
-            add_event("noop", start, start + 1)
-            pos += 1
+            add_event("noop", start, stop)
             continue
 
         if b in CONTROL_LENGTHS:
-            length = CONTROL_LENGTHS[b]
-            if pos + length > end:
+            if stop > end:
                 add_event("truncated", start, end, reason=f"truncated {CONTROL_NAMES[b]}")
                 warnings.append(f"0x{start:x}: truncated {CONTROL_NAMES[b]}")
                 break
-            payload = raw[pos : pos + length]
+            payload = raw[start:stop]
             # All data bytes should be seven-bit.  Keep parsing even if odd.
             if any(x & 0x80 for x in payload[1:]):
                 warnings.append(f"0x{start:x}: high bit set in {CONTROL_NAMES[b]} data bytes")
             if b == 0xFA:
-                add_event("poly_aftertouch", start, pos + length, note=payload[1] & 0x7F, value=payload[2] & 0x7F)
+                add_event("poly_aftertouch", start, stop, note=payload[1] & 0x7F, value=payload[2] & 0x7F)
             elif b == 0xFB:
-                add_event("control_change", start, pos + length, controller=payload[1] & 0x7F, value=payload[2] & 0x7F)
+                add_event("control_change", start, stop, controller=payload[1] & 0x7F, value=payload[2] & 0x7F)
             elif b == 0xFC:
-                add_event("program_change", start, pos + length, program=payload[1] & 0x7F)
+                add_event("program_change", start, stop, program=payload[1] & 0x7F)
             elif b == 0xFD:
-                add_event("channel_aftertouch", start, pos + length, value=payload[1] & 0x7F)
+                add_event("channel_aftertouch", start, stop, value=payload[1] & 0x7F)
             elif b == 0xFE:
                 # MIDI pitch bend is LSB then MSB.  NSEQ docs say same as MIDI
                 # except for the status/MS byte, so preserve that order.
                 lsb = payload[1] & 0x7F
                 msb = payload[2] & 0x7F
                 value14 = (msb << 7) | lsb
-                add_event("pitch_bend", start, pos + length, lsb=lsb, msb=msb, value14=value14, signed=value14 - 8192)
-            pos += length
+                add_event("pitch_bend", start, stop, lsb=lsb, msb=msb, value14=value14, signed=value14 - 8192)
             continue
 
-        if 0x80 <= b <= 0xBF:
-            # Short note:
-            #   10dddddd 0kkkkkkk 0vvvvvvv
-            #   10dddddd 1kkkkkkk             velocity defaults to 0x40
-            if pos + 1 >= end:
-                add_event("truncated", start, end, reason="truncated short note")
-                warnings.append(f"0x{start:x}: truncated short note")
-                break
-            duration_units = b & 0x3F
-            key_byte = raw[pos + 1]
-            if key_byte & 0x80:
-                note = key_byte & 0x7F
-                velocity = 0x40
-                add_event(
-                    "note",
-                    start,
-                    pos + 2,
-                    form="short_default_velocity",
-                    note=note,
-                    velocity=velocity,
-                    duration_units=duration_units,
-                )
-                pos += 2
-            else:
-                if pos + 2 >= end:
-                    add_event("truncated", start, end, reason="truncated short note velocity")
-                    warnings.append(f"0x{start:x}: truncated short note velocity")
-                    break
-                note = key_byte & 0x7F
-                velocity = raw[pos + 2] & 0x7F
-                add_event(
-                    "note",
-                    start,
-                    pos + 3,
-                    form="short",
-                    note=note,
-                    velocity=velocity,
-                    duration_units=duration_units,
-                )
-                pos += 3
+        if stop == start + 1:
+            reason = "long note second duration byte has high bit set"
+            add_event("unknown", start, stop, reason=reason)
+            warnings.append(f"0x{start:x}: {reason}")
             continue
-
-        if 0xC0 <= b <= 0xFF:
-            # Long note, after fixed F* controls above:
-            #   11dddddd 0ddddddd 0kkkkkkk 0vvvvvvv
-            #   110ddddd 0ddddddd 1kkkkkkk             velocity defaults to 0x40
-            if pos + 2 >= end:
-                add_event("truncated", start, end, reason="truncated long note")
-                warnings.append(f"0x{start:x}: truncated long note")
-                break
-            d2 = raw[pos + 1]
-            key_byte = raw[pos + 2]
-            if d2 & 0x80:
-                add_event("unknown", start, start + 1, reason="long note second duration byte has high bit set")
-                warnings.append(f"0x{start:x}: long note second duration byte has high bit set")
-                pos += 1
-                continue
-            if key_byte & 0x80:
-                mask = 0x1F if b <= 0xDF else 0x3F
-                duration_units = ((b & mask) << 7) | (d2 & 0x7F)
-                note = key_byte & 0x7F
-                velocity = 0x40
-                add_event(
-                    "note",
-                    start,
-                    pos + 3,
-                    form="long_default_velocity",
-                    note=note,
-                    velocity=velocity,
-                    duration_units=duration_units,
-                )
-                pos += 3
-            else:
-                if pos + 3 >= end:
-                    add_event("truncated", start, end, reason="truncated long note velocity")
-                    warnings.append(f"0x{start:x}: truncated long note velocity")
-                    break
-                duration_units = ((b & 0x3F) << 7) | (d2 & 0x7F)
-                note = key_byte & 0x7F
-                velocity = raw[pos + 3] & 0x7F
-                add_event(
-                    "note",
-                    start,
-                    pos + 4,
-                    form="long",
-                    note=note,
-                    velocity=velocity,
-                    duration_units=duration_units,
-                )
-                pos += 4
-            continue
-
-        add_event("unknown", start, start + 1, reason=f"unhandled byte 0x{b:02x}")
-        warnings.append(f"0x{start:x}: unhandled byte 0x{b:02x}")
-        pos += 1
+        short = b < 0xC0
+        form = "short" if short else "long"
+        key = start + (1 if short else 2)
+        if stop > end:
+            reason = f"truncated {form} note" + (" velocity" if key < end else "")
+            add_event("truncated", start, end, reason=reason)
+            warnings.append(f"0x{start:x}: {reason}")
+            break
+        duration_units = b & 0x3F
+        if not short:
+            duration_units = (duration_units << 7) | raw[start + 1]
+        default_velocity = bool(raw[key] & 0x80)
+        add_event(
+            "note",
+            start,
+            stop,
+            form=form + ("_default_velocity" if default_velocity else ""),
+            note=raw[key] & 0x7F,
+            velocity=0x40 if default_velocity else raw[key + 1] & 0x7F,
+            duration_units=duration_units,
+        )
 
     return NSeqParseResult(track_id, track_number, events, warnings, counts, time_units)
 

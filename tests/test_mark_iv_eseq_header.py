@@ -254,3 +254,29 @@ def test_invalid_header_meter_keeps_standard_fallback(meter):
 
     # Omitting a meter event also means standard MIDI's default 4/4.
     assert (meters or [(0, 4, 2)]) == [(0, 4, 2)]
+
+
+@pytest.mark.parametrize("original_mask,legacy", [(0x30, False), (0x30, True), (0, False), (0xC3A5, False)])
+def test_archival_channel_merge_refreshes_only_the_playback_mask(original_mask, legacy):
+    from aps_midi_prep_tool_app.midi_channel_merger import merge_midi_channels_to_channel0_bytes
+
+    source = bytearray(_fil(
+        b"\xF1\x00\x94\x3C\x40\x95\x3F\x50\xF4\x00\x03\x84\x3C\x00\x85\x3F\x00\xF2"
+    ))
+    source[0x45] = 0x81
+    source[0x51:0x57] = bytes.fromhex("80 22 41 00 00 01")
+    source[0x54:0x56] = original_mask.to_bytes(2, "little")
+    exported = convert_eseq_bytes_to_midi_bytes(source, midi_metadata_policy="archival")
+    if legacy:
+        # Older APS archival exports omitted the measured routing.
+        exported = exported.replace(b"source_note_mask=", b"unused_old_field=")
+    assert convert_midi_bytes_to_eseq_bytes(exported)[0x54:0x56] == source[0x54:0x56]
+    merged, changed = merge_midi_channels_to_channel0_bytes(exported)
+    assert changed
+
+    result = convert_midi_bytes_to_eseq_bytes(merged, timing_policy="preserve", filename_hint="HEADER.FIL")
+    notes = [raw[0] for _, _, raw in parse_eseq_bytes(result).events if 0x80 <= raw[0] <= 0x9F]
+    assert notes == [0x90, 0x90, 0x80, 0x80]
+    assert result[0x54:0x56] == b"\x01\x00"
+    assert result[0x27:0x54] == source[0x27:0x54]
+    assert result[0x56:0x77] == source[0x56:0x77]

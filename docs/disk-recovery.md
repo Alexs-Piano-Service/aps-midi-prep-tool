@@ -19,6 +19,16 @@
 APS opens common IMG/BIN raw images and HFE images. The song list shows titles,
 playback order, album information, and remaining disk space.
 
+If Greaseweazle reports unreadable sectors while opening or recovering an
+image, APS warns you even when sector maps are hidden. Keep the original and
+choose **Save As Image** with a different filename. APS blocks overwriting the
+original in this session. The expected Yamaha copy-protection sector alone
+does not trigger this restriction. A verified copy can still contain damaged
+music because verification compares it with the data APS could read.
+
+If APS reports that the image was saved but the working copy could not be
+refreshed, reopen the saved image and review the edits before continuing.
+
 **Image changes outside APS:** the Linux 0.8.7 AppImage predates the source-change
 safeguard. Saving an image that another tool changed while it was open can
 silently replace those newer contents, including added files or repairs. Until
@@ -29,7 +39,9 @@ the session's edits and does not merge newer external changes.
 
 Ordinary **Save** preserves unrelated files in an E-SEQ image, including notes,
 MIDI files, and management catalogs present when opened, unless you explicitly
-delete them.
+delete them. If two folders each contain a `SONG.FIL` and a `PIANODIR.FIL`,
+editing one song updates only its folder's catalog. APS checks the filenames
+and file contents against the requested changes before saving the image.
 **Save As** and **Save As Image** still prepare a clean E-SEQ delivery set.
 
 [![A Yamaha E-SEQ floppy image with editable song titles](images/aps-midi-prep-tool-yamaha-eseq-floppy-image-editor.png)](images/aps-midi-prep-tool-yamaha-eseq-floppy-image-editor.png)
@@ -152,11 +164,20 @@ E-SEQ songs on the same disk, must have valid chains. Bounds, cross-link, and
 conflicting-mirror checks still apply.
 
 Recovery tries each usable allocation table before carving contiguous song
-data. If competing chains produce different plausible versions of the same
-song, it reports the ambiguity. A broken chain is never treated as evidence
+data. A damaged filename can be replaced with a name such as `REC001.MID`
+while preserving the order of the song's fragments. If competing chains
+produce different plausible versions of the same song, APS reports the
+ambiguity. A broken chain is never treated as evidence
 that a file was contiguous. E-SEQ carving checks stream boundaries as well as
 header lengths, which some Yamaha files undercount or saturate. Source images
 remain unchanged.
+
+Even when some filenames are readable, APS checks the allocated clusters for
+complete songs hidden by a short file length or a premature directory ending.
+It can extend a short entry in the recovery copy and reconnect missing songs
+under generated names in the root folder. Review these songs before saving.
+Clavinova MDA recovery uses the total size in its shorter header and leaves
+the embedded filename intact.
 
 When rebuilding a damaged Yamaha directory, matching catalog metadata alone
 cannot identify the intended performance. If allocated song chains share that
@@ -186,6 +207,18 @@ progress record. **Resume extraction job...** retries failed items first and
 reuses completed outputs only after checking input and output hashes.
 Progress JSON files and their lock files are removed after successful extraction.
 Failed or cancelled jobs keep their progress records so you can resume them.
+
+If APS reports that an image changed during extraction, restore the original
+image before resuming. APS leaves any files from the interrupted read on
+disk and uses a fresh folder for that image. If you edited an extracted
+song, APS keeps the edit and gives the new copy a different filename.
+It can update its own unchanged catalogs to reference that copy. An edited
+catalog stays protected.
+
+An unreadable optional catalog appears in the extraction report. APS
+continues with songs it can identify. When a PIANODIR catalog is readable,
+its song titles and track numbers also apply to converted MIDI filenames
+for ENSPIRE and E3/DKC-850.
 
 ## Back up a Mark IV library
 

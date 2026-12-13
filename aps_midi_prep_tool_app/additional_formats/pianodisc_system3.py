@@ -13,7 +13,11 @@ from __future__ import annotations
 
 import re
 import struct
+from collections import Counter
 from dataclasses import dataclass
+from io import BytesIO
+
+import mido
 
 
 SECTOR_SIZE = 512
@@ -214,9 +218,17 @@ def _iter_source_events(stream: bytes):
             break
 
         if first == 0xF0:
-            end = stream.find(b"\xF7", offset + 1)
-            if end < 0:
+            # The next status must be F7. Searching through other events for
+            # a later terminator can swallow notes and even a second SysEx.
+            end = offset + 1
+            while end < len(stream) and stream[end] < 0x80:
+                end += 1
+            if end == len(stream):
                 raise PianoDiscSystem3Error("PianoDisc SysEx data has no F7 terminator.")
+            if stream[end] != 0xF7:
+                raise PianoDiscSystem3Error(
+                    f"PianoDisc SysEx contains status 0x{stream[end]:02X} before its F7 terminator."
+                )
             yield _SourceEvent(
                 delay=delay,
                 status=0xF0,
@@ -262,6 +274,8 @@ def _iter_source_events(stream: bytes):
 
 def _encode_vlq(value: int) -> bytes:
     value = max(0, int(value))
+    if value > 0x0FFFFFFF:
+        raise PianoDiscSystem3Error("Song data exceeds the MIDI variable-length limit.")
     encoded = bytearray([value & 0x7F])
     value >>= 7
     while value:
@@ -320,8 +334,8 @@ def convert_pianodisc_song_to_midi(song: PianoDiscSong) -> bytes:
     track.extend(_channel_event(0, 0xC0, b"\x00"))
 
     pending_note_on = None
-    marked_note = 0
-    active_notes = [False] * 128
+    marked_releases = Counter()
+    active_notes = Counter()
     accumulated_delay = 0
     reached_end = False
 
@@ -335,15 +349,14 @@ def convert_pianodisc_song_to_midi(song: PianoDiscSong) -> bytes:
             track.extend(_channel_event(delta, event.status, event.data))
 
     for event in _iter_source_events(song.data):
-        is_cancel_pending = (
-            event.status & 0xF0 == 0xB0
-            and len(event.data) == 2
-            and event.data[0] == 0x16
-        )
-        if pending_note_on is not None and not is_cancel_pending:
-            write_event(accumulated_delay, pending_note_on)
-            active_notes[pending_note_on.data[0]] = True
-            accumulated_delay = 0
+        channel = event.status & 0x0F
+        if pending_note_on is not None:
+            # CC22 cancels the immediately preceding attack on its channel.
+            pending_channel = pending_note_on.status & 0x0F
+            if event.status != (0xB0 | pending_channel) or event.data[0] != 0x16:
+                write_event(accumulated_delay, pending_note_on)
+                active_notes[pending_channel, pending_note_on.data[0]] += 1
+                accumulated_delay = 0
             pending_note_on = None
 
         accumulated_delay += event.delay
@@ -355,10 +368,11 @@ def convert_pianodisc_song_to_midi(song: PianoDiscSong) -> bytes:
         if kind == 0xB0 and len(event.data) == 2:
             controller, value = event.data
             if controller == 0x15:
-                marked_note = value
+                # CC21 marks one release to ignore without consuming a
+                # sounding attack of the same pitch.
+                marked_releases[channel, value] += 1
                 continue
             if controller == 0x16:
-                pending_note_on = None
                 continue
 
         if kind == 0x90 and len(event.data) == 2 and event.data[1] > 0:
@@ -366,13 +380,13 @@ def convert_pianodisc_song_to_midi(song: PianoDiscSong) -> bytes:
             continue
 
         if kind in (0x80, 0x90) and len(event.data) == 2:
-            note = event.data[0]
-            if note == marked_note:
-                marked_note = 0
+            key = (channel, event.data[0])
+            if marked_releases[key]:
+                marked_releases[key] -= 1
                 continue
-            if not active_notes[note]:
+            if not active_notes[key]:
                 continue
-            active_notes[note] = False
+            active_notes[key] -= 1
 
         write_event(accumulated_delay, event)
         accumulated_delay = 0
@@ -382,7 +396,12 @@ def convert_pianodisc_song_to_midi(song: PianoDiscSong) -> bytes:
 
     track.extend(_meta_event(accumulated_delay + END_PAUSE_TICKS, 0x2F, b""))
     header = b"MThd" + struct.pack(">IHHH", 6, 0, 1, MIDI_DIVISION)
-    return header + b"MTrk" + struct.pack(">I", len(track)) + bytes(track)
+    midi = header + b"MTrk" + struct.pack(">I", len(track)) + bytes(track)
+    try:
+        mido.MidiFile(file=BytesIO(midi), clip=False)
+    except (EOFError, OSError, ValueError, KeyError, IndexError) as exc:
+        raise PianoDiscSystem3Error(f"Could not read the converted MIDI: {exc}") from exc
+    return midi
 
 
 def convert_pianodisc_system3_image(

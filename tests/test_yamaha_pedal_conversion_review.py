@@ -141,6 +141,19 @@ def test_arbitrary_messages_missing_companions_and_timing_damage_never_earn_full
         assert report.notes_changed
 
 
+@pytest.mark.parametrize("reset", (b"\xb0\x79\x00", b"\xf0\x05\x7e\x7f\x09\x01\xf7"))
+def test_review_rejects_a_lost_pedal_press_immediately_after_reset(reset):
+    source = _midi([(0, b"\xb0\x40\x64"), (100, reset), (100, b"\xb0\x40\x64")])
+    expected = [
+        (0, b"\xb0\x40\x7f"), (0, b"\xb2\x40\x64"),
+        (100, reset), (100, b"\xb0\x40\x7f"), (100, b"\xb2\x40\x64"),
+    ]
+    assert compare_music_bytes(source, _fil(expected)).expected_channel_events_changed is False
+    damaged = compare_music_bytes(source, _fil(expected[:-2]))
+    assert damaged.expected_channel_events_changed is True
+    assert damaged.yamaha_pedal_controllers == ()
+
+
 def test_only_relocation_cannot_earn_complete_yamaha_claim():
     source, _expected = _source_and_expected()
     relocated = [(tick, b"\xb2" + raw[1:] if raw[0] == 0xB0 and raw[1] in (64, 67) else raw)

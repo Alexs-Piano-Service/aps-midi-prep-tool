@@ -5,6 +5,8 @@ the Mark IV converter's hpdlCheck. Selection remains conservative: existing
 native layers, binary-only lanes and a channel 3 used for notes are preserved.
 """
 
+from .midi_type0_converter import MIDI_RESET_ALL_CONTROLLERS, SystemResetTracker
+
 
 # Yamaha's hpdlCheck handles damper and soft pedals. Sostenuto (CC66)
 # is not part of its continuous-pedal conversion.
@@ -58,12 +60,28 @@ class YamahaPedalConverter:
         self.controllers = frozenset(controllers)
         if not self.controllers <= PIANO_PEDAL_CONTROLLERS:
             raise ValueError("Yamaha pedal conversion supports only CC64 and CC67.")
+        self._resets = SystemResetTracker()
+        self._reset_history()
+        self.has_half_pedal = False
+
+    def _reset_history(self):
         self._previous_raw = dict.fromkeys(self.controllers, 0)
         self._previous_detail = dict.fromkeys(self.controllers, 0)
-        self.has_half_pedal = False
+
+    def observe_sysex(self, raw):
+        if self._resets.observe(raw):
+            self._reset_history()
 
     def convert_message(self, raw):
         """Return binary first, then channel-3 detail, without changing time."""
+        if raw and raw[0] in (0xF0, 0xF7):
+            self.observe_sysex(raw)
+        elif len(raw) == 3 and raw[1] == MIDI_RESET_ALL_CONTROLLERS:
+            if raw[0] == 0xB0:
+                self._reset_history()
+            elif raw[0] == 0xB2:
+                # Channel 3 carries only the generated detailed layer.
+                self._previous_detail = dict.fromkeys(self.controllers, 0)
         if len(raw) != 3 or raw[0] != 0xB0 or raw[1] not in self.controllers:
             return (raw,)
 

@@ -196,12 +196,27 @@ def _quarantine_failed_copy(destination, incoming, created_identity, parent_iden
 
 
 def _rename_noreplace(source, destination):
-    """Move a private stage atomically, refusing any existing destination.
+    """Move a file atomically, refusing any existing destination.
 
     Plain POSIX rename replaces an existing name and is never a safe fallback
     here. A missing libc entry point, older kernel, or unsupported filesystem
     must leave recovery to the caller instead.
     """
+    if sys.platform == "win32":
+        # Windows rename already refuses an occupied destination.
+        return os.rename(source, destination)
+    if sys.platform == "darwin":
+        try:
+            renamex_np = ctypes.CDLL(None, use_errno=True).renamex_np
+        except AttributeError:
+            raise OSError(errno.ENOSYS, "Atomic exclusive rename is unavailable") from None
+        renamex_np.argtypes = [ctypes.c_char_p, ctypes.c_char_p, ctypes.c_uint]
+        renamex_np.restype = ctypes.c_int
+        if renamex_np(os.fsencode(source), os.fsencode(destination), 0x00000004):  # RENAME_EXCL
+            code = ctypes.get_errno()
+            raise OSError(code, os.strerror(code), os.fsdecode(source), None,
+                          os.fsdecode(destination))
+        return
     if sys.platform != "linux":
         raise OSError(errno.ENOSYS, "Atomic exclusive rename is unavailable")
     try:
@@ -257,9 +272,9 @@ def publish_new_file(staged_path, destination, *, check_cancel=None, published_c
     final cancellation check, allowing a caller to roll back a larger set.
     ``allow_copy=False`` requires atomic publication and refuses a streaming
     fallback, which is necessary when restoring files during rollback.
-    In that mode, ``consume_staged=True`` also permits Linux's atomic exclusive
-    rename when links are unavailable. Only private, disposable stages may
-    opt in: a successful rename consumes the staged path.
+    In that mode, ``consume_staged=True`` also permits atomic exclusive rename
+    when links are unavailable. Only private, disposable stages may opt in
+    because a successful rename consumes the staged path.
     ``preserve_timestamps=True`` applies the stage's timestamps to a fallback
     copy through its exclusive creation handle, before readback verification.
     """

@@ -8,9 +8,10 @@ from string import Formatter
 
 from .eseq_converter import (
     ESEQ_CONTAINER_CLAVINOVA_MDA, ESEQ_MIDI_DIVISION,
-    _detect_eseq_container, parse_eseq_bytes,
+    _detect_eseq_container, _encode_midi_sysex_event, parse_eseq_bytes,
 )
 from .eseq_legacy import is_legacy_eseq_bytes
+from .eseq_pedals import SystemResetTracker
 from .midi_type0_converter import (
     MIDI_ALL_SOUND_OFF_CONTROLLER,
     MIDI_RESET_ALL_CONTROLLERS,
@@ -388,7 +389,7 @@ def _ordered_events_changed(before, after, tolerance_seconds):
     )
 
 
-def _yamaha_pedal_reference(source_events, controllers):
+def _yamaha_pedal_reference(source_events, controllers, *, eseq):
     """Independently replay the recovered Yamaha rules on already scheduled events.
 
     This verifier deliberately does not import the production pedal converter.
@@ -396,10 +397,23 @@ def _yamaha_pedal_reference(source_events, controllers):
     values start at zero; binary edges precede their detailed sample at the same
     timestamp. Only redundant detailed samples may disappear.
     """
-    previous = {controller: 0 for controller in controllers}
+    resets = SystemResetTracker()
+    previous = dict.fromkeys(controllers, 0)
+    detail = dict.fromkeys(controllers, 0)
     counts = {controller: [0, 0] for controller in controllers}
     expected = []
     for timestamp, raw in source_events:
+        if raw[0] in (0xF0, 0xF7):
+            if resets.observe(_encode_midi_sysex_event(raw) if eseq else raw):
+                previous = dict.fromkeys(controllers, 0)
+                detail = dict.fromkeys(controllers, 0)
+            continue
+        if not 0x80 <= raw[0] <= 0xEF:
+            continue
+        if raw[0] in (0xB0, 0xB2) and raw[1] == MIDI_RESET_ALL_CONTROLLERS:
+            if raw[0] == 0xB0:
+                previous = dict.fromkeys(controllers, 0)
+            detail = dict.fromkeys(controllers, 0)
         if len(raw) != 3 or raw[0] != 0xB0 or raw[1] not in controllers:
             expected.append((timestamp, raw))
             continue
@@ -410,8 +424,9 @@ def _yamaha_pedal_reference(source_events, controllers):
         if edge is not None:
             expected.append((timestamp, bytes((0xB0, controller, edge))))
             counts[controller][0] += 1
-        if value != old_value:
+        if value != detail[controller]:
             expected.append((timestamp, bytes((0xB2, controller, value))))
+            detail[controller] = value
         else:
             counts[controller][1] += 1
         previous[controller] = value
@@ -432,17 +447,20 @@ def _verified_yamaha_pedals(before_bytes, after_bytes, old_channels, new_channel
         # Preserved E-SEQ-origin MIDI and existing native arrangements do not
         # imply that a new Yamaha transformation was requested.
         return (), {}, None, None
-    reference = old_channels
-    if is_legacy_eseq_bytes(after_bytes):
+    reference_bytes = before_bytes
+    legacy = is_legacy_eseq_bytes(after_bytes)
+    if legacy:
         from .eseq_converter import _collect_merged_midi_events
         from .eseq_legacy import build_legacy_eseq_bytes
 
         division, source_events = _collect_merged_midi_events(before_bytes)
         # Run each original event through the established clock exactly once.
         # Pedal additions/removals never participate in reference scheduling.
-        reference = _summary(build_legacy_eseq_bytes(source_events, division, title=""))[4]
-    reference = sorted(reference, key=lambda event: event[0])
-    expected, counts = _yamaha_pedal_reference(reference, candidates)
+        reference_bytes = build_legacy_eseq_bytes(source_events, division, title="")
+    # Include SysEx in source order so resets affect the independently
+    # predicted edges even if they share a tick with a pedal message.
+    reference = sorted(_read_events(reference_bytes)[1], key=lambda event: event[0])
+    expected, counts = _yamaha_pedal_reference(reference, candidates, eseq=legacy)
 
     def lane(events, controller):
         return [(timestamp, raw) for timestamp, raw in events

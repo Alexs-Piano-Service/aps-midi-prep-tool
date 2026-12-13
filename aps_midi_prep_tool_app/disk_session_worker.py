@@ -509,6 +509,8 @@ class EmulatorImageBuildWorker(_CancellableDiskWorker):
         generate_yamaha_catalogs=False,
         preserve_yamaha_catalogs=False,
         include_subfolders=True,
+        include_backups=False,
+        expected_song_count=None,
         disk_layout="fill",
         shuffle=False,
         include_song_lists=False,
@@ -531,6 +533,8 @@ class EmulatorImageBuildWorker(_CancellableDiskWorker):
         self.generate_yamaha_catalogs = bool(generate_yamaha_catalogs)
         self.preserve_yamaha_catalogs = bool(preserve_yamaha_catalogs)
         self.include_subfolders = bool(include_subfolders)
+        self.include_backups = bool(include_backups)
+        self.expected_song_count = expected_song_count
         self.disk_layout = disk_layout
         self.shuffle = bool(shuffle)
         self.include_song_lists = bool(include_song_lists)
@@ -592,6 +596,8 @@ class EmulatorImageBuildWorker(_CancellableDiskWorker):
                 generate_yamaha_catalogs=self.generate_yamaha_catalogs,
                 preserve_yamaha_catalogs=self.preserve_yamaha_catalogs,
                 include_subfolders=self.include_subfolders,
+                include_backups=self.include_backups,
+                expected_song_count=self.expected_song_count,
                 disk_layout=self.disk_layout,
                 shuffle=self.shuffle,
                 include_song_lists=self.include_song_lists,

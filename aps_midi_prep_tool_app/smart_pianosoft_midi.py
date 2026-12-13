@@ -6,7 +6,7 @@ import math
 
 import mido
 
-from .midi_playback_validation import validate_playback_smf
+from .midi_playback_validation import mido_smf_bytes, require_complete_performance, validate_playback_smf
 from .midi_routing import require_single_playback_port
 
 
@@ -117,8 +117,7 @@ def _parse_sps_midi(path, *, include_playback_events):
         with open(str(path), "rb") as source:
             payload = source.read()
     try:
-        if include_playback_events:
-            validate_playback_smf(payload)
+        payload = validate_playback_smf(payload) if include_playback_events else mido_smf_bytes(payload)
         midi = mido.MidiFile(file=io.BytesIO(payload), clip=False)
         if midi.type not in (0, 1) or midi.ticks_per_beat <= 0:
             raise SynchronizationError("Smart PianoSoft requires a synchronous, PPQN MIDI file.")
@@ -170,6 +169,13 @@ def _parse_sps_midi(path, *, include_playback_events):
             raise
         raise SynchronizationError(f"Could not read Smart PianoSoft MIDI: {exc}") from exc
     if set(fingerprints) != {0, 2}:
+        if fingerprints:
+            present, missing = ("starting", "ending") if 0 in fingerprints else ("ending", "starting")
+            raise SynchronizationError(
+                f"This MIDI contains the {present} Smart PianoSoft CD fingerprint "
+                f"but no {missing} fingerprint. "
+                "Synchronization with only one fingerprint is not supported."
+            )
         raise SynchronizationError("This MIDI lacks the two Smart PianoSoft CD fingerprints.")
     head, tail = fingerprints[0], fingerprints[2]
     if tail.reference_seconds - head.reference_seconds < 1:
@@ -178,6 +184,10 @@ def _parse_sps_midi(path, *, include_playback_events):
         raise SynchronizationError("The MIDI contains no musical events.")
     if not include_playback_events:
         return
+    try:
+        require_complete_performance(event.data for event in events)
+    except ValueError as exc:
+        raise SynchronizationError(str(exc)) from exc
     cd_track = cd_references[0] if cd_references and len(set(cd_references)) == 1 else None
     return SPSMetadata(cd_track, head, tail, tuple(events), elapsed)
 

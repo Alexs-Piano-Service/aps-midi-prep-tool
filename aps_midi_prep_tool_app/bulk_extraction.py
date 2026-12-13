@@ -20,11 +20,7 @@ from .eseq_converter import (
     convert_eseq_file_to_midi_path,
     is_eseq_file,
 )
-from .eseq_pianodir import (
-    is_eseq_directory_path,
-    is_pianodir_path,
-    read_pianodir_metadata_from_file,
-)
+from .eseq_pianodir import is_eseq_directory_path
 from .floppy_image import (
     FloppyImageError,
     FloppyImageSession,
@@ -38,9 +34,6 @@ from .midi_metadata import (
     normalize_title_spacing,
     read_eseq_title_from_file,
     read_first_title_from_midi,
-)
-from .smart_pianosoft import (
-    smart_pianosoft_disk_title_from_session,
 )
 
 
@@ -129,21 +122,6 @@ def _unique_output_directory(output_root, preferred_name, used_names):
         suffix += 1
     used_names.add(candidate_name.casefold())
     return os.path.join(output_root, candidate_name)
-
-
-def _album_name_from_image(session, entries):
-    for entry in entries:
-        if not is_pianodir_path(entry.path):
-            continue
-        try:
-            metadata_path = session.extract_file(entry.path)
-            metadata = read_pianodir_metadata_from_file(metadata_path)
-            album_name = str(metadata.disk_title or "").strip()
-            if album_name:
-                return album_name
-        except Exception:
-            pass
-    return smart_pianosoft_disk_title_from_session(session, entries)
 
 
 def _relative_key(parts):
@@ -337,6 +315,8 @@ def bulk_extract_images(
                 cancel_callback=cancel_callback,
             )
             _raise_if_cancelled(cancel_callback)
+            if job is not None:
+                job.verify_image_unchanged(image_path, session=session)
             entries = list(session.list_entries().entries)
             entry_total = len(entries)
             if job is not None:
@@ -348,6 +328,8 @@ def bulk_extract_images(
                 trim_title_spaces=trim_title_spaces,
                 generate_yamaha_catalogs=generate_yamaha_catalogs,
             )
+            for path, detail in source_catalogs.read_errors.items():
+                errors.append(f"{image_name} / {path}: {detail}")
             midi_catalogs = source_catalogs if generate_yamaha_catalogs or preserve_yamaha_catalogs else None
             if job is not None and preserve_yamaha_catalogs:
                 image_record["catalog_sources"] = midi_catalogs.source_catalogs
@@ -356,9 +338,7 @@ def bulk_extract_images(
                 errors.append(f"{image_name}: {warning}")
             preferred_name = os.path.splitext(image_name)[0] or image_name
             if use_album_names:
-                preferred_name = sanitize_output_folder_name(
-                    _album_name_from_image(session, entries), fallback=preferred_name,
-                )
+                preferred_name = sanitize_output_folder_name(source_catalogs.album_title, fallback=preferred_name)
             if job is not None and image_record.get("output_directory"):
                 image_output_directory = job.safe_output_path(os.path.join(output_directory, image_record["output_directory"]))
                 os.makedirs(image_output_directory, exist_ok=True)
@@ -375,6 +355,8 @@ def bulk_extract_images(
             entry_parts = {}
             reserved_keys = set()
             for entry in entries:
+                if entry.path in source_catalogs.read_errors:
+                    continue
                 try:
                     parts = _safe_image_relative_parts(entry.path)
                 except Exception as exc:
@@ -429,6 +411,8 @@ def bulk_extract_images(
                     job.safe_output_path(destination_path)
                 try:
                     extracted_path = session.extract_file(entry.path)
+                except FloppyOperationCancelled:
+                    raise
                 except Exception as exc:
                     errors.append(f"{image_name} / {entry.path}: {exc}")
                     continue
@@ -455,9 +439,14 @@ def bulk_extract_images(
                 rename_midi_entry = False
                 if convert_entry:
                     converted_song_number += 1
+                    catalog_song = source_catalogs.song_info(entry.path)
+                    track_number = catalog_song[0] + 1 if catalog_song is not None else converted_song_number
                     source_title = ""
                     title_read_successfully = False
-                    if long_midi_filenames or trim_title_spaces or catalog_entry:
+                    if catalog_song is not None:
+                        source_title = catalog_song[1]
+                        title_read_successfully = True
+                    elif long_midi_filenames or trim_title_spaces or catalog_entry:
                         try:
                             source_title = str(eseq_title_reader(extracted_path) or "")
                             title_read_successfully = True
@@ -465,10 +454,6 @@ def bulk_extract_images(
                             errors.append(
                                 f"{image_name} / {entry.path} (E-SEQ title): {exc}"
                             )
-                    catalog_song = midi_catalogs.song_info(entry.path) if midi_catalogs is not None else None
-                    if catalog_song is not None:
-                        source_title = catalog_song[1]
-                        title_read_successfully = True
                     conversion_title = (
                         normalize_title_spacing(source_title)
                         if trim_title_spaces
@@ -477,7 +462,7 @@ def bulk_extract_images(
                     preferred_filename = ""
                     if long_midi_filenames and not catalog_entry:
                         preferred_filename = build_long_midi_filename(
-                            converted_song_number,
+                            track_number,
                             conversion_title,
                             parts[-1],
                         )
@@ -510,7 +495,7 @@ def bulk_extract_images(
                                     "cc7_policy": (CC7_POLICY_PRESERVE if preserve_volume_controls
                                                    else DEFAULT_ESEQ_TO_MIDI_CC7_POLICY),
                                 }
-                                if (trim_title_spaces or catalog_entry) and title_read_successfully:
+                                if (trim_title_spaces or catalog_entry or catalog_song is not None) and title_read_successfully:
                                     conversion_options["title_override"] = conversion_title
                                 eseq_converter(extracted_path, staged_midi_path, **conversion_options)
                                 with open(staged_midi_path, "rb") as handle:

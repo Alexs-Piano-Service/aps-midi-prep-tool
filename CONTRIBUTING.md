@@ -67,8 +67,8 @@ python -m pytest -q tests --durations=20 --timing-report=test-results/timings.js
 ```
 
 CI uploads timings with its logs and JUnit results. Both platforms run the full
-serial suite, including cumulative Qt lifetime checks. The timeout is temporarily
-120 minutes while we measure runtime after reducing garbage collection.
+serial suite, including cumulative Qt lifetime checks. Each job has a 120-minute
+timeout to allow for slower runners and native tool tests.
 
 ### E-SEQ conversion playback checks
 
@@ -125,10 +125,23 @@ also installs Qt Multimedia dependencies, including `libpulse0`. Require both
 **Tests (ubuntu-latest)** and **Tests (windows-latest)** in branch protection.
 
 In `Alexs-Piano-Service/aps-midi-prep-tool`, passing push CI on `main` starts
-**Release Windows (Signed)** for the same commit. Its
-`APSMIDIPrepTool-windows-signed` artifact contains the signed EXE and manual test
-kit. The workflow tests the EXE's window, IMG creation/reopening, HFE round trip,
-and built-in piano MP3 rendering with development tools removed from PATH.
+**Release Windows (Signed)** for the same commit. Windows CI and signing use
+the same [setup action](.github/actions/setup-windows/action.yml) and install
+both test and build requirements. The release gate verifies both CI jobs before
+packaging.
+
+For automatic builds, signing compares its checkout, runner image, Python,
+installed packages, and native tool executables with the SHA-256 digest of
+`windows-environment.json` from the triggering run. A match lets signing reuse
+the full regression result and repeat just the timing-sensitive Qt and MIDI
+worker tests. A mismatch, missing evidence, or a manual build runs the full
+Windows regression suite again. Every build runs the native Windows tests
+against its own staged tools before packaging.
+
+The `APSMIDIPrepTool-windows-signed` artifact contains the signed EXE,
+installer, and manual test kit. The workflow tests the EXE's window, IMG
+creation and reopening, HFE round trip, and built-in piano MP3 rendering
+with development tools removed from PATH.
 `windows-package-smoke` records the hash and results. Clean Windows 10 and 11
 acceptance is still required. Signing uses the public repository's Azure setup
 and is skipped for other repositories and PRs.

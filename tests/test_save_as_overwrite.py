@@ -276,6 +276,81 @@ def test_duplicate_output_names_are_blocked_before_any_question_or_write(window,
     assert _tree(first.parent) == original_tree and _pending(w) == pending
 
 
+@pytest.mark.parametrize("collision, names, duplicate", [
+    ("song", ("SAME.MID", "SAME.MID"), "SAME.MID"),
+    ("case", ("SAME.MID", "same.mid"), "same.mid"),
+    ("tags", ("SAME.MID", "SAME.MIDI"), "SAME.tags.txt"),
+    ("catalog", ("SONG.MID", "PSONG.MNG"), "PSONG.MNG"),
+    ("summary", ("SONG.MID", "metadata_summary.txt"), "metadata_summary.txt"),
+])
+def test_zip_rejects_flattened_name_collisions_before_staging(
+    window, tmp_path, monkeypatch, collision, names, duplicate,
+):
+    paths = [tmp_path / "first" / "A.MID", tmp_path / "second" / "B.MID"]
+    for index, path in enumerate(paths):
+        path.parent.mkdir()
+        path.write_bytes(_song(path.stem, 60 + index))
+    originals = {path: path.read_bytes() for path in paths}
+    window._load_regular_files([str(path) for path in paths], "", prepare_destination=False)
+    window.table.setSortingEnabled(False)
+    window.fileCreateTagSidecarsAction.setChecked(collision == "tags")
+    window.settings.setValue(window.SETTING_WRITE_METADATA_SUMMARY, collision == "summary")
+    window.settings.setValue("generate_yamaha_catalogs", collision == "catalog")
+    for path, name in zip(paths, names):
+        window._stage_regular_row_pending_rename(window._find_regular_row_for_path(str(path)), str(path), name)
+    pending = _pending(window)
+    archive = tmp_path / "songs.zip"
+    archive.write_bytes(b"previous archive")
+    monkeypatch.setattr(main_window.QFileDialog, "getSaveFileName", lambda *_: (str(archive), ""))
+    monkeypatch.setattr(window, "_write_listed_file_to_path",
+                        lambda *a, **kw: pytest.fail("A duplicate reached staging"))
+
+    window.save_as_zip()
+
+    assert len(window._test_errors) == 1
+    assert window._t("save_as.duplicate_name", filename=duplicate) in str(window._test_errors)
+    assert archive.read_bytes() == b"previous archive"
+    assert {path: path.read_bytes() for path in paths} == originals
+    assert _pending(window) == pending
+
+
+@pytest.mark.parametrize("converted, restore", [
+    (False, "FIRST.MID"),
+    (True, "FIRST.FIL"),
+    (True, "FIRST.MID"),
+])
+def test_reverting_rename_restores_effective_name_and_tooltip_through_save_as(
+    window, tmp_path, monkeypatch, converted, restore,
+):
+    song = tmp_path / "FIRST.MID"
+    original = _song("First", 60)
+    song.write_bytes(original)
+    window._load_regular_files([str(song)], "", prepare_destination=False)
+    if converted:
+        window._convert_all_regular_rows("midi", "eseq", confirm=False)
+    row = window._find_regular_row_for_path(str(song))
+    expected = "FIRST.FIL" if converted else song.name
+    assert window.table.item(row, 3).text() == expected
+    tooltip = window.table.item(row, 3).toolTip()
+    renamed = "RENAME.FIL" if converted else "RENAME.MID"
+    for target, display in ((renamed, renamed), (restore, expected)):
+        monkeypatch.setattr(window, "_prompt_for_image_filename", lambda *a, **kw: (target, True))
+        window.edit_regular_filename(row)
+        assert window.table.item(row, 3).text() == display
+    assert str(song) not in window.pendingRegularRenames
+    assert window.table.item(row, 3).toolTip() == tooltip
+    assert window._regular_row_output_filename(row) == window._regular_output_filename_for_path(str(song))
+    output = tmp_path / "export"
+    _choose_destination(monkeypatch, output, yes=True)
+
+    window.save_as_changes()
+
+    assert not window._test_errors
+    assert (output / expected).is_file()
+    assert not (output / renamed).exists()
+    assert song.read_bytes() == original
+
+
 def test_preparation_failure_never_prompts_or_changes_existing_files(window, tmp_path, monkeypatch):
     w = window
     source, other = _load(w, tmp_path)

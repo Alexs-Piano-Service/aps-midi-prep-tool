@@ -17,8 +17,8 @@ import time
 import uuid
 import zlib
 from bisect import bisect_right
-from contextlib import contextmanager
-from dataclasses import asdict, dataclass
+from contextlib import contextmanager, suppress
+from dataclasses import asdict, dataclass, field
 
 from .read_progress import ReadProgressMessage, YAMAHA_PIANOSOFT_CATALOG_NAMES
 
@@ -43,15 +43,19 @@ from .eseq_pianodir import (
     build_eseq_order_key_from_path,
     dos_filename_key,
     decode_dos83_name,
+    is_clavinova_mda_bytes,
     is_clavinova_mda_file,
+    is_eseq_bytes,
     is_eseq_directory_path,
     is_pianodir_path,
     parse_music_dir,
+    parse_pianodir_metadata,
     read_eseq_order_key_from_file,
     update_eseq_order_key,
 )
 from .eseq_converter import (
-    EseqConversionError, _eseq_event_stream_start, _legacy_eseq_recovery_end, is_eseq_file,
+    CLAVINOVA_MDA_HEADER_SIZE, EseqConversionError, _eseq_event_stream_start,
+    _legacy_eseq_recovery_end, _validated_eseq_stop, is_eseq_file,
 )
 from .dos83_renamer import is_dos83_filename
 from .midi_metadata import (
@@ -85,6 +89,20 @@ class FloppyImageError(Exception):
 
 class FloppyDependencyError(FloppyImageError):
     """A required application helper is unavailable; media recovery cannot fix it."""
+
+
+class ImageSessionRefreshError(FloppyImageError):
+    """The source was saved but the editing session must be reopened."""
+
+
+UNREADABLE_IMAGE_WARNING = (
+    "Some sectors could not be read. Songs may be damaged. "
+    "Keep the original and use Save As Image to create a separate copy."
+)
+IMAGE_RELOAD_WARNING = (
+    "The image was saved, but the working copy could not be refreshed. "
+    "Reopen the saved image before making further changes."
+)
 
 
 class FloppyWorkingCopyError(FloppyImageError):
@@ -285,6 +303,11 @@ class RecoveredFile:
     source_offset: int = -1
     origin: str = ""
     source_entry_offset: int = -1
+    validation_error: str = field(init=False, default="")
+
+    def __post_init__(self):
+        if self.kind == "MIDI":
+            object.__setattr__(self, "validation_error", _midi_recovery_validation_error(self.data))
 
 
 @dataclass(frozen=True)
@@ -864,6 +887,8 @@ def format_floppy_recovery_diagnostics(diagnostics):
             f"  Fill-only data: {_diagnostic_bool(details.get('blank_fill_only'))}",
             f"  Uniform fill byte: {details.get('blank_fill_value') or 'not detected'}",
             f"  Recovered files: {int(details.get('recovered_files') or 0)}",
+            f"  Structurally validated MIDI files: {int(details.get('recovered_midi_files') or 0)}",
+            f"  Damaged MIDI candidates (excluded from image): {int(details.get('damaged_midi_files') or 0)}",
             "Captured image:",
             f"  Bytes: {int(details.get('image_bytes') or 0):,}",
             f"  SHA256: {details.get('sha256') or 'not calculated'}",
@@ -871,6 +896,10 @@ def format_floppy_recovery_diagnostics(diagnostics):
     )
 
     lines.extend(_format_eseq_recovery_ambiguities(details.get("eseq_recovery_ambiguities")))
+    for candidate in details.get("damaged_midi_candidates", ()):
+        lines.append(f"  Damaged MIDI {candidate['path']}: {candidate['error']}")
+    if details.get("damaged_midi_directory"):
+        lines.append(f"  MIDI payloads retained for manual recovery: {details['damaged_midi_directory']}")
 
     geometry_scans = list(details.get("geometry_scans") or ())
     if geometry_scans:
@@ -1598,14 +1627,49 @@ def _posix_media_change_guard(drive_path):
     return PosixMediaGuard(drive_path)
 
 
-def _check_windows_save_media(cleanup):
-    try:
-        cleanup["media_guard"].check()
-    except OSError as exc:
-        raise FloppyImageError(
-            "The target floppy changed during save or Windows could no longer verify the inserted disk. "
-            "Saving stopped."
-        ) from exc
+class _WindowsSaveTarget:
+    """Keep one driver counter from the first directory read through cleanup."""
+
+    def __init__(self, drive_path, diagnostics):
+        self.root = _windows_filesystem_root(drive_path)
+        if not self.root:
+            raise FloppyImageError(f"Invalid Windows floppy drive path: {drive_path}")
+        # Mount newly inserted media before taking the device counter baseline.
+        self.identity = None
+        try:
+            self.identity = _windows_volume_identity(self.root)
+        except (OSError, FloppyImageError) as exc:
+            diagnostics["volume_identity_error"] = _disk_io_error_details(exc)
+        diagnostics["stage"] = "check_media_changes"
+        try:
+            self.guard = _windows_media_change_guard(drive_path)
+        except OSError as exc:
+            raise FloppyImageError(
+                "Windows could not monitor floppy media changes. No files were changed. "
+                "Reinsert the disk and try again."
+            ) from exc
+
+    def check_media(self):
+        try:
+            if self.guard is None:
+                raise OSError("The floppy media-change guard is closed.")
+            self.guard.check()
+        except OSError as exc:
+            raise FloppyImageError(
+                "The target floppy changed during save or Windows could no longer verify the inserted disk. "
+                "Saving stopped."
+            ) from exc
+
+    def check_identity(self):
+        self.check_media()
+        if self.identity is not None and _windows_volume_identity(self.root) != self.identity:
+            raise FloppyImageError("The target floppy changed during save preparation. Saving stopped.")
+        self.check_media()
+
+    def close(self):
+        if self.guard is not None:
+            guard, self.guard = self.guard, None
+            guard.close()
 
 
 def _windows_file_attributes(path):
@@ -2136,7 +2200,8 @@ def verify_image_payloads(delivered_path, prepared_raw_path, disk_format, *, can
 
     Conversion has already produced the prepared payloads, so byte equality at
     this boundary also protects their titles, musical events and catalog order.
-    This does not claim compatibility with an instrument or physical playback.
+    This cannot detect sectors lost while preparing the working image or
+    establish compatibility with an instrument or physical playback.
     """
     with tempfile.TemporaryDirectory(prefix="aps_verify_image_") as temp_dir:
         _raise_if_cancelled(cancel_callback)
@@ -2147,14 +2212,11 @@ def verify_image_payloads(delivered_path, prepared_raw_path, disk_format, *, can
                 delivered_path, delivered_raw, disk_format.key,
                 cancel_callback=cancel_callback,
             )
-        expected = {
-            entry.path: entry.path
-            for entry in _read_fat12_image_listing(prepared_raw_path).entries if not entry.is_directory
-        }
-        actual = {
-            entry.path: entry.path
-            for entry in _read_fat12_image_listing(delivered_raw).entries if not entry.is_directory
-        }
+        # Verify every file, including records hidden from the editor's list.
+        # One FAT traversal per image also catches duplicate directory paths.
+        expected = _fat12_edit_payloads(prepared_raw_path)
+        _raise_if_cancelled(cancel_callback)
+        actual = _fat12_edit_payloads(delivered_raw)
         if set(expected) != set(actual):
             missing = sorted(set(expected) - set(actual))
             extra = sorted(set(actual) - set(expected))
@@ -2162,10 +2224,9 @@ def verify_image_payloads(delivered_path, prepared_raw_path, disk_format, *, can
                 f"Delivered image verification failed: missing files {missing}; unexpected files {extra}."
             )
         digests = {}
-        for key, expected_path in expected.items():
+        for expected_path, prepared in expected.items():
             _raise_if_cancelled(cancel_callback)
-            prepared = _read_fat12_file_bytes(prepared_raw_path, expected_path)
-            delivered = _read_fat12_file_bytes(delivered_raw, actual[key])
+            delivered = actual[expected_path]
             if prepared != delivered:
                 raise FloppyImageError(f"Delivered image verification failed: contents differ for {expected_path}.")
             digests[expected_path] = hashlib.sha256(delivered).hexdigest()
@@ -2228,9 +2289,9 @@ def _finish_temp_output(
     finally:
         if readonly_windows_stage:
             os.chmod(temp_path, temp_mode)
-    if before_replace is not None:
-        before_replace(output_path)
     if not replace_existing:
+        if before_replace is not None:
+            before_replace(output_path)
         # Replacement was not approved for this destination. Exclusive
         # publication also protects files created after destination validation.
         # The caller owns cleanup of the stage retained by publish_new_file.
@@ -2239,8 +2300,14 @@ def _finish_temp_output(
             published_callback=published_callback,
         )
         return output_path
-    if check_cancel is not None:
-        check_cancel()
+
+    def check_replacement():
+        if check_cancel is not None:
+            check_cancel()
+        if before_replace is not None:
+            before_replace(output_path)
+
+    check_replacement()
     try:
         os.replace(temp_path, output_path)
     except OSError as exc:
@@ -2256,8 +2323,7 @@ def _finish_temp_output(
             with os.fdopen(fd, "wb") as handle:
                 shutil.copy2(temp_path, local_temp)
                 os.fsync(handle.fileno())
-            if before_replace is not None:
-                before_replace(output_path)
+            check_replacement()
             os.replace(local_temp, output_path)
         finally:
             try:
@@ -2268,9 +2334,12 @@ def _finish_temp_output(
                 # A disconnected drive can prevent cleanup too; preserve the
                 # original copy, sync, or replacement failure for the caller.
                 pass
-        if readonly_windows_stage:
-            os.chmod(temp_path, temp_mode | stat.S_IWUSR)
-        os.remove(temp_path)
+        # Once the replacement has succeeded, failure to clean up the
+        # original stage must not be mistaken for an unpublished save.
+        with suppress(OSError):
+            if readonly_windows_stage:
+                os.chmod(temp_path, temp_mode | stat.S_IWUSR)
+            os.remove(temp_path)
     return output_path
 
 
@@ -2322,7 +2391,8 @@ def _delete_eseq_directory_entries_from_image(target_img, cancel_callback=None):
         _raise_if_cancelled(cancel_callback)
         if not is_eseq_directory_path(entry.path):
             continue
-        _run_command(
+        _run_mtools_image_command(
+            _run_command,
             [mdel, "-i", target_img, mtools_path(entry.path)],
             f"Could not replace existing {entry.path} in image",
             cancel_callback=cancel_callback,
@@ -2342,7 +2412,8 @@ def _delete_image_entries(target_img, entries, *, cancel_callback=None):
     mdel = _require_command("mdel")
     for entry in sorted(entries, key=lambda item: item.path.lower()):
         _raise_if_cancelled(cancel_callback)
-        _run_command(
+        _run_mtools_image_command(
+            _run_command,
             [mdel, "-i", target_img, mtools_path(entry.path)],
             f"Could not remove {entry.path} from image",
             cancel_callback=cancel_callback,
@@ -2449,17 +2520,22 @@ def _clean_ascii_temp_filename(filename, fallback="FILE"):
     return cleaned or fallback
 
 
+def _temporary_song_path(directory, filename):
+    # Only the extension can affect format detection. A VFAT basename may
+    # already occupy the entire host filename limit before adding a prefix.
+    extension = os.path.splitext(os.path.basename(filename))[1]
+    if len(extension) > 16 or not extension.isascii():
+        extension = ""
+    return os.path.join(directory, uuid.uuid4().hex + extension)
+
+
 def _mtools_host_source_path(host_path, image_path):
     host_path = os.fsdecode(host_path)
     if host_path.isascii():
         return host_path, ""
     temp_dir = tempfile.mkdtemp(prefix="aps_mtools_host_")
     try:
-        alias_name = _clean_ascii_temp_filename(
-            os.path.basename(_normalize_image_path(image_path)) or os.path.basename(host_path),
-            fallback="FILE",
-        )
-        alias_path = os.path.join(temp_dir, alias_name)
+        alias_path = _temporary_song_path(temp_dir, image_path or host_path)
         shutil.copy2(host_path, alias_path)
     except BaseException:
         shutil.rmtree(temp_dir, ignore_errors=True)
@@ -2472,20 +2548,17 @@ def _mtools_host_destination_path(dest_path, image_path):
     if dest_path.isascii():
         return dest_path, ""
     temp_dir = tempfile.mkdtemp(prefix="aps_mtools_dest_")
-    alias_name = _clean_ascii_temp_filename(
-        os.path.basename(_normalize_image_path(image_path)) or os.path.basename(dest_path),
-        fallback="FILE",
-    )
-    return os.path.join(temp_dir, alias_name), temp_dir
+    return _temporary_song_path(temp_dir, image_path or dest_path), temp_dir
 
 
-def _run_mcopy_host_to_image(command_runner, target_img, host_path, image_path, error_message, cancel_callback=None):
+def _run_mcopy_host_to_image(command_runner, target_img, host_path, image_path, error_message,
+                             cancel_callback=None, *, preserve_mtime=False):
     mcopy = _require_command("mcopy")
     mcopy_host_path, cleanup_dir = _mtools_host_source_path(host_path, image_path)
     try:
         _run_mtools_image_command(
             command_runner,
-            [mcopy, "-i", target_img, mcopy_host_path, mtools_path(image_path)],
+            [mcopy, *(["-m"] if preserve_mtime else []), "-i", target_img, mcopy_host_path, mtools_path(image_path)],
             error_message,
             cancel_callback=cancel_callback,
         )
@@ -3175,6 +3248,14 @@ def _parse_gw_sector_map(output, disk_format=None):
     }
 
 
+def gw_report_has_unreadable_image_sectors(report):
+    """Use the parsed failure count, which excludes Yamaha protection."""
+    sector_map = report.get("sector_map") or {}
+    return report.get("type") in {"convert", "recover"} and bool(
+        sector_map.get("has_failures") or sector_map.get("bad")
+    )
+
+
 def _gw_sector_report(
     report_type,
     sector_map,
@@ -3184,6 +3265,9 @@ def _gw_sector_report(
     disk_format=None,
     allow_empty_rows=False,
 ):
+    # Some conversions report only a sector count, without a graphical map.
+    if report_type == "convert" and sector_map and sector_map.get("has_failures"):
+        allow_empty_rows = True
     if not sector_map or (not allow_empty_rows and not sector_map.get("rows")):
         return None
     return {
@@ -3792,18 +3876,19 @@ _WINDOWS_VOLUME_METADATA_FILE_NAMES = {
 }
 
 
-def _is_windows_volume_metadata_path(path):
-    normalized = _normalize_image_path(str(path or ""))
-    parts = [
-        part.strip().rstrip(".").upper()
-        for part in normalized.split("/")
-        if part.strip()
-    ]
-    if not parts:
-        return False
-    if any(part in _WINDOWS_VOLUME_METADATA_DIR_NAMES for part in parts):
-        return True
-    return parts[-1] in _WINDOWS_VOLUME_METADATA_FILE_NAMES
+def _fat12_windows_metadata_directories(root):
+    """Only a hidden, system-marked root directory can own Windows metadata."""
+    return {
+        dos_filename_key(entry["name"]) for entry in _iter_fat_directory_entries(root)
+        if entry["attr"] & 0x1E == 0x16 and dos_filename_key(entry["name"]) in _WINDOWS_VOLUME_METADATA_DIR_NAMES
+    }
+
+
+def _is_windows_volume_metadata_path(path, metadata_directories=()):
+    # SYSTEM~1 is also an ordinary DOS name. Never infer a directory's
+    # identity from its spelling alone, or suppress arbitrary files below it.
+    parent, _, name = dos_filename_key(_normalize_image_path(path)).rpartition("/")
+    return parent in metadata_directories and name in _WINDOWS_VOLUME_METADATA_FILE_NAMES
 
 
 class _WindowsVolumeHandle:
@@ -6401,7 +6486,7 @@ def _read_image_listing_with_7z(img_path):
             return
         folder = record.get("Folder")
         path = _normalize_image_path(record.get("Path", ""))
-        if folder == "-" and path and not _is_windows_volume_metadata_path(path):
+        if folder == "-" and path:
             size = _parse_int(record.get("Size"), 0)
             packed_size = _parse_int(record.get("Packed Size"), allocated_size(size, cluster_size))
             entries.append(
@@ -6533,13 +6618,12 @@ def _read_windows_filesystem_drive_listing(drive_path, *, diagnostics=None, allo
     try:
         diagnostics["stage"] = "list_directory"
         for current_root, dirnames, filenames in os.walk(root, onerror=walk_error):
-            dirnames[:] = [
-                dirname
-                for dirname in dirnames
-                if not _is_windows_volume_metadata_path(
-                    os.path.relpath(os.path.join(current_root, dirname), root)
-                )
-            ]
+            if current_root == root:
+                for dirname in tuple(dirnames):
+                    if dos_filename_key(dirname) in _WINDOWS_VOLUME_METADATA_DIR_NAMES:
+                        info = os.stat(os.path.join(root, dirname), follow_symlinks=False)
+                        if getattr(info, "st_file_attributes", 0) & 0x16 == 0x16:
+                            dirnames.remove(dirname)
             if dirnames and not allow_folders:
                 raise FloppyImageError("File-level floppy saving does not support folders. Use an explicitly selected image write instead.")
             for dirname in dirnames:
@@ -6549,8 +6633,6 @@ def _read_windows_filesystem_drive_listing(drive_path, *, diagnostics=None, allo
                 full_path = os.path.join(current_root, filename)
                 relative_path = os.path.relpath(full_path, root)
                 image_path = _normalize_image_path(relative_path)
-                if _is_windows_volume_metadata_path(image_path):
-                    continue
                 diagnostics.update(stage="stat_file", file=image_path)
                 stat_result = os.stat(full_path)
                 entries.append(
@@ -6690,6 +6772,19 @@ def run_windows_raw_write_helper_from_argv(argv=None):
 
 def _image_entry_key(entry):
     return dos_filename_key(_normalize_image_path(entry.path))
+
+
+def _index_floppy_entries(listing):
+    """Require a one-to-one mapping between directory entries and DOS paths."""
+    indexed = {}
+    for entry in listing.entries:
+        key = _image_entry_key(entry)
+        if key in indexed:
+            raise FloppyImageError(
+                f"The floppy contains ambiguous filenames: {indexed[key].path} and {entry.path}."
+            )
+        indexed[key] = entry
+    return indexed
 
 
 def _must_refresh_floppy_sync_entry(entry):
@@ -7482,7 +7577,7 @@ def _iter_root_file_entries(root_dir):
     # Directory chains are acquired by the targeted reader before FAT
     # validation. Ordinary folders no longer require a whole-disk fallback.
     for entry in _iter_fat_directory_entries(root_dir):
-        if entry["attr"] & 0x08 or _is_windows_volume_metadata_path(entry["name"]):
+        if entry["attr"] & 0x08:
             continue
         yield entry
 
@@ -7775,9 +7870,10 @@ def _fat12_file_allocation(data, geometry, fat, entry, parent_path=""):
         return range(entry["cluster"], entry["cluster"] + count), str(exc)
 
 
-def _collect_fat12_listing_entries(data, geometry, fat, directory_bytes, parent_path=""):
+def _collect_fat12_listing_entries(data, geometry, fat, directory_bytes, parent_path="", *, payloads=None):
     entries = []
     cluster_owners = {}
+    metadata_directories = _fat12_windows_metadata_directories(directory_bytes) if not parent_path else set()
 
     def claim_clusters(clusters, path):
         for cluster in clusters:
@@ -7816,7 +7912,11 @@ def _collect_fat12_listing_entries(data, geometry, fat, directory_bytes, parent_
         cluster_chain, allocation_note = _fat12_file_allocation(data, geometry, fat, entry, parent_path)
         packed_size = len(cluster_chain) * geometry.cluster_size
         claim_clusters(cluster_chain, image_path)
-        if _is_windows_volume_metadata_path(image_path):
+        if payloads is not None:
+            if image_path in payloads:
+                raise AmbiguousDosFilenameError(f"Ambiguous DOS filename in {image_path}; no file was selected.")
+            payloads[image_path] = _read_cluster_chain_from_image(data, geometry, cluster_chain, entry["size"])
+        if _is_windows_volume_metadata_path(image_path, metadata_directories):
             continue
         entries.append(
             ImageEntry(
@@ -8098,26 +8198,71 @@ def _oem_short_name_bytes(name):
     return raw
 
 
-def _check_mtools_filename_ambiguity(img_path, paths):
-    """Reject filenames that mtools cannot distinguish, even by exact spelling."""
-    for path in paths:
-        parts = _split_image_path_components(path)
-        for index, part in enumerate(parts):
-            directory, _ = _fat12_directory_slots(img_path, "/".join(parts[:index]))
-            key = dos_filename_key(part)
-            matches = [entry for entry in _iter_fat_directory_entries(directory)
-                       if not entry["attr"] & 0x08
-                       and key in {dos_filename_key(entry["name"]), dos_filename_key(entry["short_name"])}]
-            if len(matches) > 1:
-                raise AmbiguousDosFilenameError(
-                    f"Ambiguous DOS filename in {path}; no file was selected."
-                )
-            if not matches or not matches[0]["attr"] & 0x10:
-                break
+def _fat12_edit_payloads(img_path):
+    """Capture every file in one validated FAT traversal, including unedited neighbors."""
+    data, geometry, fat, root = _read_fat12_image_context(img_path)
+    payloads = {}
+    _collect_fat12_listing_entries(data, geometry, fat, root, payloads=payloads)
+    return payloads
+
+
+def _verify_image_edits(img_path, expected):
+    actual = _fat12_edit_payloads(img_path)
+    if actual.keys() != expected.keys():
+        missing = sorted(expected.keys() - actual.keys())
+        extra = sorted(actual.keys() - expected.keys())
+        raise FloppyImageError(
+            f"Image edit verification failed: missing files {missing}; unexpected files {extra}."
+        )
+    for path, payload in expected.items():
+        if actual[path] != payload:
+            raise FloppyImageError(f"Image edit verification failed: contents differ for {path}.")
+
+
+def _resolve_fat12_edit_path(img_path, path, *, new_leaf=False):
+    """Return the displayed path and an unambiguous literal mtools path.
+
+    VFAT names may contain mtools patterns such as [12]. Resolve every
+    existing component, including parents, before passing it to the tool.
+    A new destination leaf retains the spelling requested by the caller.
+    """
+    data, geometry, fat, directory = _read_fat12_image_context(img_path)
+    display, aliases = [], []
+    parts = _split_image_path_components(path)
+    for index, part in enumerate(parts):
+        last = index == len(parts) - 1
+        entries = [entry for entry in _iter_fat_directory_entries(directory) if not entry["attr"] & 0x08]
+
+        def matches(name):
+            key = dos_filename_key(name)
+            return [item for item in entries if key in (
+                dos_filename_key(item["name"]), dos_filename_key(item["short_name"])
+            )]
+
+        found = matches(part)
+        if len(found) > 1:
+            raise AmbiguousDosFilenameError(f"Ambiguous DOS filename in {path}; no file was selected.")
+        if last and new_leaf:
+            display.append(part)
+            aliases.append(part)
+            break
+        if not found:
+            raise FloppyImageError(f"Could not find {path} in the working image.")
+        entry = found[0]
+        alias = entry["short_name"] if entry["long_name"] else part
+        if any(char in alias for char in "*?[]") or (alias != part and len(matches(alias)) != 1):
+            raise AmbiguousDosFilenameError(f"Ambiguous DOS filename in {path}; no file was selected.")
+        display.append(entry["name"])
+        aliases.append(alias)
+        if not last:
+            if not entry["attr"] & 0x10:
+                raise FloppyImageError(f"Invalid image directory in {path}.")
+            directory = _read_directory_chain_from_image(data, geometry, fat, entry["cluster"])
+    return "/".join(display), "/".join(aliases)
 
 
 @contextmanager
-def _ascii_mtools_image_paths(img_path, paths):
+def _ascii_mtools_image_paths(img_path, paths, *, new_destination=False):
     """Temporarily alias OEM short names in a caller-owned image.
 
     Native Windows mtools receives narrow argv: Unicode box-drawing characters
@@ -8133,7 +8278,10 @@ def _ascii_mtools_image_paths(img_path, paths):
     # Exact native extraction is safe for Foo.FIL alongside FOO.FIL, but
     # mtools can select both records. A replacement must reject this before
     # deleting either one, or its later copy can overwrite the remaining file.
-    _check_mtools_filename_ambiguity(img_path, paths)
+    paths = [
+        _resolve_fat12_edit_path(img_path, path, new_leaf=new_destination and index == len(paths) - 1)[1]
+        for index, path in enumerate(paths)
+    ]
     if all(path.isascii() for path in paths):
         yield paths
         return
@@ -8200,7 +8348,9 @@ def _run_mtools_image_command(command_runner, args, message, cancel_callback=Non
     img_path = args[args.index("-i") + 1]
     path_indices = [index for index, arg in enumerate(args) if str(arg).startswith("::/")]
     paths = [args[index][3:] for index in path_indices]
-    with _ascii_mtools_image_paths(img_path, paths) as translated:
+    # mdel has only a source. mcopy and mren take a source and destination.
+    new_destination = len(args) > args.index("-i") + 3 and path_indices[-1] == len(args) - 1
+    with _ascii_mtools_image_paths(img_path, paths, new_destination=new_destination) as translated:
         args = list(args)
         for index, path in zip(path_indices, translated):
             args[index] = mtools_path(path)
@@ -8277,6 +8427,18 @@ def _dos_directory_entry(name_bytes, first_cluster, size, attr=0x20):
 def _reconstructed_eseq_file_size(payload):
     """Recover a file boundary within a FAT chain or a bounded carve candidate."""
     stream_start = _eseq_event_stream_start(payload)
+    if is_clavinova_mda_bytes(payload):
+        # MDA has a shorter header. 0xFFFF is part of its signature, and
+        # 0x1F stores the total length including the header.
+        total = int.from_bytes(payload[0x1F:0x23], "little")
+        if stream_start < total <= len(payload):
+            return total
+        try:
+            return _validated_eseq_stop(payload, stream_start)
+        except EseqConversionError:
+            # Neither field nor stream establishes a boundary. Never carve
+            # the rest of the disk as an MDA file.
+            return 0
     try:
         legacy_end = _legacy_eseq_recovery_end(payload, stream_start)
     except EseqConversionError:
@@ -8426,7 +8588,8 @@ def _reconstruct_yamaha_root_dir_with_fat(data, geometry, fat):
             # Compare every recoverable song byte, excluding allocation slack.
             # Catalog metadata alone cannot distinguish an older performance
             # left in an orphaned chain from the intended song.
-            matches.append((cluster, payload[:_reconstructed_eseq_file_size(payload)]))
+            if not is_clavinova_mda_bytes(payload):
+                matches.append((cluster, payload[:_reconstructed_eseq_file_size(payload)]))
 
         if not matches:
             # A partially readable copy must not compete with a mirror that
@@ -8499,6 +8662,7 @@ def _acquire_floppy_subdirectories(device, data, geometry, fat, root_dir, *,
     unreadable = []
     root_entries = (_iter_fat_directory_entries(root_dir) if include_windows_metadata
                     else _iter_root_file_entries(root_dir))
+    metadata_directories = _fat12_windows_metadata_directories(root_dir)
     pending = [(iter(root_entries), "")]
     while pending:
         _raise_if_cancelled(cancel_callback)
@@ -8524,7 +8688,7 @@ def _acquire_floppy_subdirectories(device, data, geometry, fat, root_dir, *,
                     "the disk or image is corrupt (cross-linked allocations). Use Recover Damaged Image."
                 )
             owners[cluster] = path
-        if not include_windows_metadata and _is_windows_volume_metadata_path(path):
+        if not include_windows_metadata and _is_windows_volume_metadata_path(path, metadata_directories):
             continue
         if not is_directory:
             file_entries.append({**entry, "name": path})
@@ -9293,7 +9457,7 @@ def _eseq_order_key_slice():
 
 
 def _update_recovered_eseq_order_key(data, image_path):
-    if not _is_probably_eseq_bytes(data):
+    if not _is_probably_eseq_bytes(data) or is_clavinova_mda_bytes(data):
         return data
     payload = bytearray(data)
     payload[_eseq_order_key_slice()] = build_eseq_order_key_from_path(image_path)
@@ -9334,17 +9498,18 @@ def _unique_recovery_path(preferred_path, used_paths, fallback_prefix, extension
 
 
 def _is_probably_eseq_bytes(data):
-    return len(data) >= 0x77 and data[7:15] == b"COM-ESEQ"
+    return is_eseq_bytes(data)
 
 
 def _eseq_recovery_filename(data, fallback_index):
-    fallback = f"REC{fallback_index:03d}.FIL"
+    extension = "MDA" if is_clavinova_mda_bytes(data) else "FIL"
+    fallback = f"REC{fallback_index:03d}.{extension}"
     if len(data) >= 0x32:
         name = _decode_dos_directory_name(data[0x27:0x32])
         if name:
             stem, ext = os.path.splitext(name)
-            if not ext:
-                name = f"{stem}.FIL"
+            if not ext or extension == "MDA":
+                name = f"{stem}.{extension}"
             return _valid_recovery_filename(name, fallback)
     return fallback
 
@@ -9399,6 +9564,29 @@ def _extract_midi_blob_for_recovery(data, start):
     return recovered_header + b"".join(chunks)
 
 
+def _midi_recovery_validation_error(payload):
+    """Validate structure without rewriting music or imposing playback limits."""
+    from .midi_type0_converter import _parse_midi_chunks, _parse_track_events
+
+    try:
+        _header_end, _format, _count, chunks = _parse_midi_chunks(payload)
+    except ValueError as exc:
+        return str(exc)
+    track_index = 0
+    for chunk in chunks:
+        if chunk["id"] != b"MTrk":
+            continue
+        track_index += 1
+        try:
+            _parse_track_events(
+                payload[chunk["data_start"]:chunk["data_end"]],
+                reject_trailing_data=True, require_end_of_track=True,
+            )
+        except ValueError as exc:
+            return f"Track {track_index}: {exc}"
+    return ""
+
+
 def _recover_files_from_fat_context(data, geometry):
     files = []
     if len(data) < geometry.root_offset + geometry.root_size:
@@ -9413,6 +9601,7 @@ def _recover_files_from_fat_context(data, geometry):
     # leave those bytes to the separate, explicitly carved recovery candidates.
     fats = list(dict.fromkeys(fat for _index, fat, valid in _fat12_copy_records(data, geometry) if valid))
     root_dir = data[geometry.root_offset:geometry.root_offset + geometry.root_size]
+    metadata_directories = _fat12_windows_metadata_directories(root_dir)
     file_records = {}
     for fat in fats:
         directory_clusters = set()
@@ -9427,7 +9616,7 @@ def _recover_files_from_fat_context(data, geometry):
                 continue
             path = entry["name"] if not parent_path else f"{parent_path}/{entry['name']}"
             path = _normalize_image_path(path)
-            if entry["attr"] & 0x08 or _is_windows_volume_metadata_path(path):
+            if entry["attr"] & 0x08 or _is_windows_volume_metadata_path(path, metadata_directories):
                 continue
             if entry["attr"] & 0x10:
                 try:
@@ -9443,7 +9632,9 @@ def _recover_files_from_fat_context(data, geometry):
                 pending.append((iter(_iter_fat_directory_entries(directory)), path, clusters))
                 continue
             size = int(entry["size"] or 0)
-            if size <= 0 or not _valid_recovery_filename(entry["name"], ""):
+            # An unusable stem says nothing about the allocation chain. Assign
+            # a fallback name only after extraction, in _unique_recovery_path.
+            if size <= 0:
                 continue
             if parent_clusters is None:
                 source_entry_offset = geometry.root_offset + entry["offset"]
@@ -9522,7 +9713,9 @@ def _carve_recovery_files_from_bytes(data):
             break
         start = marker - 7
         search_start = marker + 1
-        if start < 0 or start + 0x77 > len(data):
+        if start < 0 or start + CLAVINOVA_MDA_HEADER_SIZE >= len(data):
+            continue
+        if start + 0x77 > len(data) and not is_clavinova_mda_bytes(data[start:]):
             continue
         eseq_starts.add(start)
 
@@ -9560,6 +9753,8 @@ def _carve_recovery_files_from_bytes(data):
         if not _is_probably_eseq_bytes(candidate):
             continue
         payload = candidate[:_reconstructed_eseq_file_size(candidate)]
+        if not payload:
+            continue
         files.append(RecoveredFile(_eseq_recovery_filename(payload, eseq_index), payload, "E-SEQ", start, "carve"))
         recovered_end = start + len(payload)
         eseq_index += 1
@@ -9570,7 +9765,8 @@ def _carve_recovery_files_from_bytes(data):
 
 def _recovered_file_identity_key(item, payload):
     """Group matching E-SEQ metadata without asserting payload equality."""
-    if item.kind == "E-SEQ" and len(payload) >= PIANODIR_TRACK_SOURCE_END:
+    if (item.kind == "E-SEQ" and len(payload) >= PIANODIR_TRACK_SOURCE_END
+            and not is_clavinova_mda_bytes(payload)):
         return (item.kind, bytes(payload[PIANODIR_TRACK_SOURCE_START:PIANODIR_TRACK_SOURCE_END]))
     return None
 
@@ -9609,13 +9805,14 @@ def _dedupe_recovered_files(files, diagnostics=None):
         if not payload:
             continue
         source_order_key = b""
-        if item.kind == "E-SEQ" and len(payload) >= PIANODIR_TRACK_SOURCE_START + ESEQ_ORDER_KEY_SIZE:
+        is_mda = item.kind == "E-SEQ" and is_clavinova_mda_bytes(payload)
+        if item.kind == "E-SEQ" and not is_mda and len(payload) >= PIANODIR_TRACK_SOURCE_START + ESEQ_ORDER_KEY_SIZE:
             source_order_key = bytes(payload[_eseq_order_key_slice()])
         identity_key = _recovered_file_identity_key(item, payload)
         payload_key = (item.kind, len(payload), zlib.crc32(payload) & 0xFFFFFFFF)
         if item.origin == "carve" and item.source_offset >= 0 and any(
-            fat_payload.startswith(payload)
-            for fat_payload in fat_payloads_by_offset.get((item.kind, item.source_offset), ())
+            fat_payload.startswith(payload) and (item.validation_error or not fat_error)
+            for fat_payload, fat_error in fat_payloads_by_offset.get((item.kind, item.source_offset), ())
         ):
             # A carved prefix of this same FAT object adds no recovered bytes.
             # Keep the FAT file's opaque trailers and full directory-declared
@@ -9641,10 +9838,10 @@ def _dedupe_recovered_files(files, diagnostics=None):
             counters["MIDI"] += 1
         elif item.kind == "E-SEQ":
             index = counters["E-SEQ"]
-            image_path = _unique_recovery_path(item.image_path, used_paths, "REC", "FIL", index)
+            image_path = _unique_recovery_path(item.image_path, used_paths, "REC", "MDA" if is_mda else "FIL", index)
             counters["E-SEQ"] += 1
-            target_order_key = build_eseq_order_key_from_path(image_path)
             if source_order_key:
+                target_order_key = build_eseq_order_key_from_path(image_path)
                 # A shared embedded key cannot identify which retained variant
                 # the catalog meant. Keep its first-priority choice stable.
                 order_key_map.setdefault(source_order_key, target_order_key)
@@ -9656,7 +9853,9 @@ def _dedupe_recovered_files(files, diagnostics=None):
             counters["FILE"] += 1
         seen_payloads.setdefault(payload_key, []).append((item, original_payload))
         if item.origin == "fat" and item.source_offset >= 0:
-            fat_payloads_by_offset.setdefault((item.kind, item.source_offset), []).append(original_payload)
+            fat_payloads_by_offset.setdefault((item.kind, item.source_offset), []).append(
+                (original_payload, item.validation_error)
+            )
         if identity_key is not None:
             group = identity_groups.setdefault(
                 identity_key, {"files": [], "first_payload": original_payload, "ambiguous": False},
@@ -9729,40 +9928,116 @@ def _recovery_range_fully_readable(diagnostics, offset, size):
     return all(states[index] in {1, 2} for index in range(start_sector, end_sector))
 
 
-def _recovery_directory_map_complete(data, diagnostics):
-    """Check that zero-filled acquisition gaps cannot hide directory entries."""
+def _allocated_recovery_song(data, geometry, clusters, *, recorded_size=0):
+    """Carve one complete song within its own allocation, including fragmented chains."""
+    if not clusters:
+        return None
+    offset = _cluster_offset(geometry, clusters[0])
+    header = data[offset:offset + 0x77]
+    if not header.startswith(b"MThd") and not is_eseq_bytes(header):
+        return None
+    allocated = _read_cluster_chain_from_image(data, geometry, clusters, len(clusters) * geometry.cluster_size)
+    if allocated.startswith(b"MThd"):
+        song = _extract_midi_blob_for_recovery(allocated, 0)
+        # A reconstructed, partial track list needs separate raw recovery.
+        if (song and len(song) > recorded_size and allocated.startswith(song)
+                and not _midi_recovery_validation_error(song)):
+            return len(song), "MID"
+    else:
+        size = _reconstructed_eseq_file_size(allocated)
+        try:
+            stop = _validated_eseq_stop(allocated[:size], _eseq_event_stream_start(allocated))
+        except EseqConversionError:
+            return None
+        if stop <= recorded_size:
+            return None  # Already complete. A larger header length may include allocation slack.
+        return size, "MDA" if is_clavinova_mda_bytes(allocated) else "FIL"
+    return None
+
+
+def _supplement_recovery_directory(data, diagnostics):
+    """Repair directory lengths and reconnect allocated songs on the editable copy."""
     geometry = _geometry_from_boot_sector(data[:512])
-    if geometry is None or not diagnostics:
-        return True
+    if geometry is None:
+        return data, 0
     root_dir = data[geometry.root_offset:geometry.root_offset + geometry.root_size]
     fat, _note = _select_fat12_copy(data, geometry, root_dir)
-    pending = [[(geometry.root_offset, geometry.root_size)]]
+    pending = [([(geometry.root_offset, geometry.root_size)], "")]
     seen_clusters = set()
+    repaired = bytearray(data)
+    count = 0
     while pending:
+        ranges, parent = pending.pop()
         directory = bytearray()
+        slots = []
         terminated = False
-        for offset, size in pending.pop():
+        for offset, size in ranges:
             for relative in range(0, size, geometry.bytes_per_sector):
                 start = offset + relative
                 length = min(geometry.bytes_per_sector, size - relative)
                 if _recovery_range_fully_readable(diagnostics, start, length) is False:
-                    return False
+                    raise FloppyImageError(
+                        "Unreadable directory sectors may hide songs; scanning the full acquisition for recoverable files."
+                    )
                 sector = data[start:start + length]
                 directory.extend(sector)
+                slots.extend(range(start, start + length, 32))
                 if any(sector[index] == 0 for index in range(0, len(sector), 32)):
                     terminated = True
                     break
             if terminated:
                 break
         for entry in _iter_fat_directory_entries(directory):
-            if not entry["attr"] & 0x10 or entry["attr"] & 0x08:
+            if entry["attr"] & 0x08:
                 continue
-            clusters = _fat12_cluster_chain_from_start(fat, entry["cluster"], geometry)
-            if seen_clusters.intersection(clusters):
-                return False
+            if entry["attr"] & 0x10:
+                clusters = _fat12_cluster_chain_from_start(fat, entry["cluster"], geometry)
+                child_ranges = [(_cluster_offset(geometry, c), geometry.cluster_size) for c in clusters]
+                pending.append((child_ranges, entry["name"]))
+            else:
+                clusters, _ = _fat12_file_allocation(data, geometry, fat, entry, parent)
+                if entry["size"] < len(clusters) * geometry.cluster_size:
+                    song = _allocated_recovery_song(data, geometry, clusters, recorded_size=entry["size"])
+                    if song:
+                        pos = slots[entry["offset"] // 32] + 28
+                        repaired[pos:pos + 4] = song[0].to_bytes(4, "little")
+                        count += 1
             seen_clusters.update(clusters)
-            pending.append([(_cluster_offset(geometry, cluster), geometry.cluster_size) for cluster in clusters])
-    return True
+
+    # A premature 00 entry hides all following slots. Reconnect only complete,
+    # independently allocated chains. Never expose stale directory records or
+    # free-cluster remnants just because they resemble song headers.
+    names = {dos_filename_key(entry[key]) for entry in _iter_fat_directory_entries(root_dir)
+             for key in ("name", "short_name")}
+    slot = next((pos for pos in range(0, len(root_dir), 32) if not root_dir[pos]), len(root_dir))
+    number = 0
+    for first in _fat12_chain_starts(fat, geometry):
+        if first in seen_clusters:
+            continue
+        try:
+            clusters = _fat12_cluster_chain_from_start(fat, first, geometry)
+        except _Fat12CorruptionError:
+            continue
+        if seen_clusters.intersection(clusters):
+            continue
+        song = _allocated_recovery_song(data, geometry, clusters)
+        if not song:
+            continue
+        if slot + 32 > len(root_dir):
+            raise FloppyImageError("Additional songs need a new recovery image because the root directory is full.")
+        size, extension = song
+        number += 1
+        while f"REC{number:03d}.{extension}" in names:
+            number += 1
+        name = f"REC{number:03d}".ljust(8) + extension
+        pos = geometry.root_offset + slot
+        repaired[pos:pos + 32] = _dos_directory_entry(name.encode("ascii"), first, size)
+        slot += 32
+        if slot < len(root_dir):
+            repaired[pos + 32] = 0
+        seen_clusters.update(clusters)
+        count += 1
+    return bytes(repaired), count
 
 
 def _recovery_geometry_label(geometry):
@@ -9774,9 +10049,18 @@ def _recovery_geometry_label(geometry):
 
 def _recovery_file_kind_counts(files):
     files = list(files or ())
+    damaged = [item for item in files if item.validation_error]
+    usable = [item for item in files if not item.validation_error]
     return {
-        "recovered_files": len(files),
-        "recovered_midi_files": sum(1 for item in files if getattr(item, "kind", "") == "MIDI"),
+        "recovery_candidates": len(files),
+        "recovered_files": len(usable),
+        "recovered_midi_files": sum(1 for item in usable if item.kind == "MIDI"),
+        "damaged_midi_files": len(damaged),
+        "damaged_midi_candidates": [
+            {"path": item.image_path, "source_offset": item.source_offset,
+             "origin": item.origin, "error": item.validation_error}
+            for item in damaged
+        ],
         "recovered_eseq_files": sum(1 for item in files if getattr(item, "kind", "") == "E-SEQ"),
         "recovered_pianodir_files": sum(
             1 for item in files if getattr(item, "kind", "") == "PIANODIR"
@@ -9784,7 +10068,7 @@ def _recovery_file_kind_counts(files):
     }
 
 
-def _listing_recovery_kind_counts(listing):
+def _listing_recovery_kind_counts(listing, image_path, *, inspect_signatures=False):
     entries = list(getattr(listing, "entries", ()) or ())
     midi_count = 0
     eseq_count = 0
@@ -9795,7 +10079,14 @@ def _listing_recovery_kind_counts(listing):
             pianodir_count += 1
             continue
         extension = os.path.splitext(path)[1].lower()
-        if extension in {".mid", ".midi"}:
+        payload = (
+            _read_fat12_file_bytes(image_path, path)
+            if inspect_signatures or extension in {".mid", ".midi"} else b""
+        )
+        if payload[:4] == b"MThd" or extension in {".mid", ".midi"}:
+            error = _midi_recovery_validation_error(payload)
+            if error:
+                raise FloppyImageError(f"Damaged MIDI {path}: {error}")
             midi_count += 1
         elif extension in {".fil", ".mda"}:
             eseq_count += 1
@@ -9980,7 +10271,6 @@ def _populate_recovery_scan_diagnostics(data, diagnostics, disk_format_hint=None
                     entry
                     for entry in _iter_fat_directory_entries(root_dir)
                     if not (int(entry.get("attr") or 0) & 0x08)
-                    and not _is_windows_volume_metadata_path(entry.get("name", ""))
                 ]
                 pianodir_entry = any(
                     is_pianodir_path(entry.get("name", ""))
@@ -10103,6 +10393,40 @@ def _populate_recovery_scan_diagnostics(data, diagnostics, disk_format_hint=None
     diagnostics["human_report"] = format_floppy_recovery_diagnostics(diagnostics)
 
 
+def _retain_damaged_midi_candidates(files, source_data, diagnostics, *, temporary_parent):
+    """Keep questionable bytes outside the editable session's cleanup scope."""
+    damaged = [item for item in files if item.validation_error]
+    if not damaged:
+        return
+    capture_path = diagnostics.get("partial_capture_path", "")
+    if not os.path.isfile(capture_path):
+        retained_dir = tempfile.mkdtemp(prefix="aps_partial_floppy_", dir=temporary_parent)
+        capture_path = os.path.join(retained_dir, "partial.img")
+        with open(capture_path, "wb") as handle:
+            handle.write(source_data)
+        diagnostics["partial_capture_path"] = capture_path
+        diagnostics["partial_capture_diagnostics_path"] = capture_path + ".json"
+    directory = os.path.join(os.path.dirname(capture_path), "damaged_midi")
+    os.makedirs(directory, exist_ok=True)
+    diagnostics["damaged_midi_directory"] = directory
+    records = []
+    for index, item in enumerate(damaged, start=1):
+        filename = f"{index:03d}_{_valid_recovery_filename(item.image_path, 'CANDIDATE.MID')}"
+        with open(os.path.join(directory, filename), "wb") as handle:
+            handle.write(item.data)
+        records.append({
+            "file": filename, "path": item.image_path, "source_offset": item.source_offset,
+            "source_entry_offset": item.source_entry_offset, "origin": item.origin,
+            "error": item.validation_error, "bytes": len(item.data),
+            "sha256": hashlib.sha256(item.data).hexdigest(),
+        })
+    with open(os.path.join(directory, "manifest.json"), "w", encoding="utf-8") as handle:
+        json.dump({"damaged_midi_candidates": records}, handle, ensure_ascii=False, indent=2)
+    diagnostics["human_report"] = format_floppy_recovery_diagnostics(diagnostics)
+    with open(capture_path + ".json", "w", encoding="utf-8") as handle:
+        json.dump(diagnostics, handle, ensure_ascii=False, indent=2)
+
+
 def _write_recovered_files_to_image(
     files,
     temp_dir,
@@ -10110,10 +10434,27 @@ def _write_recovered_files_to_image(
     disk_format_hint=None,
     progress_callback=None,
     cancel_callback=None,
+    diagnostics=None,
 ):
     if not files:
         raise FloppyImageError(
             "Recovery did not find any PIANODIR.FIL, MIDI, or E-SEQ song data in the copied image."
+        )
+
+    details = diagnostics if isinstance(diagnostics, dict) else {}
+    details.update(_recovery_file_kind_counts(files))
+    _raise_if_cancelled(cancel_callback)
+    _retain_damaged_midi_candidates(
+        files, source_data, details, temporary_parent=os.path.dirname(os.path.abspath(temp_dir)),
+    )
+    # Damaged candidates remain in the retained capture/bundle, never in the
+    # playable image or its capacity calculation.
+    files = [item for item in files if not item.validation_error]
+    if not files:
+        raise FloppyRecoveryError(
+            "Recovery found only damaged MIDI candidates; no validated songs could be added to an image. "
+            f"Their original payloads are retained for manual recovery in {details['damaged_midi_directory']}.",
+            diagnostics=details,
         )
 
     last_error = None
@@ -10134,7 +10475,7 @@ def _write_recovered_files_to_image(
             total = len(files)
             for index, item in enumerate(files, start=1):
                 _raise_if_cancelled(cancel_callback)
-                host_path = os.path.join(files_dir, f"{uuid.uuid4().hex}_{os.path.basename(item.image_path)}")
+                host_path = _temporary_song_path(files_dir, item.image_path)
                 with open(host_path, "wb") as handle:
                     handle.write(item.data)
                 _notify_progress(
@@ -10211,7 +10552,7 @@ def _recover_file_candidates_from_raw_image_bytes(data, disk_format_hint=None, d
                     )
                 files_by_entry[item.source_entry_offset] = item
             recovered.extend(geometry_files)
-            scan["recovered_files"] = len(geometry_files)
+            scan.update(_recovery_file_kind_counts(geometry_files))
             if geometry_files:
                 selected_evidence = evidence
         except _Fat12RecoveryAmbiguityError as exc:
@@ -10228,12 +10569,17 @@ def _recover_file_candidates_from_raw_image_bytes(data, disk_format_hint=None, d
     # evidence within its declared extent. Keep longer carvings: a damaged
     # directory size may otherwise hide additional recoverable bytes.
     fat_extents = {}
+    usable_fat_extents = {}
     for item in recovered:
         source = (item.kind, item.source_offset)
         fat_extents[source] = max(fat_extents.get(source, 0), len(item.data))
+        if not item.validation_error:
+            usable_fat_extents[source] = max(usable_fat_extents.get(source, 0), len(item.data))
     recovered.extend(
         item for item in _carve_recovery_files_from_bytes(data)
-        if len(item.data) > fat_extents.get((item.kind, item.source_offset), 0)
+        if len(item.data) > (fat_extents if item.validation_error else usable_fat_extents).get(
+            (item.kind, item.source_offset), 0,
+        )
     )
     return recovered
 
@@ -10672,7 +11018,7 @@ class _WindowsFileSaveMixin:
             "original_content_mutation_attempted": False,
         }
         package = None
-        cleanup = {"attributes_pending": {}}
+        cleanup = {"attributes_pending": {}, "target": getattr(self, "_confirmed_target", None)}
         try:
             _raise_if_cancelled(cancel_callback)
             _notify_progress(progress_callback, 0, 0, "Preparing files...")
@@ -10727,7 +11073,7 @@ class _WindowsFileSaveMixin:
                     diagnostics["journal_error"] = str(journal_error)
             raise
         finally:
-            guard = cleanup.get("media_guard")
+            guard = cleanup["target"]
             if guard is not None:
                 guard.close()
         diagnostics.update(status="complete" if verify_copies else "files_saved", stage="complete")
@@ -10744,22 +11090,23 @@ class _WindowsFileSaveMixin:
         result = diagnostics["attribute_restoration"] = {"restored": [], "errors": {}}
         for name, record in list(pending.items()):
             try:
-                root = cleanup["root"]
-                _check_windows_save_media(cleanup)
-                if cleanup.get("identity") is None or _windows_volume_identity(root) != cleanup["identity"]:
+                volume = cleanup["target"]
+                root = volume.root
+                volume.check_media()
+                if volume.identity is None or _windows_volume_identity(root) != volume.identity:
                     raise FloppyImageError("The target floppy cannot be identified for attribute restoration.")
                 path = _windows_drive_file_path(root, name)
                 if (os.path.getsize(path) != record["size"]
                         or (record.get("sha256") is not None
                             and floppy_save_recovery.digest(path) != record["sha256"])):
                     raise FloppyImageError("The file changed; its attributes were not restored.")
-                if _windows_volume_identity(root) != cleanup["identity"]:
+                if _windows_volume_identity(root) != volume.identity:
                     raise FloppyImageError("The target floppy changed during attribute restoration.")
                 attributes = _windows_file_attributes(path)
-                _check_windows_save_media(cleanup)
+                volume.check_media()
                 if attributes != record["attributes"]:
                     _set_windows_file_attributes(path, record["attributes"])
-                _check_windows_save_media(cleanup)
+                volume.check_media()
                 result["restored"].append(name)
                 del pending[name]
             except Exception as exc:
@@ -10773,27 +11120,13 @@ class _WindowsFileSaveMixin:
         *, backup_originals=True, check_originals=True, verify_copies=True,
     ):
         _notify_progress(progress_callback, 0, 0, "Checking floppy...")
-        root = _windows_filesystem_root(drive_path)
-        if not root:
-            raise FloppyImageError(f"Invalid Windows floppy drive path: {drive_path}")
-        cleanup["root"] = root
-        # Let the filesystem mount/verify newly inserted media before taking
-        # the driver counter baseline. No original-file preflight has run yet.
-        try:
-            cleanup["identity"] = _windows_volume_identity(root)
-        except (OSError, FloppyImageError) as exc:
-            diagnostics["volume_identity_error"] = _disk_io_error_details(exc)
-        diagnostics["stage"] = "check_media_changes"
-        try:
-            # Volume serials and labels are copied with a disk image. Keep a
-            # device-level change counter from before preflight through error
-            # cleanup, so even an exact clone cannot pass on metadata alone.
-            cleanup["media_guard"] = _windows_media_change_guard(drive_path)
-        except OSError as exc:
-            raise FloppyImageError(
-                "Windows could not monitor floppy media changes. No files were changed. "
-                "Reinsert the disk and try again."
-            ) from exc
+        volume = cleanup["target"]
+        if volume is None:
+            volume = cleanup["target"] = _WindowsSaveTarget(drive_path, diagnostics)
+        elif volume.root != _windows_filesystem_root(drive_path):
+            raise FloppyImageError("The target floppy drive changed after confirmation. Saving stopped.")
+        volume.check_identity()
+        root = volume.root
         prepared_files = getattr(self, "prepared_files", None)
         direct = prepared_files is not None
         if direct:
@@ -10809,8 +11142,8 @@ class _WindowsFileSaveMixin:
             return read_image_listing(drive_path, **kwargs)
         diagnostics.update(stage="preflight_listing", preflight_listing={})
         target_listing = target_listing_now(diagnostics=diagnostics["preflight_listing"])
-        source = {_image_entry_key(entry): entry for entry in source_listing.entries}
-        target = {_image_entry_key(entry): entry for entry in target_listing.entries}
+        source = _index_floppy_entries(source_listing)
+        target = _index_floppy_entries(target_listing)
         if not direct and any(entry.directory for entry in (*source.values(), *target.values())):
             raise FloppyImageError(
                 "File-level Save To Floppy only supports root-directory floppy files. "
@@ -10831,7 +11164,7 @@ class _WindowsFileSaveMixin:
             baseline = {}
         elif same_source:
             baseline_path = self.working_img_path
-            baseline = {_image_entry_key(entry): entry for entry in read_image_listing(baseline_path).entries}
+            baseline = _index_floppy_entries(read_image_listing(baseline_path))
             if (set(baseline) != set(target)
                     or any(_normalize_image_path(baseline[key].path) != _normalize_image_path(entry.path)
                            for key, entry in target.items())):
@@ -10911,7 +11244,7 @@ class _WindowsFileSaveMixin:
             key: original_records[key]["windows_attributes"]
             for key in affected
         }
-        if any(attributes & 0x01 for attributes in original_attributes.values()) and cleanup.get("identity") is None:
+        if any(attributes & 0x01 for attributes in original_attributes.values()) and volume.identity is None:
             raise FloppyImageError("The target floppy must be identified before changing read-only file attributes.")
 
         # Backups and prepared replacements are already on the host. Reclaim
@@ -10937,18 +11270,12 @@ class _WindowsFileSaveMixin:
         )
         package.checkpoint(status="ready", expected=intended)
 
-        def check_identity():
-            _check_windows_save_media(cleanup)
-            if cleanup.get("identity") is not None and _windows_volume_identity(root) != cleanup["identity"]:
-                raise FloppyImageError("The target floppy changed during save preparation. Saving stopped.")
-            _check_windows_save_media(cleanup)
-
         def check_target():
             action = "Checking original files..." if check_originals else "Checking floppy..."
             _notify_progress(progress_callback, 0, 0, action)
-            check_identity()
+            volume.check_identity()
             listing = target_listing_now()
-            actual = {_image_entry_key(entry): entry for entry in listing.entries}
+            actual = _index_floppy_entries(listing)
             if set(actual) != set(target):
                 raise FloppyImageError("The target floppy changed during save preparation. Saving stopped.")
             for key, entry in _floppy_progress_files(
@@ -10976,14 +11303,14 @@ class _WindowsFileSaveMixin:
                 raise FloppyImageError("The target file attributes changed during save preparation. Saving stopped.")
             if not attributes & 0x01:
                 continue
-            check_identity()
+            volume.check_identity()
             cleanup["attributes_pending"][entry.path] = {
                 "attributes": attributes, "sha256": original_records[key]["sha256"],
                 "size": original_records[key]["size"],
             }
             package.manifest["attributes_pending"] = dict(cleanup["attributes_pending"])
             package.before("clear_readonly", entry.path)
-            check_identity()
+            volume.check_identity()
             diagnostics["target_mutation_attempted"] = True
             _set_windows_file_attributes(path, attributes & ~0x01)
             package.after()
@@ -10991,18 +11318,26 @@ class _WindowsFileSaveMixin:
         if cleanup["attributes_pending"]:
             check_target()
 
+        def before_delete():
+            _raise_if_cancelled(cancel_callback)
+            volume.check_identity()
+            diagnostics["target_mutation_attempted"] = True
+            diagnostics["original_content_mutation_attempted"] = True
+
         for key, entry in _floppy_progress_files(
             ((key, target[key]) for key in sorted(affected)),
             "Removing old files...", progress_callback,
         ):
             _raise_if_cancelled(cancel_callback)
-            check_identity()
+            volume.check_identity()
             diagnostics.update(stage="remove_file", file=entry.path)
             package.before("delete", entry.path)
-            check_identity()
-            diagnostics["target_mutation_attempted"] = True
-            diagnostics["original_content_mutation_attempted"] = True
-            os.remove(_windows_drive_file_path(root, entry.path))
+            volume.check_identity()
+            if not windows_media_guard.delete_checked_original(
+                _windows_drive_file_path(root, entry.path), _windows_ctypes(), size=entry.size,
+                sha256=original_records[key]["sha256"], before_delete=before_delete,
+            ):
+                raise FloppyImageError(f"The original floppy file changed before deletion: {entry.path}. Saving stopped.")
             cleanup["attributes_pending"].pop(entry.path, None)
             package.manifest["attributes_pending"] = dict(cleanup["attributes_pending"])
             diagnostics["files_removed"] += 1
@@ -11015,12 +11350,12 @@ class _WindowsFileSaveMixin:
             "Copying files to floppy...", progress_callback,
         ):
             _raise_if_cancelled(cancel_callback)
-            check_identity()
+            volume.check_identity()
             diagnostics.update(stage="copy_file", file=entry.path)
             destination_name = intended[key]["path"]
             destination = _windows_drive_file_path(root, destination_name)
             package.before("replace", entry.path)
-            check_identity()
+            volume.check_identity()
             diagnostics["target_mutation_attempted"] = True
 
             def file_created():
@@ -11036,8 +11371,8 @@ class _WindowsFileSaveMixin:
 
             _copy_prepared_floppy_file(replacements[key], destination,
                                       cancel_callback=cancel_callback, created_callback=file_created,
-                                      check_target=lambda: _check_windows_save_media(cleanup))
-            check_identity()
+                                      check_target=volume.check_media)
+            volume.check_identity()
             if key in target and _normalize_image_path(target[key].path) != destination_name:
                 # Recreating an 8.3 name can restore its former LFN through
                 # Windows' tunnel cache. FastFAT supports a direct case rename
@@ -11051,9 +11386,9 @@ class _WindowsFileSaveMixin:
                     rename = {"source": matches[0], "destination": destination_name, "status": "started"}
                     package.manifest["actions"][-1]["filename_rename"] = rename
                     package.checkpoint()
-                    check_identity()
+                    volume.check_identity()
                     os.rename(_windows_drive_file_path(root, matches[0]), destination)
-                    check_identity()
+                    volume.check_identity()
                     matches = [name for name in os.listdir(root) if dos_filename_key(name) == key]
                     if matches != [destination_name]:
                         raise FloppyImageError(f"Copied floppy filename verification failed: {entry.path}")
@@ -11064,28 +11399,28 @@ class _WindowsFileSaveMixin:
                     progress_callback, diagnostics["files_copied"], len(replacements),
                     f"Verifying copied files...\nFile {diagnostics['files_copied'] + 1} of {len(replacements)}: {entry.path}",
                 )
-            check_identity()
+            volume.check_identity()
             floppy_save_recovery.sync_file(destination)
             if (os.path.getsize(destination) != entry.size
                     or (verify_copies and floppy_save_recovery.digest(destination) != intended[key]["sha256"])):
                 raise FloppyImageError(f"Copied floppy file verification failed: {entry.path}")
-            check_identity()
+            volume.check_identity()
             diagnostics["files_copied"] += 1
             diagnostics["bytes_copied"] += entry.size
             if key in original_attributes:
-                check_identity()
+                volume.check_identity()
                 _set_windows_file_attributes(destination, original_attributes[key])
                 del cleanup["attributes_pending"][destination_name]
                 package.manifest["attributes_pending"] = dict(cleanup["attributes_pending"])
             package.after()
 
-        check_identity()
+        volume.check_identity()
         diagnostics.update(stage="post_write_listing", post_write_listing={})
         diagnostics.pop("file", None)
         final_action = "Verifying saved files..." if verify_copies else "Finishing floppy save..."
         _notify_progress(progress_callback, 0, 0, final_action)
         final = target_listing_now(diagnostics=diagnostics["post_write_listing"])
-        actual = {_image_entry_key(entry): entry for entry in final.entries}
+        actual = _index_floppy_entries(final)
         expected_directories = {key for key, entry in target.items() if entry.is_directory} if direct else set()
         if set(actual) != set(intended) | expected_directories:
             raise FloppyImageError("Floppy verification failed: the final file list differs from the prepared image.")
@@ -11109,7 +11444,7 @@ class _WindowsFileSaveMixin:
                 raise FloppyImageError(f"Floppy verification failed: contents differ for {entry.path}.")
             if key in original_attributes and _windows_file_attributes(_windows_drive_file_path(root, entry.path)) != original_attributes[key]:
                 raise FloppyImageError(f"Floppy verification failed: file attributes differ for {entry.path}.")
-        check_identity()
+        volume.check_identity()
         diagnostics["file_contents_verified"] = bool(verify_copies)
         diagnostics["file_contents_verification_scope"] = "prepared_files" if verify_copies else "none"
 
@@ -11124,20 +11459,46 @@ class PreparedWindowsFileSave(_WindowsFileSaveMixin):
             name = str(spec["image_path"])
             if not is_dos83_filename(name) or "/" in name or "\\" in name:
                 raise FloppyImageError(f"Invalid floppy filename: {name}")
-            if name.upper() in keys:
+            if dos_filename_key(name) in keys:
                 raise FloppyImageError(f"Duplicate floppy filename: {name}")
-            keys.add(name.upper())
+            keys.add(dos_filename_key(name))
             self.prepared_files[name] = os.fspath(spec["host_path"])
         if not self.prepared_files:
             raise FloppyImageError("There are no files to save to the floppy.")
-        self.overwrite_names = {name.upper() for name in overwrite_names}
+        self.overwrite_names = {dos_filename_key(name) for name in overwrite_names}
+        self._confirmed_target = None
         self.last_floppy_save_diagnostics = {}
         self.last_write_verification = {}
+
+    def confirm_overwrites(self, drive_path, confirm):
+        """Bind consent to this mounted disk, including the wait for user input."""
+        self.close()
+        self.overwrite_names.clear()
+        volume = self._confirmed_target = _WindowsSaveTarget(drive_path, self.last_floppy_save_diagnostics)
+        try:
+            listing = _read_windows_filesystem_drive_listing(drive_path, allow_folders=True)
+            existing = _index_floppy_entries(listing)
+            volume.check_identity()
+            matching = [name for name in self.prepared_files if dos_filename_key(name) in existing]
+            if not confirm(matching):
+                self.close()
+                return False
+            volume.check_identity()
+            self.overwrite_names = {dos_filename_key(name) for name in matching}
+            return True
+        except BaseException:
+            self.close()
+            raise
+
+    def close(self):
+        if self._confirmed_target is not None:
+            self._confirmed_target.close()
 
     def write_to_floppy_target(self, target_kind, target, *, file_level=True,
                                verify_after_write=True, progress_callback=None, cancel_callback=None,
                                backup_originals=True, check_originals=True, verify_copies=True):
         if target_kind != "floppy_usb" or not file_level:
+            self.close()
             raise FloppyImageError("Prepared files require a Windows filesystem floppy target.")
         self._sync_modified_image_files_to_windows_drive(
             None, getattr(target, "path", target),
@@ -11193,6 +11554,13 @@ class FloppyImageSession(_WindowsFileSaveMixin):
         self.capture_ext = capture_ext
         self.gw_sector_reports = tuple(gw_sector_reports or ())
         self.latest_gw_sector_reports = self.gw_sector_reports
+        self.recovery_source_path = None
+        # A subsequent encode/decode can verify the partial working image, but
+        # cannot restore sectors missing from the source conversion.
+        self.unresolved_sector_failures = any(
+            gw_report_has_unreadable_image_sectors(report) for report in self.gw_sector_reports
+        )
+        self.reload_required = False
         self.virtual_files = {
             _normalize_image_path(path): bytes(data)
             for path, data in dict(virtual_files or {}).items()
@@ -12152,7 +12520,7 @@ class FloppyImageSession(_WindowsFileSaveMixin):
                             f" Converted image geometry validation reported '{exc}', "
                             f"but recovery continued with the selected {disk_format.label} format."
                         )
-                    return cls._recover_from_raw_image(
+                    session = cls._recover_from_raw_image(
                         converted,
                         temp_dir,
                         source_name=f"Recovered from {os.path.basename(source_path)}",
@@ -12176,6 +12544,10 @@ class FloppyImageSession(_WindowsFileSaveMixin):
                         progress_callback=progress_callback,
                         cancel_callback=cancel_callback,
                     )
+                    # A recovered session edits a temporary IMG. Keep the
+                    # original conversion source protected from Save As too.
+                    session.recovery_source_path = source_path
+                    return session
                 except (FloppyOperationCancelled, _Fat12RecoveryAmbiguityError):
                     raise
                 except Exception as exc:
@@ -12477,22 +12849,25 @@ class FloppyImageSession(_WindowsFileSaveMixin):
                 if _geometry_from_boot_sector(prepared_data[:512]) is not None
                 else prepared_data
             )
+            visible_data, supplemental = _supplement_recovery_directory(visible_data, diagnostics)
             if visible_data != prepared_data:
                 with open(prepared, "wb") as handle:
                     handle.write(visible_data)
             disk_format = _disk_format_for_image(prepared)
             listing = read_image_listing(prepared)
-            if not _recovery_directory_map_complete(prepared_data, diagnostics):
-                raise FloppyImageError(
-                    "Unreadable directory sectors may hide songs; scanning the full acquisition for recoverable files."
-                )
             if listing.entries:
+                listing_counts = _listing_recovery_kind_counts(
+                    listing, prepared,
+                    inspect_signatures=_geometry_from_boot_sector(prepared_data[:512]) is not None,
+                )
                 if diagnostics is not None:
-                    diagnostics.update(_listing_recovery_kind_counts(listing))
+                    diagnostics.update(listing_counts)
                     diagnostics["filesystem_repair_succeeded"] = True
                     _finalize_recovery_diagnostics(diagnostics)
                 shutil.copy2(prepared, working_img)
                 note = "Recovery opened a repaired editable image copy. Review before saving."
+                if supplemental:
+                    note += f" Recovered {supplemental} song(s) from allocated data beyond damaged directory entries."
                 if extra_note:
                     note += f" {str(extra_note).strip()}"
                 return cls(
@@ -12558,6 +12933,8 @@ class FloppyImageSession(_WindowsFileSaveMixin):
         # filenames/order keys that would make identical copies look different.
         dedupe_diagnostics = diagnostics if diagnostics is not None else {}
         recovered_files = _dedupe_recovered_files(recovered_files, diagnostics=dedupe_diagnostics)
+        if any(item.validation_error for item in recovered_files):
+            diagnostics = dedupe_diagnostics
 
         if diagnostics is not None:
             diagnostics.update(_recovery_file_kind_counts(recovered_files))
@@ -12577,6 +12954,7 @@ class FloppyImageSession(_WindowsFileSaveMixin):
                 disk_format_hint=disk_format_hint,
                 progress_callback=progress_callback,
                 cancel_callback=cancel_callback,
+                diagnostics=diagnostics,
             )
             shutil.copy2(recovered_img, working_img)
         except FloppyOperationCancelled as exc:
@@ -12593,9 +12971,16 @@ class FloppyImageSession(_WindowsFileSaveMixin):
                 diagnostics=diagnostics,
             ) from exc
         note = (
-            f"Recovery created an editable image copy from {len(recovered_files)} recovered file(s). "
+            f"Recovery created an editable image copy from "
+            f"{sum(not item.validation_error for item in recovered_files)} recovered file(s). "
             "Some names, order, or damaged song data may be missing."
         )
+        if dedupe_diagnostics.get("damaged_midi_files"):
+            note += (
+                f"\n{dedupe_diagnostics['recovered_midi_files']} MIDI file(s) passed structural validation. "
+                f"{dedupe_diagnostics['damaged_midi_files']} damaged MIDI candidate(s) were excluded from the image "
+                f"and retained for manual recovery in {dedupe_diagnostics['damaged_midi_directory']}."
+            )
         ambiguities = _format_eseq_recovery_ambiguities(dedupe_diagnostics.get("eseq_recovery_ambiguities"))
         if ambiguities:
             note += "\n" + "\n".join(ambiguities)
@@ -12919,7 +13304,12 @@ class FloppyImageSession(_WindowsFileSaveMixin):
     def cleanup(self):
         shutil.rmtree(self.temp_dir, ignore_errors=True)
 
+    def _assert_session_current(self):
+        if getattr(self, "reload_required", False):
+            raise ImageSessionRefreshError(IMAGE_RELOAD_WARNING)
+
     def list_entries(self):
+        FloppyImageSession._assert_session_current(self)
         if self.virtual_files:
             entries = [
                 ImageEntry(
@@ -12957,10 +13347,13 @@ class FloppyImageSession(_WindowsFileSaveMixin):
             pass
         if data is None:
             mcopy = _require_command("mcopy")
+            literal_path = image_path
+            if any(char in image_path for char in "*?[]") and os.path.isfile(source_img):
+                _, literal_path = _resolve_fat12_edit_path(source_img, image_path)
             mcopy_dest_path, cleanup_dir = _mtools_host_destination_path(dest_path, image_path)
             try:
                 self._run_mtools(
-                    [mcopy, "-i", source_img, mtools_path(image_path), mcopy_dest_path],
+                    [mcopy, "-i", source_img, mtools_path(literal_path), mcopy_dest_path],
                     f"Could not extract {image_path} from image",
                     cancel_callback=cancel_callback,
                 )
@@ -12976,30 +13369,26 @@ class FloppyImageSession(_WindowsFileSaveMixin):
         _raise_if_cancelled(cancel_callback)
 
     def extract_file(self, image_path):
+        FloppyImageSession._assert_session_current(self)
         normalized = _normalize_image_path(image_path)
         cached = self._extracted_files.get(normalized)
         if cached and os.path.isfile(cached):
             return cached
 
+        dest_path = _temporary_song_path(self.extracted_dir, normalized)
         if self.virtual_files:
             data = self.virtual_files.get(normalized)
             if data is None:
                 raise FloppyImageError(f"The decoded file was not found: {image_path}")
-            filename = os.path.basename(normalized) or "decoded-file"
-            dest_path = os.path.join(self.extracted_dir, f"{uuid.uuid4().hex}_{filename}")
             with open(dest_path, "wb") as handle:
                 handle.write(data)
-            self._extracted_files[normalized] = dest_path
-            return dest_path
-
-        filename = os.path.basename(normalized) or "image-file"
-        dest_path = os.path.join(self.extracted_dir, f"{uuid.uuid4().hex}_{filename}")
-        self._extract_from_image(self.working_img_path, normalized, dest_path)
+        else:
+            self._extract_from_image(self.working_img_path, normalized, dest_path)
         self._extracted_files[normalized] = dest_path
         return dest_path
 
     def _patched_metadata_path(self, source_path, image_path=None, *, new_title=None, order_key=None):
-        dest_path = os.path.join(self.patched_dir, f"{uuid.uuid4().hex}_{os.path.basename(source_path)}")
+        dest_path = _temporary_song_path(self.patched_dir, source_path)
         if image_path and _host_file_is_eseq(source_path):
             if new_title is not None:
                 error_msg = update_eseq_title_to_path(source_path, new_title, dest_path)
@@ -13018,10 +13407,7 @@ class FloppyImageSession(_WindowsFileSaveMixin):
             shutil.copy2(source_path, dest_path)
             return dest_path
 
-        if image_path and _host_file_is_eseq(source_path):
-            error_msg = update_eseq_title_to_path(source_path, new_title, dest_path)
-        else:
-            error_msg = update_midi_title_to_path(source_path, new_title, dest_path)
+        error_msg = update_midi_title_to_path(source_path, new_title, dest_path)
         if error_msg:
             raise FloppyImageError(error_msg)
         return dest_path
@@ -13072,6 +13458,8 @@ class FloppyImageSession(_WindowsFileSaveMixin):
         eseq_directory_order=None,
         cancel_callback=None,
         catalog_title_bytes=None,
+        directories=None,
+        metadata_by_directory=None,
     ):
         eseq_variant = _normalized_eseq_variant(eseq_variant)
         directory_filename = _eseq_directory_filename_for_variant(eseq_variant)
@@ -13080,17 +13468,23 @@ class FloppyImageSession(_WindowsFileSaveMixin):
             for path, order_key in dict(eseq_directory_order or {}).items()
         }
         listing = read_image_listing(target_img)
-        track_entries = []
+        existing = {}
+        groups = {}
 
         for entry in listing.entries:
             _raise_if_cancelled(cancel_callback)
+            parent, _, name = entry.path.rpartition("/")
+            if directories is not None and parent not in directories:
+                continue
+            if name.upper() == directory_filename:
+                existing[parent] = entry.path
+                # Deleting the final song must also clear its catalog record.
+                groups.setdefault(parent, [])
+                continue
             if is_eseq_directory_path(entry.path):
                 continue
 
-            extracted_path = os.path.join(
-                self.extracted_dir,
-                f"{uuid.uuid4().hex}_{os.path.basename(_normalize_image_path(entry.path))}",
-            )
+            extracted_path = _temporary_song_path(self.extracted_dir, entry.path)
             self._extract_from_image(
                 target_img,
                 entry.path,
@@ -13105,7 +13499,7 @@ class FloppyImageSession(_WindowsFileSaveMixin):
                 title = ""
             if not title and eseq_variant == ESEQ_VARIANT_CLAVINOVA:
                 title = os.path.splitext(os.path.basename(entry.path))[0]
-            track_entries.append(
+            groups.setdefault(parent, []).append(
                 PianodirTrackEntry(
                     image_path=entry.path,
                     local_path=extracted_path,
@@ -13125,52 +13519,42 @@ class FloppyImageSession(_WindowsFileSaveMixin):
                 return read_eseq_order_key_from_file(item.local_path)
             return build_eseq_order_key_from_path(item.image_path, sort_last=True)
 
-        track_entries.sort(key=entry_sort_key)
-
-        if eseq_variant == ESEQ_VARIANT_CLAVINOVA:
-            directory_bytes = build_music_dir_bytes(track_entries)
-        else:
-            directory_bytes = build_pianodir_bytes(track_entries, metadata=pianodir_metadata)
-        generated_path = os.path.join(self.patched_dir, f"{uuid.uuid4().hex}_{directory_filename}")
-        with open(generated_path, "wb") as handle:
-            handle.write(directory_bytes)
-
-        mdel = _require_command("mdel")
-        for entry in listing.entries:
+        if not groups and directories is None:
+            groups[""] = []
+        generated = {}
+        for parent, tracks in groups.items():
             _raise_if_cancelled(cancel_callback)
-            # Updating the active catalog must not remove other payloads or
-            # the opposite variant's catalog from an in-place save.
-            if os.path.basename(entry.path).upper() != directory_filename:
-                continue
-            _clear_fat12_file_protection(target_img, entry.path)
-            self._run_mtools(
-                [mdel, "-i", target_img, mtools_path(entry.path)],
-                f"Could not delete {entry.path} from image",
+            path = existing.get(parent) or (f"{parent}/{directory_filename}" if parent else directory_filename)
+            tracks.sort(key=entry_sort_key)
+            if eseq_variant == ESEQ_VARIANT_CLAVINOVA:
+                payload = build_music_dir_bytes(tracks)
+            else:
+                metadata = (metadata_by_directory or {}).get(parent)
+                if not parent and pianodir_metadata is not None:
+                    metadata = pianodir_metadata
+                payload = build_pianodir_bytes(tracks, metadata=metadata)
+            generated_path = _temporary_song_path(self.patched_dir, path)
+            with open(generated_path, "wb") as handle:
+                handle.write(payload)
+            if parent in existing:
+                self._delete_image_file(target_img, path, cancel_callback)
+            _run_mcopy_host_to_image(
+                self._run_mtools, target_img, generated_path, path,
+                f"Could not write {path} into image",
                 cancel_callback=cancel_callback,
             )
+            generated[path] = payload
+        return generated
 
-        _run_mcopy_host_to_image(
+    def _delete_image_file(self, target_img, image_path, cancel_callback):
+        _raise_if_cancelled(cancel_callback)
+        _clear_fat12_file_protection(target_img, image_path)
+        _run_mtools_image_command(
             self._run_mtools,
-            target_img,
-            generated_path,
-            directory_filename,
-            f"Could not write {directory_filename} into image",
+            [_require_command("mdel"), "-i", target_img, mtools_path(image_path)],
+            f"Could not delete {image_path} from image",
             cancel_callback=cancel_callback,
         )
-
-    def _delete_existing_pianodir(self, target_img, cancel_callback=None):
-        listing = read_image_listing(target_img)
-        mdel = _require_command("mdel")
-        for entry in listing.entries:
-            _raise_if_cancelled(cancel_callback)
-            if not is_eseq_directory_path(entry.path):
-                continue
-            _clear_fat12_file_protection(target_img, entry.path)
-            self._run_mtools(
-                [mdel, "-i", target_img, mtools_path(entry.path)],
-                f"Could not delete {entry.path} from image",
-                cancel_callback=cancel_callback,
-            )
 
     def create_modified_image(
         self,
@@ -13190,6 +13574,7 @@ class FloppyImageSession(_WindowsFileSaveMixin):
         *,
         clean_eseq_delivery=False,
     ):
+        FloppyImageSession._assert_session_current(self)
         renames = renames or {}
         deletes = set(deletes or set())
         additions = additions or {}
@@ -13199,12 +13584,32 @@ class FloppyImageSession(_WindowsFileSaveMixin):
         target_img = os.path.join(self.temp_dir, f"modified_{uuid.uuid4().hex}.img")
         shutil.copy2(self.working_img_path, target_img)
 
-        mdel = _require_command("mdel")
-        mren = _require_command("mren")
-
         try:
             _raise_if_cancelled(cancel_callback)
             _notify_progress(progress_callback, 1, 4, "Applying pending changes to floppy image...")
+            # Derive the expected contents independently of mtools. A successful
+            # exit code does not prove that only the requested records changed.
+            original = _fat12_edit_payloads(target_img)
+            expected = original.copy()
+
+            def displayed_path(path, *, new=False):
+                path = _normalize_image_path(path)
+                if (new and "/" not in path) or (not new and path in original):
+                    return path
+                return _resolve_fat12_edit_path(target_img, path, new_leaf=new)[0]
+
+            additions = {displayed_path(path, new=True): host for path, host in additions.items()}
+            renames = {displayed_path(path): displayed_path(name, new=True) for path, name in renames.items()}
+            deletes = {displayed_path(path) for path in deletes}
+            replacements = {displayed_path(path): host for path, host in replacements.items()}
+            title_edits = {displayed_path(path, new=path in additions): title for path, title in title_edits.items()}
+            order_key_edits = {displayed_path(path, new=path in additions): key for path, key in order_key_edits.items()}
+            # Additions use their destination as their edit key. A renamed
+            # original still owns its source key until publication is complete.
+            reserved_sources = {dos_filename_key(path) for path in renames.keys() - deletes}
+            for path in additions:
+                if dos_filename_key(path) in reserved_sources:
+                    raise FloppyImageError(f"An image addition conflicts with a pending rename: {path}")
             catalog_title_bytes = {}
             if generate_pianodir and _normalized_eseq_variant(eseq_variant) != ESEQ_VARIANT_CLAVINOVA:
                 catalog_title_bytes = self._source_pianodir_title_bytes(
@@ -13215,7 +13620,7 @@ class FloppyImageSession(_WindowsFileSaveMixin):
                 # Classify the final payload, including pending conversions, before
                 # copying files or applying metadata edits. Only explicit delivery
                 # exports prune unrelated payloads; commits preserve them.
-                existing_paths = {entry.path for entry in read_image_listing(target_img).entries}
+                existing_paths = set(original)
                 excluded_paths = set()
                 for image_path in sorted(existing_paths | additions.keys()):
                     _raise_if_cancelled(cancel_callback)
@@ -13226,10 +13631,7 @@ class FloppyImageSession(_WindowsFileSaveMixin):
                         continue
                     source_path = additions.get(image_path) or replacements.get(image_path)
                     if source_path is None:
-                        source_path = os.path.join(
-                            self.extracted_dir,
-                            f"{uuid.uuid4().hex}_{os.path.basename(_normalize_image_path(image_path))}",
-                        )
+                        source_path = _temporary_song_path(self.extracted_dir, image_path)
                         self._extract_from_image(
                             target_img, image_path, source_path, cancel_callback=cancel_callback,
                         )
@@ -13247,157 +13649,85 @@ class FloppyImageSession(_WindowsFileSaveMixin):
                 title_edits = {path: value for path, value in title_edits.items() if path not in excluded_paths}
                 order_key_edits = {path: value for path, value in order_key_edits.items() if path not in excluded_paths}
 
-            for image_path in sorted(deletes, key=lambda item: item.lower(), reverse=True):
-                _raise_if_cancelled(cancel_callback)
-                _clear_fat12_file_protection(target_img, image_path)
-                _run_mtools_image_command(
-                    self._run_mtools,
-                    [mdel, "-i", target_img, mtools_path(image_path)],
-                    f"Could not delete {image_path} from image",
-                    cancel_callback=cancel_callback,
-                )
-
             if delete_pianodir:
-                _raise_if_cancelled(cancel_callback)
-                self._delete_existing_pianodir(target_img, cancel_callback=cancel_callback)
+                deletes.update(path for path in original if is_eseq_directory_path(path))
 
-            for image_path, new_title in sorted(title_edits.items(), key=lambda item: item[0].lower()):
-                _raise_if_cancelled(cancel_callback)
-                if image_path in deletes or image_path in additions or image_path in replacements:
-                    continue
-                extracted_path = os.path.join(
-                    self.extracted_dir,
-                    f"{uuid.uuid4().hex}_{os.path.basename(_normalize_image_path(image_path))}",
-                )
-                self._extract_from_image(
-                    target_img,
-                    image_path,
-                    extracted_path,
-                    cancel_callback=cancel_callback,
-                )
-                patched_path = self._patched_metadata_path(
-                    extracted_path,
-                    image_path=image_path,
-                    new_title=new_title,
-                    order_key=order_key_edits.get(image_path),
-                )
-                _clear_fat12_file_protection(target_img, image_path)
-                _run_mtools_image_command(
-                    self._run_mtools,
-                    [mdel, "-i", target_img, mtools_path(image_path)],
-                    f"Could not replace {image_path} in image",
-                    cancel_callback=cancel_callback,
-                )
+            for image_path in sorted(deletes, key=lambda item: item.lower(), reverse=True):
+                self._delete_image_file(target_img, image_path, cancel_callback)
+                del expected[image_path]
+
+            def write_payload(image_path, local_path):
                 _run_mcopy_host_to_image(
-                    self._run_mtools,
-                    target_img,
-                    patched_path,
-                    image_path,
-                    f"Could not write updated title for {image_path} into image",
+                    self._run_mtools, target_img, local_path, image_path,
+                    f"Could not write {image_path} into image",
                     cancel_callback=cancel_callback,
                 )
+                with open(local_path, "rb") as handle:
+                    expected[image_path] = handle.read()
 
-            for image_path, host_path in sorted(replacements.items(), key=lambda item: item[0].lower()):
+            # Metadata edits refer to the original paths, including when a
+            # replacement or a subsequent rename is pending for the same song.
+            edits = (title_edits.keys() | replacements.keys() | order_key_edits.keys()) - deletes - additions.keys()
+            for image_path in sorted(edits, key=dos_filename_key):
                 _raise_if_cancelled(cancel_callback)
-                if image_path in deletes or image_path in additions:
-                    continue
-                if not os.path.isfile(host_path):
-                    raise FloppyImageError(f"Replacement file no longer exists: {host_path}")
-                source_path = host_path
+                if image_path in replacements:
+                    source_path = replacements[image_path]
+                    if not os.path.isfile(source_path):
+                        raise FloppyImageError(f"Replacement file no longer exists: {source_path}")
+                else:
+                    source_path = _temporary_song_path(self.extracted_dir, image_path)
+                    self._extract_from_image(target_img, image_path, source_path, cancel_callback=cancel_callback)
                 if image_path in title_edits or image_path in order_key_edits:
                     source_path = self._patched_metadata_path(
-                        host_path,
-                        image_path=image_path,
-                        new_title=title_edits.get(image_path),
+                        source_path, image_path=image_path, new_title=title_edits.get(image_path),
                         order_key=order_key_edits.get(image_path),
                     )
-                _clear_fat12_file_protection(target_img, image_path)
+                self._delete_image_file(target_img, image_path, cancel_callback)
+                write_payload(image_path, source_path)
+
+            # Vacate every source first so a chain, cycle or case change
+            # cannot overwrite another song, even in the expected byte map.
+            moves = {src: dst for src, dst in renames.items() if src not in deletes and src != dst}
+            occupied = {dos_filename_key(path) for path in expected.keys() - moves.keys()}
+            for path in [*moves.values(), *additions]:
+                key = dos_filename_key(path)
+                if key in occupied:
+                    raise FloppyImageError(f"Image destination already exists: {path}")
+                occupied.add(key)
+
+            staged = []
+            temp_index = 0
+            reserved_names = {dos_filename_key(path.rpartition("/")[2]) for path in occupied}
+            for parent in {path.rpartition("/")[0] for path in moves}:
+                directory, _ = _fat12_directory_slots(target_img, parent)
+                for entry in _iter_fat_directory_entries(directory):
+                    reserved_names.update(dos_filename_key(entry[key]) for key in ("name", "short_name"))
+
+            for source_path, target_path in sorted(moves.items(), key=lambda item: dos_filename_key(item[0])):
+                _raise_if_cancelled(cancel_callback)
+                while f"APSR{temp_index:04X}.TMP" in reserved_names:
+                    temp_index += 1
+                temp_path = source_path.rpartition("/")[0]
+                temp_path = (temp_path + "/" if temp_path else "") + f"APSR{temp_index:04X}.TMP"
+                temp_index += 1
                 _run_mtools_image_command(
                     self._run_mtools,
-                    [mdel, "-i", target_img, mtools_path(image_path)],
-                    f"Could not replace {image_path} in image",
+                    [_require_command("mren"), "-i", target_img, mtools_path(source_path), mtools_path(temp_path)],
+                    f"Could not stage rename for {source_path} in image",
                     cancel_callback=cancel_callback,
                 )
-                _run_mcopy_host_to_image(
-                    self._run_mtools,
-                    target_img,
-                    source_path,
-                    image_path,
-                    f"Could not write converted data for {image_path} into image",
-                    cancel_callback=cancel_callback,
-                )
+                staged.append((source_path, temp_path, target_path, expected.pop(source_path)))
 
-            # Metadata edits use original image paths, just like title edits and
-            # replacements. Apply them before any filenames change.
-            for image_path, order_key in sorted(order_key_edits.items(), key=lambda item: item[0].lower()):
+            for source_path, temp_path, target_path, payload in staged:
                 _raise_if_cancelled(cancel_callback)
-                if image_path in deletes or image_path in additions or image_path in replacements or image_path in title_edits:
-                    continue
-                extracted_path = os.path.join(
-                    self.extracted_dir,
-                    f"{uuid.uuid4().hex}_{os.path.basename(_normalize_image_path(image_path))}",
-                )
-                self._extract_from_image(
-                    target_img,
-                    image_path,
-                    extracted_path,
-                    cancel_callback=cancel_callback,
-                )
-                patched_path = self._patched_metadata_path(
-                    extracted_path,
-                    image_path=image_path,
-                    order_key=order_key,
-                )
-                _clear_fat12_file_protection(target_img, image_path)
                 _run_mtools_image_command(
                     self._run_mtools,
-                    [mdel, "-i", target_img, mtools_path(image_path)],
-                    f"Could not replace {image_path} in image",
+                    [_require_command("mren"), "-i", target_img, mtools_path(temp_path), mtools_path(target_path)],
+                    f"Could not rename {source_path} in image",
                     cancel_callback=cancel_callback,
                 )
-                _run_mcopy_host_to_image(
-                    self._run_mtools,
-                    target_img,
-                    patched_path,
-                    image_path,
-                    f"Could not write updated order for {image_path} into image",
-                    cancel_callback=cancel_callback,
-                )
-
-            for source_path, target_path in sorted(renames.items(), key=lambda item: item[0].lower()):
-                _raise_if_cancelled(cancel_callback)
-                if source_path in deletes:
-                    continue
-                normalized_source = _normalize_image_path(source_path)
-                normalized_target = _normalize_image_path(target_path)
-                if normalized_source == normalized_target:
-                    continue
-                if normalized_source.lower() == normalized_target.lower():
-                    directory = os.path.dirname(normalized_source).replace("\\", "/")
-                    temp_name = f"APSR{uuid.uuid4().hex[:4].upper()}.TMP"
-                    temp_path = f"{directory}/{temp_name}" if directory else temp_name
-                    _run_mtools_image_command(
-                        self._run_mtools,
-                        [mren, "-i", target_img, mtools_path(source_path), mtools_path(temp_path)],
-                        f"Could not stage case-only rename for {source_path} in image",
-                        cancel_callback=cancel_callback,
-                    )
-                    _run_mtools_image_command(
-                        self._run_mtools,
-                        [mren, "-i", target_img, mtools_path(temp_path), mtools_path(target_path)],
-                        f"Could not rename {source_path} in image",
-                        cancel_callback=cancel_callback,
-                    )
-                else:
-                    _run_mtools_image_command(
-                        self._run_mtools,
-                        [mren, "-i", target_img, mtools_path(source_path), mtools_path(target_path)],
-                        f"Could not rename {source_path} in image",
-                        cancel_callback=cancel_callback,
-                    )
-                _ensure_fat12_renamed_spelling(
-                    target_img, normalized_target, cancel_callback=cancel_callback,
-                )
+                _ensure_fat12_renamed_spelling(target_img, target_path, cancel_callback=cancel_callback)
+                expected[target_path] = payload
 
             for image_path, host_path in sorted(additions.items(), key=lambda item: item[0].lower()):
                 _raise_if_cancelled(cancel_callback)
@@ -13411,31 +13741,48 @@ class FloppyImageSession(_WindowsFileSaveMixin):
                         new_title=title_edits.get(image_path),
                         order_key=order_key_edits.get(image_path),
                     )
-                _run_mcopy_host_to_image(
-                    self._run_mtools,
-                    target_img,
-                    source_path,
-                    image_path,
-                    f"Could not add {os.path.basename(host_path)} to image",
-                    cancel_callback=cancel_callback,
-                )
+                write_payload(image_path, source_path)
 
             if generate_pianodir:
                 _raise_if_cancelled(cancel_callback)
                 directory_filename = _eseq_directory_filename_for_variant(eseq_variant)
                 _notify_progress(progress_callback, 2, 4, f"Generating {directory_filename}...")
-                self._write_generated_pianodir(
+                metadata_by_directory = {
+                    path.rpartition("/")[0]: parse_pianodir_metadata(payload)
+                    for path, payload in original.items()
+                    if is_pianodir_path(path) and _is_probably_pianodir_bytes(payload)
+                }
+                changed = deletes | edits | additions.keys() | renames.keys() | set(renames.values())
+                directories = None
+                if not clean_eseq_delivery and (changed or pianodir_metadata is not None):
+                    # A move affects both directories. Deleting or converting
+                    # the last song still requires updating the old catalog.
+                    clavinova = eseq_variant == ESEQ_VARIANT_CLAVINOVA
+                    directories = {
+                        path.rpartition("/")[0] for path in changed
+                        for payload in (original.get(path), expected.get(path))
+                        if payload and is_eseq_bytes(payload)
+                        and is_clavinova_mda_bytes(payload, filename=path) == clavinova
+                    }
+                    if pianodir_metadata is not None and (
+                        not changed or pianodir_metadata != metadata_by_directory.get("")
+                    ):
+                        directories.add("")
+                generated = self._write_generated_pianodir(
                     target_img,
                     pianodir_metadata=pianodir_metadata,
                     eseq_variant=eseq_variant,
                     eseq_directory_order=eseq_directory_order,
                     cancel_callback=cancel_callback,
                     catalog_title_bytes=catalog_title_bytes,
+                    directories=directories,
+                    metadata_by_directory=metadata_by_directory,
                 )
+                expected.update(generated)
 
             _raise_if_cancelled(cancel_callback)
             _notify_progress(progress_callback, 3, 4, "Verifying updated floppy image...")
-            read_image_listing(target_img)
+            _verify_image_edits(target_img, expected)
             _raise_if_cancelled(cancel_callback)
             return target_img
         except Exception:
@@ -13650,7 +13997,8 @@ class FloppyImageSession(_WindowsFileSaveMixin):
                     raise FloppyImageError("The target floppy directory changed during saving.")
                 return entries
 
-            def verify(expected, cancel=None, action=None, content_keys=None, *, progress=progress_callback):
+            def verify(expected, cancel=None, action=None, content_keys=None, *, progress=progress_callback,
+                       verify_metadata=False):
                 if action:
                     _notify_progress(progress, 0, 0, action)
                 actual = listing_now()
@@ -13670,6 +14018,9 @@ class FloppyImageSession(_WindowsFileSaveMixin):
                         check_contents and fingerprint(entry, drive_path, cancel) != expected[key]["sha256"]
                     ):
                         raise FloppyImageError(f"Floppy verification failed: contents differ for {entry.path}.")
+                    if verify_metadata and (entry.attributes != expected[key]["attributes"]
+                                            or entry.modified_time != expected[key]["modified_time"]):
+                        raise FloppyImageError(f"Floppy verification failed: restored metadata differs for {entry.path}.")
                 check_identity()
 
             def remove(name, cancel=None, expected_hash=None, expected_size=None, *, mutation_key=None):
@@ -13685,8 +14036,13 @@ class FloppyImageSession(_WindowsFileSaveMixin):
                 run_mutation([mdel, "-i", drive_path, mtools_path(name)],
                              f"Could not remove {name} from the floppy", cancel, mutation_key)
 
-            def copy(saved, name, cancel=None, *, mutation_key=None):
+            def copy(saved, name, cancel=None, *, mutation_key=None, modified_time=None):
                 check_identity()
+                if modified_time is not None:
+                    # mcopy -m transfers the host modification time. The recovery
+                    # package's own snapshot can carry the original timestamp.
+                    os.utime(saved, (os.stat(saved).st_atime, modified_time))
+
                 def publish(args, message, cancel_callback=None):
                     # Host filename preparation can take time. Recheck the
                     # directory and medium at the actual publication boundary.
@@ -13695,7 +14051,8 @@ class FloppyImageSession(_WindowsFileSaveMixin):
                     run_mutation(args, message, cancel_callback, mutation_key)
 
                 _run_mcopy_host_to_image(publish, drive_path, saved, name,
-                                        f"Could not copy {name} to the floppy", cancel_callback=cancel)
+                                        f"Could not copy {name} to the floppy", cancel_callback=cancel,
+                                        preserve_mtime=modified_time is not None)
 
             diagnostics["stage"] = "prepare_recovery"
             package = floppy_save_recovery.SaveRecoveryPackage(
@@ -13759,6 +14116,8 @@ class FloppyImageSession(_WindowsFileSaveMixin):
                    content_keys=set(expected_originals) if check_originals else set())
             needed = sum(allocated_size(source[key].size, target_listing.cluster_size) for key in replacements)
             affected = (set(target) - set(source)) | (set(target) & set(replacements))
+            if backup_originals and any(target[key].attributes != "20" for key in affected):
+                _require_command("mattrib")  # Recovery of non-default DOS flags must be available before deletion.
             available = target_listing.free_space + sum(
                 allocated_size(target[key].size, target_listing.cluster_size) for key in affected
             )
@@ -13890,14 +14249,26 @@ class FloppyImageSession(_WindowsFileSaveMixin):
                         saved = originals[key]
                         if floppy_save_recovery.digest(saved) != expected_originals[key]["sha256"]:
                             raise FloppyImageError("The host recovery backup changed; automatic restoration was stopped.")
-                        copy(saved, target[key].path)
+                        original = expected_originals[key]
+                        copy(saved, target[key].path, modified_time=original["modified_time"])
                         restored = listing_now()
                         if (key not in restored
                                 or _normalize_image_path(restored[key].path) != expected_originals[key]["path"]
                                 or fingerprint(restored[key], drive_path) != expected_originals[key]["sha256"]):
                             raise FloppyImageError(f"Restored floppy file did not verify: {target[key].path}")
+                        if restored[key].attributes != original["attributes"]:
+                            flags = int(original["attributes"], 16)
+                            attributes = [("+" if flags & bit else "-") + flag
+                                          for bit, flag in ((1, "r"), (2, "h"), (4, "s"), (32, "a"))]
+                            alias = _decode_dos_directory_name(restored[key].short_name_bytes)
+                            if not alias or any(char in alias for char in "*?[]"):
+                                raise FloppyImageError(f"Cannot safely restore attributes for {target[key].path}.")
+                            run_mutation([_require_command("mattrib"), "-i", drive_path, *attributes,
+                                          mtools_path(alias)],
+                                         f"Could not restore DOS attributes for {target[key].path}")
                         restoration["restored"].append(target[key].path)
-                    verify(expected_originals, action="Restoring original files...", progress=restoration_progress)
+                    verify(expected_originals, action="Restoring original files...", progress=restoration_progress,
+                           verify_metadata=True)
                     restoration["status"] = "complete"
                 except Exception as restore_error:
                     restoration.update(status="incomplete", error=_disk_io_error_details(restore_error))
@@ -13944,6 +14315,7 @@ class FloppyImageSession(_WindowsFileSaveMixin):
         cancel_callback=None,
         replace_existing=False,
     ):
+        FloppyImageSession._assert_export_destination_unchanged(self, output_path)
         modified_img = self.create_modified_image(
             renames=renames,
             deletes=deletes,
@@ -14029,17 +14401,14 @@ class FloppyImageSession(_WindowsFileSaveMixin):
 
             listing = read_image_listing(modified_img)
             file_specs = []
-            for index, entry in enumerate(listing.entries, start=1):
+            for entry in listing.entries:
                 _raise_if_cancelled(cancel_callback)
                 if entry.directory:
                     raise FloppyImageError(
                         "Changing disk size for images with folders is not supported. "
                         "Export to the same disk size, or save the files to a folder first."
                     )
-                extracted_path = os.path.join(
-                    extract_dir,
-                    f"{index:04d}_{_clean_ascii_temp_filename(entry.name)}",
-                )
+                extracted_path = _temporary_song_path(extract_dir, entry.name)
                 self._extract_from_image(
                     modified_img,
                     entry.path,
@@ -14075,18 +14444,25 @@ class FloppyImageSession(_WindowsFileSaveMixin):
                 os.remove(modified_img)
 
     def _assert_export_destination_unchanged(self, output_path):
-        if getattr(self, "source_kind", None) != "image":
+        FloppyImageSession._assert_session_current(self)
+        if getattr(self, "source_kind", None) == "image":
+            source_path = self.source_path
+        elif getattr(self, "unresolved_sector_failures", False) and getattr(self, "recovery_source_path", None):
+            source_path = self.recovery_source_path
+        else:
             return
         same_source = (
             os.path.normcase(os.path.realpath(output_path))
-            == os.path.normcase(os.path.realpath(self.source_path))
+            == os.path.normcase(os.path.realpath(source_path))
         )
         if not same_source:
             try:
-                same_source = os.path.samefile(output_path, self.source_path)
+                same_source = os.path.samefile(output_path, source_path)
             except OSError:
                 pass
         if same_source:
+            if getattr(self, "unresolved_sector_failures", False):
+                raise FloppyImageError(UNREADABLE_IMAGE_WARNING)
             FloppyImageSession._assert_source_unchanged(self)
 
     def _assert_source_unchanged(self):
@@ -14123,6 +14499,9 @@ class FloppyImageSession(_WindowsFileSaveMixin):
         check_originals=True,
         verify_copies=True,
     ):
+        FloppyImageSession._assert_session_current(self)
+        if getattr(self, "unresolved_sector_failures", False):
+            raise FloppyImageError(UNREADABLE_IMAGE_WARNING)
         FloppyImageSession._assert_source_unchanged(self)
         self.last_floppy_save_diagnostics = {}
         self.last_write_verification = {"confidence": "not_written", "hardware_tested": False}
@@ -14141,6 +14520,8 @@ class FloppyImageSession(_WindowsFileSaveMixin):
             progress_callback=progress_callback,
             cancel_callback=cancel_callback,
         )
+        temp_output = None
+        image_published = False
         try:
             reports = ()
             if self.source_kind == "floppy_usb":
@@ -14193,12 +14574,12 @@ class FloppyImageSession(_WindowsFileSaveMixin):
                     )
                     _raise_if_cancelled(cancel_callback)
                 saved_fingerprint = _image_source_fingerprint(temp_output)
-                FloppyImageSession._assert_source_unchanged(self)
                 _finish_temp_output(
                     temp_output, self.source_path,
                     before_replace=lambda _path: FloppyImageSession._assert_source_unchanged(self),
+                    check_cancel=lambda: _raise_if_cancelled(cancel_callback),
                 )
-                self._source_fingerprint = saved_fingerprint
+                image_published = True
             if self.source_kind.startswith("floppy"):
                 if self.last_write_verification.get("confidence") != "contents_verified":
                     self.last_write_verification = {"confidence": "written", "hardware_tested": False}
@@ -14211,13 +14592,14 @@ class FloppyImageSession(_WindowsFileSaveMixin):
                         modified_img, self.source_kind, target, self.disk_format,
                         progress_callback=progress_callback, cancel_callback=cancel_callback,
                     )
-            if not self.source_kind.startswith("floppy"):
-                _raise_if_cancelled(cancel_callback)
-            if self.source_kind.startswith("floppy"):
                 self.last_floppy_save_diagnostics["stage"] = "update_session"
                 if self.source_kind == "floppy_usb":
                     _notify_progress(progress_callback, 0, 0, "Finishing floppy save...", allow_cancel=False)
+            # Once published, finish refreshing even if cancellation arrives.
+            # Never pair an old working copy with the new source fingerprint.
             os.replace(modified_img, self.working_img_path)
+            if image_published:
+                self._source_fingerprint = saved_fingerprint
             self._extracted_files.clear()
             self.repair_changed = False
             self.repair_note = "Floppy saved." if self.source_kind.startswith("floppy") else "Image saved."
@@ -14225,6 +14607,15 @@ class FloppyImageSession(_WindowsFileSaveMixin):
             self.last_floppy_save_diagnostics.update(stage="complete", status="complete")
             _finish_windows_save_recovery(self, "complete")
         except Exception as exc:
+            if image_published:
+                self.reload_required = True
+                self._extracted_files.clear()
+                self.last_write_verification = {"confidence": "written", "hardware_tested": False}
+                self.last_floppy_save_diagnostics.update(
+                    stage="update_session", status="saved_reload_required",
+                    target_mutation_attempted=True, error=_disk_io_error_details(exc),
+                )
+                raise ImageSessionRefreshError(f"{IMAGE_RELOAD_WARNING}\n\n{exc}") from exc
             failure = getattr(exc, "diagnostics", {})
             if failure:
                 self.last_floppy_save_diagnostics = dict(failure, status="cancelled" if isinstance(exc, FloppyOperationCancelled) else "failed")
@@ -14243,11 +14634,12 @@ class FloppyImageSession(_WindowsFileSaveMixin):
             raise
 
         finally:
-            temp_output = locals().get("temp_output")
-            if temp_output and os.path.exists(temp_output):
-                os.remove(temp_output)
-            if os.path.exists(modified_img):
-                os.remove(modified_img)
+            # A locked working file may also prevent removal of the stage.
+            # Preserve the original outcome, especially a required reload.
+            for path in (temp_output, modified_img):
+                if path and os.path.exists(path):
+                    with suppress(OSError):
+                        os.remove(path)
 
     def write_to_floppy_target(
         self,

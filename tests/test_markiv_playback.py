@@ -7,7 +7,7 @@ import mido
 import numpy as np
 import pytest
 
-from aps_midi_prep_tool_app.markiv_backup.library import BackupPlan, CancelledError, PlannedFile
+from aps_midi_prep_tool_app.markiv_backup.library import BackupPlan, CancelledError, PlannedFile, UnavailableSource
 from aps_midi_prep_tool_app.markiv_backup.playback import (
     PlaybackPair, prepare_pair, resolve_playback_pairs,
 )
@@ -125,6 +125,39 @@ def test_failed_midi_does_not_block_a_valid_pair_sharing_its_audio(tmp_path):
 
     assert [(pair.midi, pair.audio) for pair in result.pairs] == [(good, audio)]
     assert result.blocked_audio_sources == result.paired_audio_sources == {audio.source}
+
+
+@pytest.mark.parametrize('association', ['sync_link', 'add_file'])
+def test_missing_archived_midi_blocks_standalone_audio_but_preserves_another_identified_pair(
+        tmp_path, association):
+    audio = _audio(tmp_path, 'songs/user/1/Backing.wav', archive='User/Album/Backing.wav')
+    good = _midi(tmp_path, 'songs/user/1/Good.mid', archive='User/Album/Good.mid', add_file='Backing.wav')
+    failed = UnavailableSource('songs/user/1/Missing.mid', 'MIDI', 'Backing.wav' if association == 'add_file' else '')
+    plan = _plan(tmp_path, good, audio)
+    plan.unavailable_sources.append(failed)
+    if association == 'sync_link':
+        plan.sync_links.append(_link(failed, audio))
+
+    result = resolve_playback_pairs(plan)
+
+    assert [(pair.midi, pair.audio) for pair in result.pairs] == [(good, audio)]
+    assert result.blocked_audio_sources == result.paired_audio_sources == {audio.source}
+    issue, = result.issues
+    assert (issue.code, issue.midi_source, issue.audio_source) == (
+        'missing_midi', failed.original_source, audio.original_source)
+
+
+def test_unavailable_eseq_does_not_resolve_an_ambiguous_pair_in_favor_of_another_midi(tmp_path):
+    audio = _audio(tmp_path, 'songs/user/1/Song.wav')
+    midi = _midi(tmp_path, 'songs/user/1/SONG.mid')
+    plan = _plan(tmp_path, midi, audio)
+    plan.unavailable_sources.append(UnavailableSource('songs/user/1/Song.FIL', 'E-SEQ'))
+
+    result = resolve_playback_pairs(plan)
+
+    assert not result.pairs
+    assert result.blocked_audio_sources == {audio.source}
+    assert {issue.code for issue in result.issues} == {'ambiguous_midi', 'missing_midi'}
 
 
 @pytest.mark.parametrize('failure', ['cancel_during_parse', 'interrupted', 'keyboard', 'system_exit'])
@@ -905,3 +938,15 @@ def test_real_mp3_alternate_edition_passes_both_fingerprints(fingerprint_pair, t
     evidence = result.pairs[0].association_details['candidates'][0]
     assert evidence['alignment']['head_correlation'] > .98
     assert evidence['alignment']['tail_correlation'] > .98
+
+
+@pytest.mark.parametrize('release', [b'\x90\x3c\x00', b'\xb0\x7b\x00', b'\xb0\x78\x00'])
+def test_pair_accepts_zero_velocity_and_channel_mode_releases(tmp_path, release):
+    midi = _midi(tmp_path, 'songs/user/1/Song.mid')
+    audio = _audio(tmp_path, 'songs/user/1/Song.wav')
+    song = mido.MidiFile(tmp_path / midi.source)
+    song.tracks[0][-2] = mido.Message.from_bytes(release, time=480)
+    song.save(tmp_path / midi.source)
+    pair, = resolve_playback_pairs(_plan(tmp_path, midi, audio)).pairs
+    ready = prepare_pair(pair, tmp_path / midi.source, tmp_path / audio.source)
+    assert ready.events[-1][1] == release

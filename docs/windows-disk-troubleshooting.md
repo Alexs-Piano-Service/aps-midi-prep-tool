@@ -243,8 +243,11 @@ attempt.
 On Windows, **Disk → Save Files to Floppy...** is also available for ordinary
 loaded files. It prepares pending edits, conversions, final filenames, and the applicable piano
 catalog without constructing a disk image. Unrelated files and folders remain
-on the floppy; a confirmation lists matching filenames that will be replaced.
-Prepared files are copied through Windows filesystem I/O.
+on the floppy. APS starts monitoring the inserted disk before it reads the
+filenames for the overwrite confirmation. Changing disks during that prompt
+or the save stops the operation. If two directory entries share a DOS name,
+including names that differ only in case, APS stops the file save. Give the
+recordings distinct names in a separate image before trying again.
 
 In Image/Floppy Mode, APS prepares an image, checks the floppy's names and sizes
 against the opened session, reads its actual allocation unit, and saves a
@@ -256,6 +259,12 @@ saving. To save an image's songs to another disk, use an empty, formatted disk;
 replacing an existing disk image remains a separate, explicitly selected write.
 
 Changed songs are prepared locally before any original song is replaced.
+Immediately before removing a file, APS opens it exclusively, checks its
+size and compares its contents with the backup or original-content check
+when available. It removes that same file through the open handle. If
+another program is editing the file, close it and review the floppy before
+retrying. With both original-file options off, APS cannot detect same-size
+edits made before it opens the file for removal.
 Backups and temporary save copies never consume floppy space. Files being
 replaced or deleted are removed after preparation, then replacements are copied
 directly to their final names; `PIANODIR.FIL` is published last. Final filenames

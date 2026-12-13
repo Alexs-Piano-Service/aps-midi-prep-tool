@@ -107,6 +107,9 @@ def test_converters_reject_direct_system_statuses_before_transformation(status, 
 @pytest.mark.parametrize("prefix", [b"\xff\x01", b"\xf0", b"\xf7"])
 def test_meta_and_sysex_payloads_keep_high_bit_bytes_opaque(prefix):
     payload = b"\x80\x90\xf0\xf7\xff" + bytes(INVALID_SMF_STATUSES)
+    if prefix == b"\xf0":
+        # Keep the packet sequence complete while testing opaque payload bytes.
+        payload += b"\xf7"
     raw = prefix + bytes([len(payload)]) + payload
 
     events, end_tick = _parse_track_events(b"\x00" + raw + END_OF_TRACK)

@@ -224,12 +224,18 @@ def test_regular_file_preflight_directory_failure_offers_recovery_and_cleans_sta
         raise floppy_image.FloppyImageError("Windows rejected the directory listing")
 
     monkeypatch.setattr(window, "_stage_files_for_image_export", stage)
+    closed = []
+    monkeypatch.setattr(floppy_image, "_windows_volume_identity", lambda _: {"serial": 1})
+    monkeypatch.setattr(floppy_image, "_windows_media_change_guard", lambda _: SimpleNamespace(
+        check=lambda: None, close=lambda: closed.append(True),
+    ))
     monkeypatch.setattr(floppy_image, "_read_windows_filesystem_drive_listing", reject_directory)
     monkeypatch.setattr(window, "_show_operation_error", lambda *args, **kwargs: errors.append((args, kwargs)))
     monkeypatch.setattr(window, "_start_write_image_to_floppy_worker", lambda *args, **kwargs: pytest.fail("Preflight must not write"))
 
     window._save_regular_files_to_floppy()
 
+    assert closed == [True]
     assert len(errors) == 1
     assert errors[0][0][0] == "Save To Floppy Failed"
     assert errors[0][1]["offer_floppy_image_recovery"] is True

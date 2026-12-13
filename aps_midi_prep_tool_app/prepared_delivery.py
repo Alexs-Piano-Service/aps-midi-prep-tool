@@ -202,6 +202,7 @@ def create_prepared_disk_images(window):
             disk_format=DISK_FORMAT_BY_KEY[disk_key],
             output_ext=output_ext,
             include_subfolders=carry_catalogs,
+            expected_song_count=len(rows),
             preserve_catalog_midi=True,
             generate_yamaha_catalogs=generate_yamaha_catalogs,
             preserve_yamaha_catalogs=preserve_yamaha_catalogs,

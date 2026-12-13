@@ -242,6 +242,28 @@ def test_29_bpm_midi_uses_nonzero_header_and_relative_tempo():
     assert abs(seconds / Fraction(60, 29) - 1) < Fraction(2, 1000)
 
 
+@pytest.mark.parametrize("container", ("disklavier", "clavinova_mda"))
+def test_last_tempo_at_each_rescaled_tick_controls_playback(container):
+    # At 960 PPQN both 0/1 and 960/961 collapse to one 384-PPQN tick per pair.
+    # First restore the neutral header tempo, then select 60 BPM for beat two.
+    slow = b"\xff\x51\x03\x0f\x42\x40"
+    normal = b"\xff\x51\x03\x07\xa1\x20"
+    track = (
+        b"\x00" + slow + b"\x01" + normal + b"\x00\x90\x3c\x40"
+        + b"\x87\x3f" + normal + b"\x01" + slow
+        + b"\x87\x3f\x80\x3c\x00\x00\xff\x2f\x00"
+    )
+    midi = b"MThd\x00\x00\x00\x06\x00\x00\x00\x01\x03\xc0MTrk" + len(track).to_bytes(4, "big") + track
+    output = convert_midi_bytes_to_eseq_bytes(midi, container_variant=container, timing_policy="preserve")
+
+    initial, factors, events, end_tick, seconds = _read_eseq(output)
+    assert initial == 500_000
+    assert factors == [(384, 500)]
+    assert [tick for tick, _, _ in events] == [0, 768]
+    assert end_tick == 768
+    assert seconds == Fraction(3, 2)
+
+
 def test_midi_without_tempo_retains_standard_120_bpm_default():
     track = b"\x00\x90\x3C\x40\x83\x00\x80\x3C\x00\x00\xFF\x2F\x00"
     midi = b"MThd\x00\x00\x00\x06\x00\x00\x00\x01\x01\x80MTrk" + len(track).to_bytes(4, "big") + track

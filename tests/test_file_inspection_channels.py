@@ -100,6 +100,8 @@ class FileInspectionChannelTests(unittest.TestCase):
             output.messages,
             [
                 [0xB4, 64, 0],
+                [0xB4, 66, 0],
+                [0xB4, 67, 0],
                 [0xB4, 123, 0],
                 [0xB4, 0, 2],
                 [0xB4, 32, 3],

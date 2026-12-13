@@ -62,7 +62,7 @@ def test_unrelated_dos_equivalent_target_is_rejected_before_any_moves(
         path.write_bytes(contents)
     plan = renamer.build_midi_dos83_plan([source])
     assert Path(plan[0][1]).name == "00SONGDK.MID"
-    monkeypatch.setattr(renamer.os, "replace", lambda *_: pytest.fail("Moved before validation"))
+    monkeypatch.setattr(renamer, "_rename_noreplace", lambda *_: pytest.fail("Moved before validation"))
 
     with pytest.raises(FileExistsError, match="target 00SONGDK.MID already exists"):
         getattr(renamer, operation)(plan)
@@ -188,7 +188,7 @@ def test_publication_failure_restores_all_original_bytes(
     tmp_path, monkeypatch, recovery_locations, shape, failure_position,
 ):
     plan, originals = _make_plan(tmp_path, shape)
-    real_replace = renamer.os.replace
+    real_move = renamer._rename_noreplace
     failed = False
 
     def fail_publication(source, destination):
@@ -196,9 +196,9 @@ def test_publication_failure_restores_all_original_bytes(
         if not failed and str(destination) == plan[failure_position][1]:
             failed = True
             raise OSError("injected publication failure")
-        return real_replace(source, destination)
+        return real_move(source, destination)
 
-    monkeypatch.setattr(renamer.os, "replace", fail_publication)
+    monkeypatch.setattr(renamer, "_rename_noreplace", fail_publication)
     with pytest.raises(RuntimeError, match="injected publication failure") as caught:
         renamer.apply_midi_dos83_plan(plan)
 
@@ -245,7 +245,7 @@ def test_default_backups_do_not_overwrite_selected_sources_or_existing_backups(t
 @pytest.mark.parametrize("failure_position", range(3))
 def test_staging_failure_restores_originals(tmp_path, monkeypatch, recovery_locations, failure_position):
     plan, originals = _make_plan(tmp_path, "chain")
-    real_replace = renamer.os.replace
+    real_move = renamer._rename_noreplace
     failed = False
 
     def fail_staging(source, destination):
@@ -253,9 +253,9 @@ def test_staging_failure_restores_originals(tmp_path, monkeypatch, recovery_loca
         if not failed and str(source) == plan[failure_position][0]:
             failed = True
             raise OSError("injected staging failure")
-        return real_replace(source, destination)
+        return real_move(source, destination)
 
-    monkeypatch.setattr(renamer.os, "replace", fail_staging)
+    monkeypatch.setattr(renamer, "_rename_noreplace", fail_staging)
     with pytest.raises(renamer.RenameError, match="before finalizing names") as caught:
         renamer.apply_midi_dos83_plan(plan)
 
@@ -286,7 +286,7 @@ def test_rollback_failure_keeps_every_original_and_recovery_snapshot(
     tmp_path, monkeypatch, shape, rollback_call,
 ):
     plan, originals = _make_plan(tmp_path, shape)
-    real_replace = renamer.os.replace
+    real_move = renamer._rename_noreplace
     calls = 0
 
     def fail_publication_and_rollback(source, destination):
@@ -298,9 +298,9 @@ def test_rollback_failure_keeps_every_original_and_recovery_snapshot(
         # restored. Fail each of those five rollback moves in turn.
         if calls == 7 + rollback_call:
             raise OSError("injected rollback failure")
-        return real_replace(source, destination)
+        return real_move(source, destination)
 
-    monkeypatch.setattr(renamer.os, "replace", fail_publication_and_rollback)
+    monkeypatch.setattr(renamer, "_rename_noreplace", fail_publication_and_rollback)
     with pytest.raises(renamer.RenameError, match="injected rollback failure") as caught:
         renamer.apply_midi_dos83_plan(plan)
 
@@ -311,7 +311,7 @@ def test_rollback_failure_keeps_every_original_and_recovery_snapshot(
 @pytest.mark.parametrize("rollback_call", range(2))
 def test_staging_rollback_failure_retains_recovery(tmp_path, monkeypatch, rollback_call):
     plan, originals = _make_plan(tmp_path, "chain")
-    real_replace = renamer.os.replace
+    real_move = renamer._rename_noreplace
     calls = 0
 
     def fail_staging_and_rollback(source, destination):
@@ -319,9 +319,9 @@ def test_staging_rollback_failure_retains_recovery(tmp_path, monkeypatch, rollba
         calls += 1
         if calls == 3 or calls == 4 + rollback_call:
             raise OSError("injected staging/rollback failure")
-        return real_replace(source, destination)
+        return real_move(source, destination)
 
-    monkeypatch.setattr(renamer.os, "replace", fail_staging_and_rollback)
+    monkeypatch.setattr(renamer, "_rename_noreplace", fail_staging_and_rollback)
     with pytest.raises(renamer.RenameError, match="Rollback issues") as caught:
         renamer.apply_midi_dos83_plan(plan)
 
@@ -334,7 +334,7 @@ def test_interruption_cannot_delete_staged_originals(
     tmp_path, monkeypatch, recovery_locations, interrupt, phase,
 ):
     plan, originals = _make_plan(tmp_path, "chain")
-    real_replace = renamer.os.replace
+    real_move = renamer._rename_noreplace
     calls = 0
 
     def interrupt_rename(source, destination):
@@ -344,9 +344,9 @@ def test_interruption_cannot_delete_staged_originals(
             raise OSError("injected publication failure")
         if calls == {"staging": 3, "publication": 6, "rollback": 7}[phase]:
             raise interrupt("interrupted")
-        return real_replace(source, destination)
+        return real_move(source, destination)
 
-    monkeypatch.setattr(renamer.os, "replace", interrupt_rename)
+    monkeypatch.setattr(renamer, "_rename_noreplace", interrupt_rename)
     with pytest.raises(renamer.RenameError, match="interrupted") as caught:
         renamer.apply_midi_dos83_plan(plan)
 
@@ -486,7 +486,7 @@ def test_backup_planning_handles_symlink_collisions(tmp_path, collision_kind):
 
 def test_backups_survive_successful_publication_rollback(tmp_path, monkeypatch, recovery_locations):
     plan, originals = _make_plan(tmp_path, "chain")
-    real_replace = renamer.os.replace
+    real_move = renamer._rename_noreplace
     failed = False
 
     def fail_publication(source, destination):
@@ -494,9 +494,9 @@ def test_backups_survive_successful_publication_rollback(tmp_path, monkeypatch, 
         if not failed and str(destination) == plan[1][1]:
             failed = True
             raise OSError("injected publication failure")
-        return real_replace(source, destination)
+        return real_move(source, destination)
 
-    monkeypatch.setattr(renamer.os, "replace", fail_publication)
+    monkeypatch.setattr(renamer, "_rename_noreplace", fail_publication)
     with pytest.raises(renamer.RenameError):
         renamer.apply_midi_dos83_plan(plan, create_backups=True)
 
@@ -506,3 +506,45 @@ def test_backups_survive_successful_publication_rollback(tmp_path, monkeypatch, 
            for path, contents in originals.items()},
     }
     assert not any(path.exists() for path in recovery_locations)
+
+
+@pytest.mark.parametrize("phase", ["staging", "publication", "rollback"])
+def test_file_arriving_during_journal_write_survives_and_recovery_can_resume(
+    tmp_path, monkeypatch, phase,
+):
+    plan, originals = _make_plan(tmp_path, "independent")
+    source, target = plan[0]
+    save = renamer.write_manifest
+    competing = None
+
+    def inject(directory, manifest):
+        nonlocal competing
+        save(directory, manifest)
+        intent = manifest.get("pending")
+        if competing or not intent or intent["index"] != 0:
+            return
+        destination = intent["destination"]
+        if phase == "rollback" and destination == target:
+            raise OSError("force rollback before publication")
+        if destination == {"publication": target, "rollback": source,
+                           "staging": manifest["files"][0]["temporary_path"]}[phase]:
+            competing = Path(destination)
+            with competing.open("xb") as handle:
+                handle.write(b"a different recording")
+
+    monkeypatch.setattr(renamer, "write_manifest", inject)
+    with pytest.raises(renamer.RenameError) as caught:
+        renamer.apply_midi_dos83_plan(plan)
+
+    assert competing.read_bytes() == b"a different recording"
+    assert caught.value.recovery_directory
+    recovery = Path(caught.value.recovery_directory)
+    manifest = json.loads((recovery / "manifest.json").read_text())
+    for record in manifest["files"]:
+        original = originals[Path(record["source"])]
+        assert (recovery / record["original_file"]).read_bytes() == original
+        assert Path(record["location"]).read_bytes() == original
+    competing.rename(tmp_path / "independent.mid")
+    renamer.recover_midi_dos83_transaction(recovery)
+    assert all(path.read_bytes() == data for path, data in originals.items())
+    assert not recovery.exists()

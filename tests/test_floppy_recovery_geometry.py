@@ -46,6 +46,31 @@ def _fragmented_image(tmp_path, **layout_changes):
     return source, data, geometry, payload
 
 
+@pytest.mark.parametrize("stem", [b"!!!!!!!!", b"--------", b"\x8e" * 8])
+def test_unusable_stem_keeps_fragmented_music_in_reconstructed_image(tmp_path, stem):
+    source, data, geometry, payload = _fragmented_image(tmp_path)
+    root = geometry.root_offset
+    data[root:root + 8] = stem
+    # Force reconstruction instead of opening the directory as an intact disk.
+    data[root + 32:root + 64] = image._dos_directory_entry(b"BROKEN  MID", 0, 4)
+    # Both readings are playable MIDI. Only the FAT chain (2 -> 4) contains
+    # the correct notes, while a contiguous carve reads cluster 3 instead.
+    tail = payload[geometry.cluster_size:].replace(b"\x3c", b"\x40")
+    gap = image._cluster_offset(geometry, 3)
+    data[gap:gap + len(tail)] = tail
+    decoy = bytes(data[geometry.data_offset:geometry.data_offset + len(payload)])
+    assert decoy != payload and not image._midi_recovery_validation_error(decoy)
+    source.write_bytes(data)
+    session = image.FloppyImageSession.recover("image", source)
+    try:
+        song, = session.list_entries().entries
+        assert song.path == "REC001.MID"
+        assert image._read_fat12_file_bytes(session.working_img_path, song.path) == payload
+        assert source.read_bytes() == data
+    finally:
+        session.cleanup()
+
+
 @pytest.mark.parametrize("layout_changes", [
     {"root_entries": 224},
     {"sectors_per_cluster": 1, "sectors_per_fat": 5},

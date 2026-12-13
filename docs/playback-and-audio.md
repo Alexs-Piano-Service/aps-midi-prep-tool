@@ -11,6 +11,11 @@
 4. Choose **Play**. You can mute channels or adjust the preview mix and tempo
    without changing the saved song.
 
+With a connected MIDI device, muting a channel releases sustain, sostenuto,
+and soft pedals before sending All Notes Off. Stopping playback does this on
+all 16 channels. Unmuting restores the current pitch bend and controller
+settings, including resets and parameter changes received during the mute.
+
 The piano roll shows notes, channels, instruments, tempo, and pedals. Basic
 piano preview works without a SoundFont. A SoundFont supplies instrument sounds
 for richer playback; use **Download SoundFonts...** to add one. SoundFont
@@ -181,8 +186,10 @@ not suppress this agreement dialog.
 The dialog pairs Yamaha Smart PianoSoft floppies supplied for use
 with commercial audio CDs. It requires
 `PSONG.MNG`, its MIDI files, and the two Yamaha synchronization fingerprints
-inside each MIDI. An ordinary PianoSoft solo disk or a MIDI folder with a
-generated catalog does not qualify.
+inside each MIDI. Each song must play at least one note and release every
+active note before it ends. A file containing only controller messages
+cannot supply a piano performance. An ordinary PianoSoft solo disk or a MIDI
+folder with a generated catalog does not qualify.
 
 Set **Preparing for...** before opening the utility. The output is selected
 from the current target each time, and can be changed for this album:
@@ -223,8 +230,11 @@ shown in the dialog.
 3. For an existing music file, choose **Scan floppy**, select its MIDI row, and
    choose **Pair audio...** (or double-click the row). Pair every song and select
    **Use paired WAV/MP3 files** to work without a CD. WAV input must be stereo,
-   16-bit, 44.1-kHz PCM. MP3 input must contain stereo, 44.1-kHz audio; LAME
+   16-bit, 44.1-kHz PCM. MP3 input must contain stereo, 44.1-kHz audio. LAME
    decodes it before synchronization, preserving encoder-delay and padding handling.
+   When a Xing or Info header lists a byte or frame count, APS checks the MP3
+   size or decoded duration against it. If the file is truncated or the decoded
+   audio is substantially shorter than expected, supply a complete copy and retry.
    The original MP3 and the decoded PCM used for matching are retained separately
    and recorded with checksums in the manifest.
    The start button identifies the selected export format when using paired files.
@@ -324,14 +334,22 @@ every loaded song. Neither the CD reference nor catalog order proves a match.
 Both beginning and ending fingerprints must match unambiguously. They establish the start offset and playback
 speed correction; the source MIDI's complete tempo map is retained. Incorrect,
 silent, ambiguous, or unsupported references stop the operation. All pairings
-are verified before encoding begins. Failed checks and interrupted runs without
-completed audio leave no output folder. If cancellation or a read error leaves
-useful progress, the dialog asks whether to **Save incomplete progress** or
-**Discard** it, including when closing the window. Saving keeps the files and an
-explicitly incomplete report; discarding removes only that run's output folder.
+are verified before encoding begins.
+
+If preparation stops before the first audio file finishes, APS removes only
+its own unchanged files and empty folders. It keeps and reports unexpected
+or modified files. If cancellation or a read error leaves completed audio,
+the dialog asks whether to **Save incomplete progress** or **Discard** it,
+including when closing the window. Saving keeps the files and an incomplete
+report. Discarding removes that run's entire output folder.
 The scanned MIDI stays available for retries while the dialog remains open.
-Partial encoded WAVs or MIDI/MP3 pairs are not published as completed songs.
-Saved WAVs can be paired on a retry; recovery locations are reported if needed.
+Saved WAVs can be paired on a retry.
+
+Before publishing Yamaha catalogs, APS rechecks both files in every MIDI/MP3
+pair against their recorded checksums. It verifies all playback files again
+before marking the album complete, including encoded WAVs for that output
+format. If any file is missing or has changed, preparation fails and the
+report identifies the affected file.
 
 Paired export requires the packaged or installed LAME encoder and uses tagged
 192 kbps MP3. LAME delay/padding metadata is retained. APS does not add a guessed

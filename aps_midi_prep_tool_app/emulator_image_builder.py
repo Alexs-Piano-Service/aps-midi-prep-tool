@@ -16,6 +16,7 @@ import uuid
 from dataclasses import dataclass, replace
 
 from .dos83_renamer import build_dos83_filename
+from .helpers.file_backup import BACKUP_DIRECTORY_MARKER
 from .helpers.file_batch import FileBatchWriteError, publish_file_batch, _checked_file_hash
 from .helpers.portable_filename import is_windows_device_name
 from .conversion_review import build_conversion_report
@@ -183,7 +184,7 @@ def _display_relative_path(path, start):
     return os.path.relpath(path, start).replace("\\", "/")
 
 
-def discover_song_files(source_directory, *, include_subfolders=True):
+def discover_song_files(source_directory, *, include_subfolders=True, include_backups=False):
     """Identify songs with normal extensions or no extension, checking content."""
     source_directory = os.path.abspath(os.fspath(source_directory))
     if not os.path.isdir(source_directory):
@@ -195,7 +196,7 @@ def discover_song_files(source_directory, *, include_subfolders=True):
         filename = os.path.basename(path)
         if filename.startswith(".") or filename.endswith("~"):
             return
-        if os.path.splitext(filename)[1].lower() not in {"", ".mid", ".midi", ".fil", ".mda"}:
+        if os.path.splitext(filename)[1].lower() not in {"", ".mid", ".midi", ".fil", ".esq", ".mda"}:
             return
         if filename.upper() in {
             PIANODIR_FILENAME,
@@ -220,6 +221,10 @@ def discover_song_files(source_directory, *, include_subfolders=True):
             def walk_error(error):
                 raise error
             for root, directory_names, filenames in os.walk(source_directory, onerror=walk_error):
+                # Choosing a backup folder directly is an explicit selection.
+                if not include_backups and root != source_directory and BACKUP_DIRECTORY_MARKER in filenames:
+                    directory_names.clear()
+                    continue
                 directory_names[:] = [name for name in directory_names if not name.startswith(".")]
                 directory_names.sort(key=_natural_sort_key)
                 for filename in filenames:
@@ -240,13 +245,14 @@ def discover_song_files(source_directory, *, include_subfolders=True):
     )
 
 
-def discover_midi_files(source_directory, *, include_subfolders=True):
+def discover_midi_files(source_directory, *, include_subfolders=True, include_backups=False):
     """Return only MIDI files; retained for API compatibility."""
     return [
         path
         for path in discover_song_files(
             source_directory,
             include_subfolders=include_subfolders,
+            include_backups=include_backups,
         )
         if is_midi_file(path)
     ]
@@ -331,12 +337,13 @@ def _read_index_rows(index_path):
     return []
 
 
-def _set_unique_title(mapping, key, title):
+def _set_unique(mapping, key, value):
+    """Keep a match only when all candidates agree."""
     if not key:
         return
     if key not in mapping:
-        mapping[key] = title
-    elif mapping[key] != title:
+        mapping[key] = value
+    elif mapping[key] != value:
         mapping[key] = None
 
 
@@ -377,6 +384,14 @@ def _load_index_title_overrides(
         )
     )
     rows = _read_index_rows(index_candidates[0])
+    by_path = {}
+    by_name = {}
+    for path in song_paths:
+        _raise_if_cancelled(cancel_callback)
+        _set_unique(by_path, _normalize_index_path(os.path.relpath(path, source_directory)), path)
+        _set_unique(by_path, _normalize_index_path(os.path.abspath(path)), path)
+        _set_unique(by_name, os.path.basename(path).casefold(), path)
+
     exact_titles = {}
     basename_titles = {}
     hash_titles = {}
@@ -391,96 +406,87 @@ def _load_index_title_overrides(
         if not title.strip():
             continue
 
-        references = []
+        # A row describes one song. Once a qualified path resolves, neither
+        # that row's bare filename nor its hash can name another recording.
         output_file = row.get("output_file", "").strip()
         output_folder = row.get("output_folder", "").strip()
-        if output_file:
-            references.append(output_file)
-            if output_folder and _normalize_index_path(output_folder):
-                references.append(posixpath.join(output_folder, output_file))
-        for column in ("source_path", "path", "filename", "file"):
-            if row.get(column, "").strip():
-                references.append(row[column])
+        references = [posixpath.join(output_folder, output_file) if output_file else ""]
+        references.extend(row.get(column, "") for column in ("source_path", "path", "filename", "file"))
+        qualified = [_normalize_index_path(ref) for ref in references if "/" in ref or "\\" in ref]
+        match = next((by_path[key] for key in qualified if key in by_path), None)
+        if match is not None:
+            _set_unique(exact_titles, match, title)
+            continue
 
-        for reference in references:
-            key = _normalize_index_path(reference)
-            _set_unique_title(exact_titles, key, title)
-            _set_unique_title(
-                basename_titles,
-                posixpath.basename(key),
-                title,
-            )
+        # An explicit folder can be outside the current scan (for example
+        # with recursion disabled). Do not redirect it to a local namesake.
+        names = {_normalize_index_path(ref) for ref in references if "/" not in ref and "\\" not in ref}
+        names.difference_update(posixpath.basename(key) for key in qualified)
+        candidates = {by_name[name] for name in names if by_name.get(name)}
+        if len(candidates) == 1:
+            _set_unique(basename_titles, candidates.pop(), title)
+            continue
 
         sha256 = row.get("sha256", "").strip().casefold()
         if re.fullmatch(r"[0-9a-f]{64}", sha256):
-            _set_unique_title(hash_titles, sha256, title)
+            _set_unique(hash_titles, sha256, title)
 
-    basename_counts = {}
+    named_titles = {**basename_titles, **exact_titles}
+    overrides = {path: title for path, title in named_titles.items() if title}
+    if not hash_titles or len(named_titles) == len(song_paths):
+        return overrides
+    hash_matches = {}
     for song_path in song_paths:
-        basename = os.path.basename(song_path).casefold()
-        basename_counts[basename] = basename_counts.get(basename, 0) + 1
-
-    overrides = {}
-    unmatched = []
-    for song_path in song_paths:
-        _raise_if_cancelled(cancel_callback)
-        relative_key = _normalize_index_path(
-            os.path.relpath(song_path, source_directory)
-        )
-        absolute_key = _normalize_index_path(os.path.abspath(song_path))
-        title = exact_titles.get(relative_key)
-        if title is None:
-            title = exact_titles.get(absolute_key)
-        if title is None:
-            basename = os.path.basename(song_path).casefold()
-            if basename_counts.get(basename) == 1:
-                title = basename_titles.get(basename)
-        if title:
-            overrides[song_path] = title
-        elif hash_titles:
-            unmatched.append(song_path)
-
-    for song_path in unmatched:
         _raise_if_cancelled(cancel_callback)
         try:
-            title = hash_titles.get(
-                _sha256_file(song_path, cancel_callback=cancel_callback)
-            )
+            digest = _sha256_file(song_path, cancel_callback=cancel_callback)
         except OSError:
             continue
-        if title:
-            overrides[song_path] = title
+        if hash_titles.get(digest):
+            _set_unique(hash_matches, digest, song_path)
+    for digest, path in hash_matches.items():
+        if path is not None and path not in named_titles:
+            overrides[path] = hash_titles[digest]
     return overrides
 
 
 def _catalog_song_matches(catalog_songs, song_paths, *, cancel_callback=None, match_identical_files=True):
     """Match local originals and extraction-generated names without guessing."""
-    songs_by_stem = {}
-    songs_by_name = {}
+    if not catalog_songs:
+        return {}
+    songs_by_name, songs_by_alias, songs_by_stem = {}, {}, {}
     for song in catalog_songs:
-        for filename in (
-            song.filename,
+        _set_unique(songs_by_name, song.filename.casefold(), song)
+        aliases = (
             build_long_midi_filename(song.track_number, song.title, song.filename),
             # Earlier extraction could not read the catalog and fell back to
             # the original stem, for example 01.MID -> 01 - 01.mid.
             build_long_midi_filename(
                 song.track_number, os.path.splitext(song.filename)[0], song.filename,
             ),
-        ):
-            _set_unique_title(songs_by_name, filename.casefold(), song)
-            _set_unique_title(
-                songs_by_stem,
-                os.path.splitext(filename)[0].casefold(),
-                song,
-            )
+        )
+        for alias in aliases:
+            _set_unique(songs_by_alias, alias.casefold(), song)
+        for filename in (song.filename, *aliases):
+            _set_unique(songs_by_stem, os.path.splitext(filename)[0].casefold(), song)
+
+    # Reserve exact names before considering extraction aliases or stems.
+    # Both the catalog song and the source path must be unique at each step.
     matches = {}
-    for path in song_paths:
-        _raise_if_cancelled(cancel_callback)
-        filename = os.path.basename(path).casefold()
-        stem = os.path.splitext(filename)[0]
-        song = songs_by_name.get(filename) or songs_by_stem.get(stem)
-        if song is not None:
-            matches[path] = song
+    claimed = set()
+    remaining = {path: os.path.basename(path).casefold() for path in song_paths}
+    for lookup in (songs_by_name, songs_by_alias, songs_by_stem):
+        candidates = {}
+        for path, name in list(remaining.items()):
+            _raise_if_cancelled(cancel_callback)
+            key = os.path.splitext(name)[0] if lookup is songs_by_stem else name
+            if key in lookup:
+                del remaining[path]
+                song = lookup[key]
+                if song is not None and song not in claimed:
+                    _set_unique(candidates, song, path)
+        claimed.update(candidates)
+        matches.update({path: song for song, path in candidates.items() if path is not None})
     unmatched = [path for path in song_paths if path not in matches]
     if match_identical_files and matches and unmatched:
         # Manually renamed copies can still be identified by exact contents.
@@ -492,7 +498,7 @@ def _catalog_song_matches(catalog_songs, song_paths, *, cancel_callback=None, ma
                 digest = _sha256_file(path, cancel_callback=cancel_callback)
             except OSError:
                 continue
-            _set_unique_title(songs_by_hash, digest, song)
+            _set_unique(songs_by_hash, digest, song)
         for path in unmatched:
             try:
                 digest = _sha256_file(path, cancel_callback=cancel_callback)
@@ -843,6 +849,8 @@ def _verify_raw_image(
         if not entry.directory
     }
     expected_names = {song.image_path.upper() for song in songs}
+    if len(expected_names) != len(songs):
+        raise FloppyImageError("Generated image verification failed: duplicate song filenames.")
     expected_names.update(name.upper() for name in expected_catalogs)
     if include_pianodir:
         expected_names.add(PIANODIR_FILENAME)
@@ -1439,6 +1447,8 @@ def build_emulator_disk_images(
     generate_yamaha_catalogs=False,
     preserve_yamaha_catalogs=False,
     include_subfolders=True,
+    include_backups=False,
+    expected_song_count=None,
     disk_layout="fill",
     shuffle=False,
     include_song_lists=False,
@@ -1458,6 +1468,8 @@ def build_emulator_disk_images(
     songs. Oversized folders continue on additional disks without mixing
     albums. Folder layout always scans nested folders; ``include_subfolders``
     controls discovery only for the automatic-fill layout.
+    ``include_backups`` also scans marked APS backup subfolders.
+    ``expected_song_count`` verifies the prepared selection before review.
     MIDI images carry available folder-local MNG catalogs, adapted to each
     image's songs, while E-SEQ images use PIANODIR.FIL.
     ``require_midi_type0`` converts MIDI output before preview and packing,
@@ -1503,7 +1515,12 @@ def build_emulator_disk_images(
     song_paths = discover_song_files(
         source_directory,
         include_subfolders=disk_layout == "folders" or include_subfolders,
+        include_backups=include_backups,
     )
+    if expected_song_count is not None and len(song_paths) != expected_song_count:
+        raise FloppyImageError(
+            f"Selected {expected_song_count} songs for image export, but found {len(song_paths)} staged songs."
+        )
     if not song_paths:
         raise FloppyImageError(
             "The selected folder does not contain any MIDI or Yamaha E-SEQ song files."
@@ -1545,15 +1562,20 @@ def build_emulator_disk_images(
             title_sources.update({path: "INDEX.csv" for path in index_titles})
     shuffle = bool(shuffle)
     include_song_lists = bool(include_song_lists)
-    if disk_layout == "folders":
-        # Discovery already supplies natural folder/song order. Keep each
-        # containing directory together, even when shuffling its songs.
-        for folder_songs in folders.values():
+    if shuffle and disk_layout == "fill":
+        random.shuffle(song_paths)
+    else:
+        for folder, folder_songs in folders.items():
             if shuffle:
                 random.shuffle(folder_songs)
+            elif folder_metadata[folder].pianodir_source:
+                # Keep unlisted files in natural order after the catalog tracks.
+                track_numbers = {
+                    path: song.track_number for path in folder_songs
+                    if (song := catalog_songs.get(path)) is not None and song.pianodir_title_bytes is not None
+                }
+                folder_songs.sort(key=lambda path: track_numbers.get(path, float("inf")))
         song_paths = [path for paths in folders.values() for path in paths]
-    elif shuffle:
-        random.shuffle(song_paths)
 
     image_prefix = sanitize_image_prefix(prefix if prefix is not None else set_name)
     album_title = str(album_title or "").strip()
@@ -1629,6 +1651,14 @@ def build_emulator_disk_images(
                 cancel_callback=cancel_callback,
                 language_code=language_code,
             )
+            # Each raw disk has passed payload verification. Check the set as
+            # a whole, including any deliberate exclusions from the preview.
+            packed_paths = [song.source_path for _raw, songs in raw_images for song in songs]
+            if packed_paths != song_paths:
+                raise FloppyImageError(
+                    f"Generated image verification failed: expected {len(song_paths)} songs in the "
+                    f"selected order, but the packed selection differs ({len(packed_paths)} songs)."
+                )
             if review_callback is None:
                 break
             preview_paths = _output_paths(

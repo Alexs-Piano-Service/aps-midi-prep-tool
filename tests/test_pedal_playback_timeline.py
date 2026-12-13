@@ -65,6 +65,31 @@ def _pedals(data):
     ]
 
 
+@pytest.mark.parametrize("division", [12, 480])
+def test_initial_softened_press_is_monotone_from_tick_zero(division):
+    source = _midi([(0, b"\xB0\x40\x7F"), (480, b"\xB0\x40\x00")], division=division)
+    result, changed = apply_pedal_compatibility_to_midi_bytes(source, soften_sustain_pedal=True)
+    assert changed
+    assert _threshold_changes(result) == _threshold_changes(source)
+    attack = [raw[2] for tick, _, raw in _pedals(result) if tick < 240]
+    assert attack == sorted(attack)
+    assert attack[-1] == 127
+
+
+@pytest.mark.parametrize("tick", [0, 480])
+@pytest.mark.parametrize("split", [False, True])
+def test_immediate_repedal_has_one_release_then_one_press(tick, split):
+    press = b"\xB0\x40\x7F"
+    release = b"\xB0\x40\x00"
+    events = [(0, press), (tick, release), (tick, press), (960, release)]
+    source = _midi(events[:2], events[2:]) if split else _midi(events)
+    result, changed = apply_pedal_compatibility_to_midi_bytes(source, soften_sustain_pedal=True)
+    assert changed
+    assert _threshold_changes(result) == _threshold_changes(source)
+    values = [raw[2] for at, _, raw in _pedals(result) if at == tick]
+    assert values == [64, 63, 64]
+
+
 def test_softening_preserves_release_from_another_track_on_shared_destination():
     source = _midi(
         [(0, b"\xB0\x40\x00"), (480, b"\xB0\x40\x7F")],
@@ -217,3 +242,68 @@ def test_cleanup_generates_independent_final_releases_after_multiple_port_switch
         (0, 1, 0): [(500, True), (1800, False)],
         (0, 2, 0): [(480, True), (1800, False)],
     }
+
+
+@pytest.mark.parametrize("separate_track", [False, True])
+@pytest.mark.parametrize("press_tick", [96, 100])
+def test_softening_respects_unfinished_sysex_and_continuation_order(separate_track, press_tick):
+    from aps_midi_prep_tool_app.eseq_converter import convert_midi_bytes_to_eseq_bytes
+
+    packets = [(60, b"\xF0\x02\x43\x12"), (74, b"\xF7\x01\x34"), (96, b"\xF7\x02\x56\xF7")]
+    pedals = [(press_tick, b"\xB0\x40\x7F"), (480, b"\xB0\x40\x00")]
+    source = _midi(packets, pedals) if separate_track else _midi(packets + pedals, format_type=0)
+    convert_midi_bytes_to_eseq_bytes(source)
+    result, changed = apply_pedal_compatibility_to_midi_bytes(source, soften_sustain_pedal=True)
+    assert changed
+    convert_midi_bytes_to_eseq_bytes(result)
+    wire = [(event[0], event[-1]) for event, _ in _routed_events(result)[1] if event[-1][0] != 0xFF]
+    first = wire.index(packets[0])
+    assert wire[first:first + len(packets)] == packets
+    assert (press_tick, b"\xB0\x40\x40") in wire
+    assert _threshold_changes(result) == _threshold_changes(source)
+
+
+@pytest.mark.parametrize("format_type,port", [(1, 1), (2, 0)])
+def test_unfinished_sysex_on_independent_destination_does_not_prevent_ramps(format_type, port):
+    source = _midi(
+        [(0, b"\xff\x21\x01" + bytes([port])), (60, b"\xF0\x02\x43\x12"), (96, b"\xF7\x01\xF7")],
+        [(100, b"\xB0\x40\x7F"), (480, b"\xB0\x40\x00")],
+        format_type=format_type,
+    )
+    result, changed = apply_pedal_compatibility_to_midi_bytes(source, soften_sustain_pedal=True)
+    assert changed
+    assert any(60 < tick < 96 for tick, _, _ in _pedals(result))
+
+
+@pytest.mark.parametrize("payload", [
+    b"\x7E\x7F\x09\x01\xF7", b"\x7E\x10\x09\x03\xF7",
+    b"\x41\x10\x42\x12\x40\x00\x7F\x00\x41\xF7", b"\x43\x12\x4C\x00\x00\x7E\x00\xF7",
+])
+@pytest.mark.parametrize("soften", [False, True])
+def test_pedal_transforms_recognize_split_resets_at_completion_on_the_correct_port(payload, soften):
+    press, release = b"\xB0\x40\x7F", b"\xB0\x40\x00"
+    packets = [
+        (200, b"\xF0\x02" + payload[:2]),
+        (250, b"\xFF\x01\x01A"),
+        (300, b"\xF7" + bytes([len(payload) - 3]) + payload[2:-1]),
+        (400, b"\xF7\x01\xF7"),
+    ]
+    source = _midi(packets, [(0, press), (400, press), (480, press), (720, release)],
+                   [(0, b"\xFF\x21\x01\x01"), (0, press), (400, press), (720, release)])
+    result, changed = apply_pedal_compatibility_to_midi_bytes(
+        source, pedal_cleanup=not soften, soften_sustain_pedal=soften,
+    )
+    assert changed
+    assert [(event[0], event[-1]) for event, _ in _routed_events(result)[1] if event[1] == 0] == packets
+    threshold = 64 if soften else 127
+    # The ramp at tick 720 also passes 64 on the way down.
+    assert [(tick, port) for tick, port, raw in _pedals(result) if tick < 720 and raw[2] == threshold] == [
+        (0, 0), (0, 1), (400, 0),
+    ]
+
+
+def test_softening_never_appends_ramp_samples_after_an_unterminated_packet():
+    source = _midi([(120, b"\xB0\x40\x7F"), (480, b"\xB0\x40\x00"), (490, b"\xF0\x02\x43\x12")])
+    result, changed = apply_pedal_compatibility_to_midi_bytes(source, soften_sustain_pedal=True)
+    assert changed
+    assert _routed_events(result)[1][-1][0][-1] == b"\xF0\x02\x43\x12"

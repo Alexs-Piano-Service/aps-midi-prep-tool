@@ -1,5 +1,6 @@
 import os
 import uuid
+from bisect import bisect_right
 from .midi_timing import MidiTimeMap as _MidiTimeMap
 from collections import Counter, defaultdict
 from dataclasses import dataclass
@@ -74,13 +75,14 @@ def _parse_midi_chunks(midi_bytes):
     return header.header_end, header.format_type, header.track_count, chunks
 
 
-def _parse_track_events(track_data, *, reject_trailing_data=False):
+def _parse_track_events(track_data, *, reject_trailing_data=False, require_end_of_track=False):
     pos = 0
     end = len(track_data)
     abs_tick = 0
     running_status = None
     order = 0
     events = []
+    found_end_of_track = False
 
     while pos < end:
         delta, pos = _parse_vlq(track_data, pos, end)
@@ -119,6 +121,7 @@ def _parse_track_events(track_data, *, reject_trailing_data=False):
                     raise ValueError("End of Track meta event must have zero length.")
                 if reject_trailing_data and payload_end != end:
                     raise ValueError("Unexpected MIDI data after End of Track.")
+                found_end_of_track = True
                 # The declared track end is a boundary, even if its chunk
                 # contains trailing padding or another recoverable fragment.
                 # Preserve its delta while leaving later bytes out of music.
@@ -165,6 +168,8 @@ def _parse_track_events(track_data, *, reject_trailing_data=False):
         # packets; emitting them directly can become control opcodes in E-SEQ.
         raise ValueError(f"Unsupported system status byte: 0x{status:02X}")
 
+    if require_end_of_track and not found_end_of_track:
+        raise ValueError("Missing End of Track meta event.")
     return events, abs_tick
 
 
@@ -348,6 +353,10 @@ def _is_midi_system_reset(raw):
         if not payload.startswith(b"\xF0"):
             return False
         payload = payload[1:]
+    return _is_sysex_reset_payload(payload)
+
+
+def _is_sysex_reset_payload(payload):
     return (
         len(payload) == 5
         and payload[0] == 0x7E
@@ -366,6 +375,63 @@ def _is_midi_system_reset(raw):
         and (payload[1] & 0xF0) == 0x10
         and payload[2:] == b"\x4C\x00\x00\x7E\x00\xF7"
     )
+
+
+class SystemResetTracker:
+    """Recognize receiver resets across validated SMF SysEx packets."""
+
+    def __init__(self):
+        self._payload = None
+
+    @property
+    def pending(self):
+        return self._payload is not None
+
+    def observe(self, raw):
+        if raw[0] == 0xF0:
+            self._payload = b""
+        if not self.pending:
+            return _is_midi_system_reset(raw)
+        size, start = _parse_vlq(raw, 1, len(raw))
+        # The longest recognized reset has ten bytes. Keep at most eleven
+        # bytes of a bulk dump while waiting for its actual terminator.
+        self._payload += raw[start:start + min(size, 11 - len(self._payload))]
+        if not size or raw[-1] != 0xF7:
+            return False
+        payload, self._payload = self._payload, None
+        return _is_sysex_reset_payload(payload)
+
+
+def _events_with_midi_resets(events, *, sysex_intervals=None):
+    """Recognize resets at the last packet while retaining the original events.
+
+    F7 continues an unfinished F0 on its own track and port. Otherwise it
+    carries an independent escape. Collect unfinished SysEx intervals when
+    requested by the pedal softener.
+    """
+    pending = {}
+    for event, port in _events_with_midi_ports(events):
+        raw = event[-1]
+        track = event[1] if len(event) == 4 else 0
+        status = raw[0] if raw else None
+        if track in pending and (pending[track][0] != port or status not in (0xFF, 0xF7)):
+            del pending[track]
+        if status != 0xF0 and not (status == 0xF7 and track in pending):
+            yield event, port, _is_midi_system_reset(raw)
+            continue
+        if status == 0xF0:
+            first, tracker = event[:-1], SystemResetTracker()
+        else:
+            _port, first, tracker = pending.pop(track)
+        reset = tracker.observe(raw)
+        if tracker.pending:
+            pending[track] = (port, first, tracker)
+        elif status == 0xF7 and sysex_intervals is not None:
+            sysex_intervals.append((port, first, event[:-1]))
+        yield event, port, reset
+    if sysex_intervals is not None:
+        for port, first, _tracker in pending.values():
+            sysex_intervals.append((port, first, (float("inf"),)))
 
 
 def _expand_channel_note_terminations(events):
@@ -403,7 +469,7 @@ def _expand_channel_note_terminations(events):
             )
         return releases
 
-    for event, port in _events_with_midi_ports(events):
+    for event, port, system_reset in _events_with_midi_resets(events):
         active_notes = notes_by_port[port]
         active_pitches = pitches_by_port[port]
         deferred_releases = releases_by_port[port]
@@ -411,7 +477,7 @@ def _expand_channel_note_terminations(events):
         seen_notes = seen_notes_by_port[port]
         raw = event[-1]
         replacements = [raw]
-        if _is_midi_system_reset(raw):
+        if system_reset:
             active_notes.clear()
             active_pitches.clear()
             deferred_releases.clear()
@@ -514,14 +580,14 @@ def _expand_channel_controller_resets(events):
         # Both families' null selections disable parameter writes.
         return None if pair == (127, 127) else (family, *pair)
 
-    for sequence, (event, port) in enumerate(_events_with_midi_ports(events)):
+    for sequence, (event, port, system_reset) in enumerate(_events_with_midi_resets(events)):
         source_values = source_values_by_port[port]
         parameter_values = parameter_values_by_port[port]
         output_values = output_values_by_port[port]
         output_parameters = output_parameters_by_port[port]
         raw = event[-1]
         replacements = [raw]
-        if _is_midi_system_reset(raw):
+        if system_reset:
             source_values.clear()
             parameter_values.clear()
             output_values.clear()
@@ -669,7 +735,7 @@ def apply_pedal_controller_options_to_midi_events(
     last_values = {}
     last_events = {}
     track_ports = {}
-    for event, port in _events_with_midi_ports(adjusted):
+    for event, port, system_reset in _events_with_midi_resets(adjusted):
         track_ports[event[1] if tuple_size == 4 else 0] = port
         raw = event[-1]
         if len(raw) >= 3 and (raw[0] & 0xF0) == 0xB0 and raw[1] == 121:
@@ -681,7 +747,7 @@ def apply_pedal_controller_options_to_midi_events(
                 previous_values.pop(key, None)
                 last_values.pop(key, None)
                 last_events.pop(key, None)
-        elif _is_midi_system_reset(raw):
+        elif system_reset:
             for key in list(previous_values):
                 if key[0] == port:
                     previous_values.pop(key, None)
@@ -750,13 +816,15 @@ def add_virtual_piano_roll_pedal_notes_to_midi_events(events, *, end_tick=None):
     }
 
     output = []
+    # Several controller channels can feed one piano marker. Retain the
+    # original attack for end-of-song routing and the channels still down.
     active_targets = {}
     track_ports = {}
     sequence = 0
     last_tick = 0
     changed = False
 
-    for event, port in _events_with_midi_ports(source_events):
+    for event, port, system_reset in _events_with_midi_resets(source_events):
         track_ports[event[1] if tuple_size == 4 else 0] = port
         abs_tick = event[0]
         raw = event[-1]
@@ -769,17 +837,17 @@ def add_virtual_piano_roll_pedal_notes_to_midi_events(events, *, end_tick=None):
             if len(raw) >= 3 and (raw[0] & 0xF0) == 0xB0 and raw[1] == 121
             else None
         )
-        if reset_channel is not None or _is_midi_system_reset(raw):
-            for target, source_event in list(active_targets.items()):
+        if reset_channel is not None or system_reset:
+            for target, (_attack, sources) in list(active_targets.items()):
                 target_port, target_channel = target
-                if target_port != port or (
-                    reset_channel is not None
-                    and source_event[-1][0] & 0x0F != reset_channel
-                ):
+                if target_port != port:
                     continue
-                # Match the original controller's channel even when its
-                # marker was routed to the piano channel. Emit the release
-                # on the reset's track, which still addresses this port.
+                if reset_channel is not None:
+                    sources.discard(reset_channel)
+                    if sources:
+                        continue
+                # A system reset clears every source on the port. Emit the
+                # release on the reset's track, which still addresses it.
                 output.append(_make_synthetic_event_like(
                     event, abs_tick, sequence,
                     bytes([0x80 | target_channel, VIRTUAL_PIANO_ROLL_SUSTAIN_NOTE,
@@ -801,8 +869,9 @@ def add_virtual_piano_roll_pedal_notes_to_midi_events(events, *, end_tick=None):
 
         if raw[2] > 0:
             if target in active_targets:
+                active_targets[target][1].add(source_channel)
                 continue
-            active_targets[target] = event
+            active_targets[target] = (event, {source_channel})
             output.append(
                 _make_synthetic_event_like(
                     event,
@@ -818,6 +887,10 @@ def add_virtual_piano_roll_pedal_notes_to_midi_events(events, *, end_tick=None):
             sequence += 1
             changed = True
         elif target in active_targets:
+            _attack, sources = active_targets[target]
+            sources.discard(source_channel)
+            if sources:
+                continue
             active_targets.pop(target)
             output.append(
                 _make_synthetic_event_like(
@@ -837,7 +910,7 @@ def add_virtual_piano_roll_pedal_notes_to_midi_events(events, *, end_tick=None):
             changed = True
 
     close_tick = max(last_tick, int(end_tick or 0))
-    for (port, target_channel), source_event in sorted(active_targets.items()):
+    for (port, target_channel), (source_event, _sources) in sorted(active_targets.items()):
         track = source_event[1] if tuple_size == 4 else 0
         if track_ports[track] != port:
             # At end of song, restore the attack's destination before closing
@@ -978,22 +1051,37 @@ def _classify_pedal_stream(events, timeline):
 
 def _pedal_softening_streams(track_event_groups, time_maps, format_type):
     # Type 0/1 tracks share receiver state. Type 2 tracks are independent songs.
-    routed = list(_events_with_midi_ports(_merge_track_event_groups(track_event_groups)))
+    intervals = []
+    routed = list(_events_with_midi_resets(
+        _merge_track_event_groups(track_event_groups), sysex_intervals=intervals,
+    ))
+    # A new message must neither interrupt another track on the same port
+    # nor require a port switch inside a split packet on its own track.
+    track_bounds = defaultdict(lambda: ([], []))
+    port_bounds = defaultdict(lambda: ([], []))
+    for port, start, end in intervals:
+        sequence = start[1] if format_type == 2 else 0
+        for starts, ends in (track_bounds[start[1]], port_bounds[(sequence, port)]):
+            starts.append(start)
+            ends.append(end)
+    for starts, _ends in port_bounds.values():
+        starts.sort()  # Different tracks may finish in a different order.
+
     events_by_destination = defaultdict(list)
-    for event, port in routed:
+    for event, port, _reset in routed:
         if _is_sustain_controller(event[-1]):
             sequence = event[1] if format_type == 2 else 0
             events_by_destination[(sequence, port, event[-1][0] & 0x0F)].append(event)
 
     timelines = {key: list(events) for key, events in events_by_destination.items()}
-    for event, port in routed:
+    for event, port, system_reset in routed:
         raw = event[-1]
         sequence = event[1] if format_type == 2 else 0
         if len(raw) >= 3 and raw[0] & 0xF0 == 0xB0 and raw[1] == 121:
             key = (sequence, port, raw[0] & 0x0F)
             if key in timelines:
                 timelines[key].append(event)
-        elif _is_midi_system_reset(raw):
+        elif system_reset:
             for key in timelines:
                 if key[:2] == (sequence, port):
                     timelines[key].append(event)
@@ -1010,6 +1098,8 @@ def _pedal_softening_streams(track_event_groups, time_maps, format_type):
             "unique_values": unique_values,
             "transitions": transitions,
             "time_map": time_maps[events[0][1]],
+            "port_sysex": port_bounds[key[:2]],
+            "track_sysex": track_bounds,
         })
     return streams
 
@@ -1094,7 +1184,11 @@ def _make_pedal_ramp_half(
     include_start=True,
 ):
     points = []
-    duration = max(0.0, end_ms - start_ms)
+    # At tick zero or between simultaneous edges, the threshold event
+    # already represents the transition. There is no room for a ramp.
+    if end_ms <= start_ms:
+        return []
+    duration = end_ms - start_ms
     steps = max(1, int(ceil(duration / step_ms)))
     first_index = 0 if include_start else 1
     for index in range(first_index, steps + 1):
@@ -1235,6 +1329,7 @@ def _soften_pedal_stream_events(stream, *, down_ms, release_ms, step_ms):
             last_tick, _last_order, last_raw, last_ms = before_threshold[-1]
             before_threshold[-1] = (last_tick, anchor_order - 0.001, last_raw, last_ms)
         track_index = transition["event"][1]
+        bounds = (stream["port_sysex"], stream["track_sysex"][track_index])
         for tick, order, raw, point_ms in [*before_threshold, threshold_event, *after_threshold]:
             key = (tick, track_index, order)
             # Rounding and cross-track ordering must not move a ramp sample
@@ -1242,6 +1337,12 @@ def _soften_pedal_stream_events(stream, *, down_ms, release_ms, step_ms):
             if index > 0 and key <= transitions[index - 1]["event"][:-1]:
                 continue
             if index < len(transitions) - 1 and key >= transitions[index + 1]["event"][:-1]:
+                continue
+            # Preserve the original threshold. For interpolated points, use
+            # serialization order even at the exact tick of an F0 or F7.
+            if key != transition["event"][:-1] and any(
+                bisect_right(starts, key) > bisect_right(ends, key) for starts, ends in bounds
+            ):
                 continue
             generated.append((tick, track_index, order, raw, point_ms))
 
@@ -1541,36 +1642,34 @@ def _disklavier_normalized_event_dedupe_key(abs_tick, raw):
 def _normalize_disklavier_merged_events(merged_events):
     normalized = []
     changed = False
-    first_channel1_note_tick = None
     first_notes_by_port = {}
-    legacy_pedal_channel_has_notes = False
-    channel1_has_pedal_controller = False
+    legacy_note_ports = set()
+    channel1_pedal_ports = set()
 
     for event, port in _events_with_midi_ports(merged_events):
-        abs_tick, track_index, order, raw = event
+        raw = event[-1]
         if _is_channel1_note_on(raw):
             first_notes_by_port.setdefault(port, event[:-1])
-            if first_channel1_note_tick is None or abs_tick < first_channel1_note_tick:
-                first_channel1_note_tick = abs_tick
         if is_disklavier_channel_note_event(raw, DISKLAVIER_LEGACY_PEDAL_CHANNEL):
-            legacy_pedal_channel_has_notes = True
+            legacy_note_ports.add(port)
         if _is_pedal_controller(raw, DISKLAVIER_PIANO_CHANNEL):
-            channel1_has_pedal_controller = True
+            channel1_pedal_ports.add(port)
 
-    should_remap_legacy_pedal = (
-        first_channel1_note_tick is not None
-        and not legacy_pedal_channel_has_notes
-        and not channel1_has_pedal_controller
+    # Tracks routed to the same port share a performance; other destinations
+    # must neither enable nor suppress its legacy pedal repair.
+    legacy_pedal_ports = (
+        set(first_notes_by_port) - legacy_note_ports - channel1_pedal_ports
     )
     routed_pedal_values = {}
-    for event, port in _events_with_midi_ports(merged_events):
+    for event, port, system_reset in _events_with_midi_resets(merged_events):
         abs_tick, track_index, order, raw = event
+        should_remap_legacy_pedal = port in legacy_pedal_ports
         if should_remap_legacy_pedal:
             normalized_raw, event_changed = normalize_disklavier_raw_midi_event(raw)
             changed = changed or event_changed
             if event_changed:
                 routed_pedal_values.setdefault(port, {})[raw[1]] = raw[2]
-            elif _is_midi_system_reset(raw):
+            elif system_reset:
                 routed_pedal_values.pop(port, None)
         else:
             normalized_raw = raw
@@ -1670,6 +1769,61 @@ def _remap_merged_events_to_piano_channel0(merged_events):
     return remapped, changed
 
 
+def _validate_type0_sysex_packets(events):
+    """Keep split SysEx on one source track and port in serialization order.
+
+    Unlike E-SEQ, SMF can retain arbitrary standalone F7 escape packets and
+    non-transmitted metadata (including tempo/meter) between SysEx packets.
+    Only an unfinished F0 gives a subsequent F7 its continuation meaning.
+    """
+    pending = None
+    for event, port in _events_with_midi_ports(events):
+        tick, track_index, _order, raw = event
+        status = raw[0]
+        if pending is not None:
+            source_track, source_port, start_tick = pending
+            reason = None
+            if status == 0xFF:
+                # Explicit declarations are serialized even when their source
+                # track has no transmitted event at this tick.
+                explicit_port = _midi_port_number(raw)
+                if explicit_port is not None and explicit_port != source_port:
+                    reason = "a MIDI port change interrupts the unfinished message"
+            elif status != 0xF7:
+                reason = "an intervening MIDI event interrupts the unfinished message"
+            elif track_index != source_track:
+                reason = "an F7 packet from another track would become its continuation"
+            elif port != source_port:
+                # The writer would insert a port declaration before this F7.
+                reason = "the continuation uses a different MIDI port"
+            if reason is not None:
+                raise ValueError(
+                    "Cannot preserve SysEx packet boundaries in Type 0: "
+                    f"{reason} (track {track_index + 1}, tick {tick}; "
+                    f"SysEx started in track {source_track + 1}, "
+                    f"port {source_port}, tick {start_tick})."
+                )
+
+        if status not in (0xF0, 0xF7):
+            continue
+        if status == 0xF7 and pending is None:
+            # Standalone escapes are opaque wire bytes, not unfinished F0s.
+            continue
+        length, payload_start = _parse_vlq(raw, 1, len(raw))
+        if length and raw[payload_start + length - 1] == 0xF7:
+            pending = None
+        elif pending is None:
+            pending = (track_index, port, tick)
+
+    if pending is not None:
+        source_track, source_port, start_tick = pending
+        raise ValueError(
+            "Cannot preserve SysEx packet boundaries in Type 0: "
+            f"the message in track {source_track + 1}, port {source_port}, "
+            f"tick {start_tick} is missing its terminating F7."
+        )
+
+
 def _convert_midi_bytes_to_type0(
     midi_bytes,
     *,
@@ -1698,8 +1852,10 @@ def _convert_midi_bytes_to_type0(
         events, end_tick = _parse_track_events(track_data)
         if end_tick > max_end_tick:
             max_end_tick = end_tick
-        for abs_tick, order, raw in events:
-            merged_events.append((abs_tick, track_index, order, raw))
+        track_events = [(abs_tick, track_index, order, raw)
+                        for abs_tick, order, raw in events]
+        _validate_type0_sysex_packets(track_events)
+        merged_events.extend(track_events)
 
     merged_events.sort(key=lambda item: (item[0], item[1], item[2]))
     changed = format_type != 0
@@ -1722,6 +1878,10 @@ def _convert_midi_bytes_to_type0(
 
     if not changed:
         return midi_bytes, False
+
+    # Check after remapping/normalization too: generated channel messages and
+    # routing declarations must not interrupt a previously valid packet run.
+    _validate_type0_sysex_packets(merged_events)
 
     merged_track = bytearray()
     prev_tick = 0

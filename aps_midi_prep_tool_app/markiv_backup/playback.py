@@ -24,7 +24,7 @@ import mido
 from .library import BackupPlan, CancelledError, PlannedFile, check_cancel
 from .progress import ProgressContext
 from ..disklavier_audio import is_pianosmart_message
-from ..midi_playback_validation import validate_playback_smf
+from ..midi_playback_validation import require_complete_performance, validate_playback_smf
 from ..midi_routing import require_single_playback_port
 from ..smart_pianosoft_sync import FingerprintMismatch, parse_sps_midi, synchronize
 
@@ -68,6 +68,15 @@ def _original(item):
     return getattr(item, 'original_source', '') or item.source
 
 
+def _declared_companion(path, add_file):
+    if isinstance(add_file, str) and add_file:
+        relative = PurePosixPath(add_file.replace('\\', '/'))
+        if (not relative.is_absolute() and '..' not in relative.parts
+                and relative.suffix.lower() in {'.wav', '.mp3'}):
+            return str(path.parent / relative)
+    return None
+
+
 def _source_path(value):
     """Normalize only local songs-tree references, never removable-media paths."""
     if not isinstance(value, str) or not value:
@@ -82,17 +91,16 @@ def _source_path(value):
     return path.as_posix()
 
 
-def _midi_payload(path):
+def _midi_payload(path, cancel):
     data = Path(path).read_bytes()
     if not data.startswith(b'MThd'):
         from ..eseq_converter import convert_eseq_bytes_to_midi_bytes
         data = convert_eseq_bytes_to_midi_bytes(data, filename=Path(path).name)
-    return data
+    return validate_playback_smf(data, check_cancel=lambda: check_cancel(cancel))
 
 
 def _read_midi(path, cancel=None):
-    data = _midi_payload(path)
-    validate_playback_smf(data, check_cancel=lambda: check_cancel(cancel))
+    data = _midi_payload(path, cancel)
     midi = mido.MidiFile(file=io.BytesIO(data))
     if midi.type not in (0, 1) or midi.ticks_per_beat <= 0:
         raise ValueError('Paired playback requires a type 0 or 1 MIDI with beat-based timing.')
@@ -111,15 +119,13 @@ def _read_midi(path, cancel=None):
             if is_pianosmart_message(wire) and wire[3] == 0x7B:
                 has_sync = True
             events.append((elapsed, wire))
-    if not events:
-        raise ValueError('The MIDI contains no musical events.')
+    require_complete_performance((wire for _, wire in events), check_cancel=lambda: check_cancel(cancel))
     return data, tuple(events), has_sync
 
 
 def _inspect_sync(path, cancel):
     """Inspect headers without merging every track during association planning."""
-    data = _midi_payload(path)
-    validate_playback_smf(data, check_cancel=lambda: check_cancel(cancel))
+    data = _midi_payload(path, cancel)
     midi = mido.MidiFile(file=io.BytesIO(data))
     if midi.type not in (0, 1) or midi.ticks_per_beat <= 0:
         raise ValueError('Paired playback requires a type 0 or 1 MIDI with beat-based timing.')
@@ -193,7 +199,8 @@ def resolve_playback_pairs(plan: BackupPlan, cancel=None, *, source_paths=None,
              and PurePosixPath(_original(item)).name.casefold() != 'pianodir.fil'
              and PurePosixPath(_original(item)).parts[:2] != ('songs', 'pspg')]
     by_source = defaultdict(list)
-    audio_by_stem, audio_by_cd_track, midi_by_stem = defaultdict(list), defaultdict(list), defaultdict(list)
+    audio_by_stem, audio_by_cd_track = defaultdict(list), defaultdict(list)
+    midi_count_by_stem = defaultdict(int)
     audio_by_cd_stem = defaultdict(list)
     audio_sources, audio_items, midi_items = set(), [], []
     for item in files:
@@ -201,7 +208,11 @@ def resolve_playback_pairs(plan: BackupPlan, cancel=None, *, source_paths=None,
         source = _original(item)
         by_source[source].append(item)
         suffix = PurePosixPath(source).suffix.lower()
-        if suffix in {'.wav', '.mp3'}:
+        if item.kind in {'MIDI', 'E-SEQ'} or suffix in {'.mid', '.midi'}:
+            midi_items.append(item)
+            path = PurePosixPath(source)
+            midi_count_by_stem[(str(path.parent), path.stem.casefold())] += 1
+        elif suffix in {'.wav', '.mp3'}:
             audio_sources.add(item.source)
             audio_items.append(item)
             path = PurePosixPath(source)
@@ -211,10 +222,6 @@ def resolve_playback_pairs(plan: BackupPlan, cancel=None, *, source_paths=None,
                 audio_by_cd_stem[(cd_id, path.stem.casefold())].append(item)
             if cd_id and str(track).isdigit() and int(track) > 0:
                 audio_by_cd_track[(cd_id, int(track))].append(item)
-        elif item.kind in {'MIDI', 'E-SEQ'} or suffix in {'.mid', '.midi'}:
-            midi_items.append(item)
-            path = PurePosixPath(source)
-            midi_by_stem[(str(path.parent), path.stem.casefold())].append(item)
 
     links_by_midi = defaultdict(list)
     issues, seen_issues, pairs = [], set(), []
@@ -265,12 +272,38 @@ def resolve_playback_pairs(plan: BackupPlan, cancel=None, *, source_paths=None,
             return []
         return audio_by_cd_stem.get((cd_id, recorded.stem.casefold()), [])
 
+    # Failed archive members retain their original pairing identities, but
+    # never enter the lists of sources available for decoding or matching.
+    missing_midi = set()
+    missing_audio_by_stem = defaultdict(list)
+    for unavailable in plan.unavailable_sources:
+        check_cancel(cancel)
+        source = unavailable.original_source
+        path = PurePosixPath(source)
+        if path.name.casefold() == 'pianodir.fil' or path.parts[:2] == ('songs', 'pspg'):
+            continue
+        key = (str(path.parent), path.stem.casefold())
+        if unavailable.kind in {'MIDI', 'E-SEQ'}:
+            missing_midi.add(source)
+            midi_count_by_stem[key] += 1
+            declared = _declared_companion(path, unavailable.add_file)
+            companions = list(audio_by_stem.get(key, ()))
+            companions.extend(a for a in by_source.get(declared, ()) if a.source in audio_sources)
+            for audio in companions:
+                blocked_audio_sources.add(audio.source)
+                issue(source, _original(audio), 'The archived MIDI performance is unavailable. '
+                      'Its audio companion was not exported separately.', 'missing_midi')
+        elif unavailable.kind in {'WAV', 'MP3'}:
+            missing_audio_by_stem[key].append(path)
+
     for link in getattr(plan, 'sync_links', ()):
         check_cancel(cancel)
         midi_source = _source_path(link.get('midi_path'))
         if midi_source:
             links_by_midi[midi_source].append(link)
         matches = linked_audio(link)
+        if midi_source in missing_midi:
+            blocked_audio_sources.update(audio.source for audio in matches)
         historical_audio = matches[0] if len(matches) == 1 else None
         if historical_audio is not None and midi_source not in by_source:
             missing = midi_source or str(link.get('midi_path') or 'unrecorded MIDI source')
@@ -290,25 +323,27 @@ def resolve_playback_pairs(plan: BackupPlan, cancel=None, *, source_paths=None,
                       'audio_total': len(midi_items), **song_context})
         source = _original(item)
         path = PurePosixPath(source)
-        same_stem = list(audio_by_stem.get((str(path.parent), path.stem.casefold()), ()))
+        stem_key = (str(path.parent), path.stem.casefold())
+        same_stem = audio_by_stem.get(stem_key, ())
         # Prefer an original PCM companion to a compressed copy, as playback does.
-        same_stem = [a for a in same_stem if PurePosixPath(_original(a)).suffix.lower() == '.wav'] or same_stem
-        add_file = item.metadata.get('add_file')
-        explicit_companion = []
-        required_audio_source = None
-        if isinstance(add_file, str) and add_file:
-            relative = PurePosixPath(add_file.replace('\\', '/'))
-            if (not relative.is_absolute() and '..' not in relative.parts
-                    and relative.suffix.lower() in {'.wav', '.mp3'}):
-                required_audio_source = str(path.parent / relative)
-                explicit_companion = [a for a in by_source.get(required_audio_source, ())
-                                      if a.source in audio_sources]
-        native = {a.source: a for a in same_stem + explicit_companion}
+        pcm = [a for a in same_stem if PurePosixPath(_original(a)).suffix.lower() == '.wav']
+        missing = next((a for a in missing_audio_by_stem.get(stem_key, ())
+                        if a.suffix.lower() == '.wav' or not pcm), None)
+        if missing is not None:
+            blocked_audio_sources.update(a.source for a in same_stem)
+            issue(source, str(missing), 'The archived audio companion is unavailable. '
+                  'The MIDI was not exported as a piano-only performance.', 'missing_audio')
+            continue
+        required_audio_source = _declared_companion(path, item.metadata.get('add_file'))
+        explicit_companion = [a for a in by_source.get(required_audio_source, ()) if a.source in audio_sources]
+        native = {a.source: a for a in (pcm or same_stem)}
+        native.update((a.source, a) for a in explicit_companion)
         cd_id = item.metadata.get('cd_id')
         links = links_by_midi.get(source, ())
         declared_sps = str(item.metadata.get('type', '')).upper() == 'SPS'
         unassociated = not (native or links or cd_id or declared_sps or required_audio_source)
         if required_audio_source is not None and not explicit_companion:
+            blocked_audio_sources.update(native)
             issue(source, required_audio_source,
                   'The catalog requires an audio companion absent from this backup; '
                   'the MIDI was not treated as a piano-only performance.', 'missing_audio')
@@ -460,7 +495,7 @@ def resolve_playback_pairs(plan: BackupPlan, cancel=None, *, source_paths=None,
             issue(source, _original(audio), 'The stored audio path and recorded CD track disagree.',
                   'conflicting_audio')
             continue
-        if not metadata and same_stem and len(midi_by_stem[(str(path.parent), path.stem.casefold())]) > 1:
+        if not metadata and same_stem and midi_count_by_stem[stem_key] > 1:
             issue(source, _original(audio), 'More than one MIDI matches this audio companion; '
                   'no pairing was chosen.', 'ambiguous_midi')
             continue

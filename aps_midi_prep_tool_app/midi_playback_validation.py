@@ -6,8 +6,46 @@ from .midi_type0_converter import (
 from .smf import parse_smf_layout
 
 
+def require_complete_performance(messages, *, check_cancel=None):
+    """Check the merged wire stream using the Disklavier decoder's note rules."""
+    active = {}
+    played = False
+    for data in messages:
+        if check_cancel is not None:
+            check_cancel()
+        kind, channel = data[0] >> 4, data[0] & 15
+        if kind == 9 and data[2]:
+            played = True
+            key = channel, data[1]
+            active[key] = active.get(key, 0) + 1
+        elif kind in (8, 9):
+            # A zero-velocity Note On releases one note. Redundant releases
+            # (e.g. after All Notes Off) cannot cancel a future note.
+            key = channel, data[1]
+            if active.get(key, 0) > 1:
+                active[key] -= 1
+            else:
+                active.pop(key, None)
+        elif kind == 11 and data[1] in (120, 123, 124, 125, 126, 127):
+            active = {key: count for key, count in active.items() if key[0] != channel}
+    if not played:
+        raise ValueError("The MIDI contains no played notes.")
+    if active:
+        raise ValueError("The MIDI ends with active notes.")
+
+
+def mido_smf_bytes(payload, *, layout=None):
+    """Present only declared tracks to Mido, leaving the source copy intact."""
+    header, chunks, end = layout or parse_smf_layout(payload)
+    if len(chunks) == header.track_count:
+        return payload[:end]
+    parts = [payload[:header.header_end]]
+    parts.extend(payload[chunk["start"]:chunk["data_end"]] for chunk in chunks if chunk["id"] == b"MTrk")
+    return b"".join(parts)
+
+
 def validate_playback_smf(payload, *, check_cancel=None, require_complete_sysex=True):
-    """Require events that can safely become complete, timed wire messages.
+    """Validate complete, timed wire messages and return a temporary SMF for Mido.
 
     Mido represents both SMF F0 starts and F7 continuation/escape packets as
     complete SysEx messages. It also accepts tempo zero and some malformed
@@ -18,7 +56,8 @@ def validate_playback_smf(payload, *, check_cancel=None, require_complete_sysex=
     Byte-for-byte standalone copies can retain those packets by setting
     require_complete_sysex=False, while still validating timing and metadata.
     """
-    _header, chunks, _end = parse_smf_layout(payload)
+    layout = parse_smf_layout(payload)
+    _header, chunks, _end = layout
     for chunk in chunks:
         if chunk["id"] != b"MTrk":
             continue
@@ -44,3 +83,4 @@ def validate_playback_smf(payload, *, check_cancel=None, require_complete_sysex=
                         "Paired playback does not support split SysEx or F7 escape packets. "
                         "Their original message boundaries and timing cannot be preserved."
                     )
+    return mido_smf_bytes(payload, layout=layout)

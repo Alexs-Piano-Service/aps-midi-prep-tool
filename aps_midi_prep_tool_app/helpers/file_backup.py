@@ -4,6 +4,21 @@ import os
 import shutil
 
 
+BACKUP_DIRECTORY_MARKER = ".aps-backup"
+
+
+def ensure_backup_directory(directory):
+    """Mark only directories APS creates. Existing folders can contain user albums."""
+    try:
+        os.mkdir(directory)
+    except FileExistsError:
+        if not os.path.isdir(directory):
+            raise
+    else:
+        with open(os.path.join(directory, BACKUP_DIRECTORY_MARKER), "xb"):
+            pass
+
+
 def default_backup_path(source):
     stem, extension = os.path.splitext(source)
     return f"{stem}_backup{extension}"

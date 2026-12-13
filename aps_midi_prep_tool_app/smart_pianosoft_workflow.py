@@ -26,15 +26,17 @@ from .smart_pianosoft import (
     update_smart_pianosoft_song_catalog,
 )
 from .dos83_renamer import is_dos83_filename
+from .helpers.atomic_file import atomic_write_bytes, publish_new_file
 from .helpers.output_names import create_output_directory
 from .yamaha_catalogs import yamaha_catalog_metadata_from_directory
 
 
 class AlbumBuildError(RuntimeError):
-    def __init__(self, message, output_directory=None, *, cd_read_error=False):
+    def __init__(self, message, output_directory=None, *, cd_read_error=False, protected_output=False):
         super().__init__(message)
         self.output_directory = output_directory
         self.cd_read_error = cd_read_error
+        self.protected_output = protected_output
 
 
 @dataclass(frozen=True)
@@ -306,26 +308,88 @@ def _copy_wav(source, destination, *, cancel=None):
 def _copy_audio(source, destination, *, cancel=None):
     """Retain the selected audio bytes and verify the copy before decoding."""
     source, destination = Path(source), Path(destination)
-    # The output album is newly created; exclusive creation protects its files.
-    created = False
+    # Never unlink a public destination on failure. It may already belong to
+    # someone else by the time the copy is cancelled.
+    temporary = tempfile.NamedTemporaryFile(dir=destination.parent, prefix=".aps_audio_", delete=False)
+    staged = Path(temporary.name)
     try:
-        with source.open("rb") as incoming, destination.open("xb") as outgoing:
-            created = True
+        with temporary as outgoing, source.open("rb") as incoming:
             while chunk := incoming.read(1024 * 1024):
                 _check_cancel(cancel)
                 outgoing.write(chunk)
-        if _digest(source) != _digest(destination):
+        if _digest(source) != _digest(staged):
             raise ValueError(f"Audio changed while it was copied: {source.name}")
-    except BaseException:
-        if created:
-            destination.unlink(missing_ok=True)
-        raise
+        publish_new_file(staged, destination, check_cancel=lambda: _check_cancel(cancel))
+    finally:
+        staged.unlink(missing_ok=True)
 
 
-def _save_report(folder, report):
-    temporary = folder / "manifest.json.tmp"
-    temporary.write_text(json.dumps(report, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
-    temporary.replace(folder / "manifest.json")
+def _cleanup_startup(folder, files, directories):
+    """Remove only unchanged initial publications and the empty folders we claimed."""
+    from .helpers.file_batch import publish_file_batch
+
+    retained = set()
+    removable = {}
+    # Keep the manifest available for an error update if any source file
+    # changes during retirement.
+    for path in sorted(files, key=lambda item: item.name == "manifest.json"):
+        receipt = files[path]
+        try:
+            if receipt.check_unchanged(missing_ok=True):
+                removable[path] = receipt.sha256.hex()
+            else:
+                del files[path]
+        except OSError:
+            retained.add(path)
+
+    def confirm_ownership(path):
+        files[Path(path)].check_unchanged(path)
+
+    if removable:
+        # Batch retirement verifies each captured entry before removing it.
+        # A direct unlink after the receipt check could delete a replacement.
+        try:
+            publish_file_batch((), delete_files=removable, expected_hashes=removable,
+                               recovery_parent=folder, backup_callback=confirm_ownership)
+        except OSError as exc:
+            retained.update(Path(path) for path in getattr(exc, "retained_paths", ())
+                            if Path(path).is_relative_to(folder))
+        else:
+            for path in removable:
+                del files[path]
+    for path, original in reversed(directories.items()):
+        try:
+            if not original.st_ino or not os.path.samestat(original, path.lstat()):
+                retained.add(path)
+                continue
+            try:
+                path.rmdir()
+            except OSError:
+                retained.update(path.iterdir())
+                retained.add(path)
+        except FileNotFoundError:
+            continue
+        except OSError:
+            retained.add(path)
+    return sorted(retained - {path.parent for path in retained})
+
+
+def _verify_playback_files(folder, report, cancel):
+    """Revisit earlier deliveries after the rest of the album has been written."""
+    from .helpers.file_batch import _checked_file_hash
+
+    fields = ("encoded",) if report["output_format"] == "encoded_wav" else ("prepared_midi", "prepared_audio")
+    for track in report["tracks"]:
+        for field in fields:
+            _check_cancel(cancel)
+            path = folder / track[field]
+            try:
+                actual, _ = _checked_file_hash(path)
+                if actual != track[f"{field}_sha256"]:
+                    raise ValueError("Checksum mismatch.")
+            except (OSError, ValueError) as exc:
+                track["output_status"] = "unverified"
+                raise ValueError(f"The prepared playback file is missing or changed: {track[field]}") from exc
 
 
 def _safe_title(title):
@@ -373,8 +437,8 @@ def prepare_album(album, output_parent, *, cd_device="", audio_paths=None,
     Explicit per-song audio choices are verified too. Catalog order is only a
     search hint; a failed fingerprint match never becomes an assumed pairing.
     Interrupted output with finished audio remains available for a keep/discard
-    decision with an incomplete manifest. Runs without useful progress leave no
-    output folder. Only a successful return represents a completed album.
+    decision with an incomplete manifest. Runs without useful progress remove
+    only their own unchanged files. Unexpected contents are retained and reported.
     """
     from .disklavier_audio import encode_disklavier_wav
     from .audio_tools import decode_mp3, find_lame_command
@@ -411,11 +475,26 @@ def prepare_album(album, output_parent, *, cd_device="", audio_paths=None,
     write_catalogs = bool(catalog_names)
     folder = None
     has_progress = False
+    startup_files, directories = {}, {}
     report = {"schema": 1, "album": album.title, "status": "incomplete",
               "hardware_verified": False, "output_format": output_format,
               "format": ("PianoSoft PlusAudio: left music, right piano data" if output_format == "encoded_wav"
                          else "Synchronized MIDI/MP3 pair: matching names in one folder"),
               "source": str(album.original_source), "tracks": [], "audio": []}
+
+    def write_initial(path, content):
+        # Only our own manifest may be replaced on subsequent status updates.
+        previous = startup_files.get(path) if path.name == "manifest.json" else None
+        atomic_write_bytes(
+            path, content, replace_existing=previous is not None,
+            before_replace=previous.check_unchanged if previous else None,
+            published_callback=lambda receipt: startup_files.update({path: receipt}),
+        )
+
+    def save_report():
+        content = json.dumps(report, indent=2, ensure_ascii=False) + "\n"
+        write_initial(folder / "manifest.json", content.encode("utf-8"))
+
     try:
         # Reject unavailable media and insufficient space before claiming a name.
         for track in album.tracks:
@@ -437,21 +516,22 @@ def prepare_album(album, output_parent, *, cd_device="", audio_paths=None,
             output_parent, f"Smart PianoSoft - {_safe_title(album.title)}",
             random_suffixes=random_suffixes, separator=" - ",
         )
+        directories[folder] = folder.lstat()
         delivery_name = "Disklavier" if output_format == "encoded_wav" else "ENSPIRE"
         midi_folder, wav_folder, encoded_folder = [folder / name for name in ("MIDI", "WAV", delivery_name)]
         for child in (midi_folder, wav_folder, encoded_folder):
             child.mkdir()
-        _save_report(folder, report)
+            directories[child] = child.lstat()
+        save_report()
         for path in album.source_directory.iterdir():
             if path.name.casefold() in {"psong.mng", "pdisk.mng", "pianodir.fil"}:
-                shutil.copyfile(path, midi_folder / path.name)
+                write_initial(midi_folder / path.name, path.read_bytes())
         for track in album.tracks:
             _check_cancel(cancel)
             if _digest(track.midi_path) != track.midi_sha256:
                 raise ValueError(f"The MIDI source changed after scanning: {track.filename}")
             target = midi_folder / track.filename
-            with track.midi_path.open("rb") as incoming, target.open("xb") as outgoing:
-                shutil.copyfileobj(incoming, outgoing)
+            write_initial(target, track.midi_path.read_bytes())
             if _digest(target) != track.midi_sha256:
                 raise ValueError(f"MIDI copy verification failed: {track.filename}")
 
@@ -480,7 +560,7 @@ def prepare_album(album, output_parent, *, cd_device="", audio_paths=None,
             audio_candidates[track.number] = destination
             report["audio"].append({"cd_track": track.number, "file": f"WAV/{destination.name}",
                                     "sha256": _digest(destination), "sectors": track.sectors})
-            _save_report(folder, report)
+            save_report()
             ripped_bytes += track_bytes
         if toc:
             _emit(progress, "rip", cd_bytes, cd_bytes, "Checking CD track list…")
@@ -493,7 +573,9 @@ def prepare_album(album, output_parent, *, cd_device="", audio_paths=None,
             audio_entry = {"paired_song": number, "file": f"WAV/{destination.name}"}
             if source.suffix.casefold() == ".mp3":
                 mp3_folder = folder / "MP3"
-                mp3_folder.mkdir(exist_ok=True)
+                if mp3_folder not in directories:
+                    mp3_folder.mkdir()
+                    directories[mp3_folder] = mp3_folder.lstat()
                 original_copy = mp3_folder / f"Paired{number:02d}.mp3"
                 _copy_audio(source, original_copy, cancel=cancel)
                 has_progress = True
@@ -501,7 +583,7 @@ def prepare_album(album, output_parent, *, cd_device="", audio_paths=None,
                 original_relative = f"MP3/{original_copy.name}"
                 report["audio"].append({"paired_song": number, "file": original_relative,
                                         "sha256": original_hash})
-                _save_report(folder, report)
+                save_report()
                 with tempfile.TemporaryDirectory(prefix=".paired-audio-", dir=folder) as staging:
                     decoded = Path(staging) / "decoded.wav"
                     decode_mp3(original_copy, decoded, cancel=cancel)
@@ -517,7 +599,7 @@ def prepare_album(album, output_parent, *, cd_device="", audio_paths=None,
             explicit[number] = destination
             audio_entry["sha256"] = _digest(destination)
             report["audio"].append(audio_entry)
-            _save_report(folder, report)
+            save_report()
             _emit(progress, "prepare_audio", index + 1, len(audio_paths), source.name)
 
         audio_hashes = {folder / entry["file"]: entry["sha256"] for entry in report["audio"]}
@@ -572,7 +654,7 @@ def prepare_album(album, output_parent, *, cd_device="", audio_paths=None,
             report["tracks"].append({"number": track.number, "title": track.title,
                 "midi": f"MIDI/{track.filename}", "midi_sha256": track.midi_sha256,
                 "audio": f"WAV/{audio.name}", "alignment": asdict(alignment)})
-            _save_report(folder, report)
+            save_report()
 
         # Use decoded sizes for MP3 input rather than guessing its bitrate.
         if any(entry.get("decoded_from") for entry in report["audio"]):
@@ -619,7 +701,7 @@ def prepare_album(album, output_parent, *, cd_device="", audio_paths=None,
                 raise ValueError(f"Audio changed during encoding: {audio.name}. "
                                  "Prepared files were retained and are unverified: " + ", ".join(retained))
             report["tracks"][index].update(delivery)
-            _save_report(folder, report)
+            save_report()
         _check_cancel(cancel)
         for track in album.tracks:
             if _digest(midi_folder / track.filename) != track.midi_sha256:
@@ -631,13 +713,12 @@ def prepare_album(album, output_parent, *, cd_device="", audio_paths=None,
         if write_catalogs and output_format == "midi_mp3":
             from .helpers.file_batch import publish_file_batch
 
+            _verify_playback_files(folder, report, cancel)
             metadata = yamaha_catalog_metadata_from_directory(midi_folder)
             source_songs = {song.filename.casefold(): song for song in metadata.songs}
             records = []
             for track, prepared in zip(album.tracks, report["tracks"]):
                 midi = folder / prepared["prepared_midi"]
-                if _digest(midi) != prepared["prepared_midi_sha256"]:
-                    raise ValueError(f"The prepared MIDI copy changed: {midi.name}")
                 with midi.open("rb") as stream:
                     header = stream.read(14)
                 if len(header) != 14 or header[:4] != b"MThd":
@@ -670,9 +751,10 @@ def prepare_album(album, output_parent, *, cd_device="", audio_paths=None,
                 if _digest(encoded_folder / name) != checksum:
                     raise ValueError(f"The prepared catalog changed: {name}")
                 report["catalogs"].append({"file": f"{delivery_name}/{name}", "sha256": checksum})
+        _verify_playback_files(folder, report, cancel)
         _check_cancel(cancel)
         report["status"] = "complete"
-        _save_report(folder, report)
+        save_report()
         _emit(progress, "complete", len(pairs), len(pairs), str(folder))
         return folder
     except Exception as exc:
@@ -682,17 +764,18 @@ def prepare_album(album, output_parent, *, cd_device="", audio_paths=None,
         if cd_read_error:
             report["failure_kind"] = "cd_read"
             report["cd_device"] = str(cd_device)
+        if folder is not None and not has_progress:
+            retained = _cleanup_startup(folder, startup_files, directories)
+            if retained:
+                report["retained_paths"] = [str(path.relative_to(folder)) for path in retained]
+                report["error"] += "\nUnexpected or unverified contents were retained at " + ", ".join(map(str, retained))
+            else:
+                folder = None
         if folder is not None:
             try:
-                _save_report(folder, report)
+                if folder in directories and os.path.samestat(directories[folder], folder.lstat()):
+                    save_report()
             except OSError:
                 pass
-            if not has_progress:
-                try:
-                    shutil.rmtree(folder)
-                except OSError:
-                    # Let the caller offer cleanup again and expose its path.
-                    pass
-                else:
-                    folder = None
-        raise AlbumBuildError(str(exc), folder, cd_read_error=cd_read_error) from exc
+        raise AlbumBuildError(report["error"], folder, cd_read_error=cd_read_error,
+                              protected_output=folder is not None and not has_progress) from exc

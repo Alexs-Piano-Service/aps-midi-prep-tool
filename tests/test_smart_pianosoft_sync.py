@@ -8,6 +8,7 @@ import mido
 import numpy as np
 import pytest
 
+from aps_midi_prep_tool_app.smart_pianosoft_midi import validate_sps_fingerprints
 from aps_midi_prep_tool_app.smart_pianosoft_sync import (
     Fingerprint, SPSMetadata, SynchronizationCancelled, SynchronizationError,
     TimedMidiEvent, _envelope, _match, _timecode as decode_timecode, parse_sps_midi, synchronize,
@@ -76,6 +77,33 @@ def test_parse_preserves_tempo_changes_and_musical_sysex(tmp_path):
     assert [event.time_seconds for event in metadata.events] == pytest.approx([0, .25, 1.0, 1.5])
     assert metadata.events[-1].data == bytes([0xF0, 0x43, 0x10, 0x4C, 0, 0, 0x7E, 0, 0xF7])
     assert metadata.duration_seconds == pytest.approx(1.5)
+
+
+@pytest.mark.parametrize("messages, error", [
+    ([mido.Message("control_change", control=7, value=100)], "no played notes"),
+    ([mido.Message("note_on", note=60)], "active notes"),
+    ([mido.Message("note_on", note=60), mido.Message("note_off", note=60, channel=1)], "active notes"),
+])
+def test_fingerprints_still_require_consent_when_performance_cannot_be_paired(tmp_path, messages, error):
+    path = _midi(tmp_path)
+    midi = mido.MidiFile(path)
+    midi.tracks[1][2:] = messages
+    midi.save(path)
+    assert validate_sps_fingerprints(path) is None
+    with pytest.raises(SynchronizationError, match=error):
+        parse_sps_midi(path)
+
+
+def test_unknown_chunks_leave_smart_playback_and_consent_unchanged(tmp_path):
+    path = _midi(tmp_path)
+    expected = parse_sps_midi(path)
+    payload = path.read_bytes()
+    offset = payload.index(b"MTrk", 18)
+    original = payload[:offset] + b"Test\0\0\0\x03abc" + payload[offset:]
+    path.write_bytes(original)
+    assert validate_sps_fingerprints(path) is None
+    assert parse_sps_midi(path) == expected
+    assert path.read_bytes() == original
 
 
 @pytest.mark.parametrize("number", [1, 3, 5])
@@ -152,6 +180,26 @@ def test_invalid_timecode_fields_remain_rejected(encoded):
 def test_missing_or_duplicate_fingerprints_are_rejected(tmp_path, options):
     with pytest.raises(SynchronizationError, match="fingerprint"):
         parse_sps_midi(_midi(tmp_path, **options))
+
+
+@pytest.mark.parametrize("present,missing,options", [
+    ("starting", "ending", {"tail": False}),
+    ("ending", "starting", {"head": False}),
+])
+def test_single_fingerprint_reports_unsupported_synchronization(tmp_path, present, missing, options):
+    path = _midi(tmp_path, **options)
+    midi = mido.MidiFile(path)
+    # Periodic time markers do not supply a second audio fingerprint.
+    midi.tracks[1].insert(1, mido.Message("sysex", data=[0x43, 0x71, 0x7B, 1, *_timecode(4)]))
+    midi.save(path)
+    original = path.read_bytes()
+
+    with pytest.raises(SynchronizationError) as error:
+        parse_sps_midi(path)
+
+    assert f"the {present} Smart PianoSoft CD fingerprint but no {missing} fingerprint" in str(error.value)
+    assert "Synchronization with only one fingerprint is not supported" in str(error.value)
+    assert path.read_bytes() == original
 
 
 def _reference_envelope(pcm):

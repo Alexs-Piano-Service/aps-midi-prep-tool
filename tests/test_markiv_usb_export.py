@@ -92,6 +92,85 @@ def _assert_flat_albums(result, count):
 
 
 @pytest.mark.parametrize('archive', (False, True))
+@pytest.mark.parametrize('archival_output', (False, True))
+@pytest.mark.parametrize('midi_name,eseq_name', [('Solo.FIL', 'Legacy.mid'), ('Solo.wav', 'Legacy.mp3')])
+def test_mismatched_performance_extensions_use_one_preparation_path(
+        tmp_path, archive, archival_output, midi_name, eseq_name):
+    source = tmp_path / 'source'
+    solo = _midi(60)
+    midi_source = f'songs/user/1/{midi_name}'
+    eseq_source = f'songs/user/1/{eseq_name}'
+    _write(source, midi_source, solo)
+    _write(source, eseq_source, convert_midi_bytes_to_eseq_bytes(_midi(67)))
+    selected = _input(source, tmp_path, archive)
+    if archive:
+        # Earlier APS archives recorded the kind from the filename.
+        path = selected / backup.MANIFEST
+        old = json.loads(path.read_text())
+        for row in old['files']:
+            row['kind'] = {'.FIL': 'E-SEQ', '.mid': 'MIDI', '.wav': 'WAV', '.mp3': 'MP3'}[
+                Path(row['source']).suffix]
+        path.write_text(json.dumps(old))
+    before = _snapshot(selected)
+
+    plan = scan_library(selected)
+    assert {item.original_source: (item.kind, item.convertible_eseq) for item in plan.files} == {
+        midi_source: ('MIDI', False), eseq_source: ('E-SEQ', True),
+    }
+    result = backup.run_backup(plan, tmp_path / 'output', archival_mode=archival_output,
+                               convert_eseq=True, audio_output=MIDI_MP3)
+
+    assert (result.status, result.decoded, result.converted) == ('complete', 1, 1), result.errors
+    manifest = _manifest(result)
+    assert len(manifest['derivatives']) == 2
+    by_source = {row['source']: row for row in manifest['derivatives']}
+    for item in plan.files:
+        derivative = by_source[item.source]
+        output = result.folder / derivative['destination']
+        assert derivative['status'] == 'verified' and output.suffix == '.mid'
+        if item.kind == 'MIDI':
+            assert output.read_bytes() == solo
+        else:
+            assert _notes(output) == [67]
+    assert _snapshot(selected) == before
+    assert backup.verify_backup(result.folder) == []
+
+
+@pytest.mark.parametrize('archive', (False, True))
+def test_midi_with_audio_extension_still_pairs_with_companion(tmp_path, archive):
+    if not find_lame_command():
+        pytest.skip('LAME is required for real paired USB export')
+    source = tmp_path / 'source'
+    _write(source, 'songs/user/1/Song.mp3', _midi(64))
+    _audio(source / 'songs/user/1/Song.wav')
+    selected = _input(source, tmp_path, archive)
+
+    result = backup.run_backup(scan_library(selected), tmp_path / 'usb', archival_mode=False)
+
+    assert (result.status, result.decoded, result.converted) == ('complete', 1, 0), result.errors
+    paths = _assert_flat_albums(result, 1)
+    midi, = [path for path in paths if path.suffix == '.mid']
+    assert _notes(result.folder / midi) == [64]
+    assert set(paths) == {midi, midi.with_suffix('.mp3')}
+    assert backup.verify_backup(result.folder) == []
+
+
+def test_misnamed_truncated_performances_each_report_one_preparation_failure(tmp_path):
+    source = tmp_path / 'source'
+    _write(source, 'songs/user/1/Truncated.FIL', _midi()[:12])
+    _write(source, 'songs/user/1/Broken.mid', convert_midi_bytes_to_eseq_bytes(_midi())[:15])
+    _write(source, 'songs/user/1/Good.mid', _midi(64))
+    result = backup.run_backup(scan_library(source), tmp_path / 'usb', archival_mode=False)
+
+    assert result.status == 'incomplete' and len(result.errors) == 2
+    assert any('Truncated.FIL' in error and 'Standalone MIDI' in error for error in result.errors)
+    assert any('Broken.mid' in error and 'E-SEQ conversion' in error for error in result.errors)
+    good, = _playback_paths(result)
+    assert (result.folder / good).read_bytes() == _midi(64)
+    assert backup.verify_backup(result.folder)
+
+
+@pytest.mark.parametrize('archive', (False, True))
 def test_root_imports_keep_separate_album_identity_through_backup_and_usb_export(tmp_path, archive):
     source = tmp_path / 'source'
     originals = {'Imported.mid': _midi(60), 'songs/user/1/Example.mid': _midi(67)}

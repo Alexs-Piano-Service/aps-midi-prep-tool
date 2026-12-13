@@ -234,14 +234,53 @@ def test_multiple_delays_inside_sysex_preserve_empty_packets_and_note_timing():
     )
 
 
-@pytest.mark.parametrize("event", (
-    b"\xff\x51\x03\x07\xa1\x20", b"\xff\x58\x04\x03\x02\x18\x08",
-))
-def test_preserved_tempo_or_meter_at_continuation_boundary_is_not_silently_dropped(event):
-    source = _midi([(0, _sysex(0xF0, b"\x43\x01")),
-                    (96, _sysex(0xF7, b"\x02\xf7")), (96, event)])
+_TEMPO = b"\xff\x51\x03\x0f\x42\x40"  # 60 BPM
+_METER = b"\xff\x58\x04\x03\x02\x18\x08"
 
-    with pytest.raises(EseqConversionError, match="tempo or meter change"):
+
+@pytest.mark.parametrize("container", ("disklavier", "clavinova_mda"))
+@pytest.mark.parametrize("changes", [(_TEMPO,), (_METER,), (_TEMPO, _METER), (_METER, _TEMPO)])
+def test_preserved_timing_follows_completed_continuation_at_the_same_tick(container, changes):
+    boundary = [_sysex(0xF7, b"\x02\xf7"), *changes, _sysex(0xF0, b"\x43\x11")]
+    source = _midi([
+        (0, _sysex(0xF0, b"\x43\x01")),
+        *((96, raw) for raw in boundary),
+        (192, _sysex(0xF7, b"\x12\xf7")), (192, b"\x90\x3c\x40"), (576, b"\x80\x3c\x00"),
+    ])
+    output = convert_midi_bytes_to_eseq_bytes(source, timing_policy="preserve", container_variant=container)
+    parsed = parse_eseq_bytes(output)
+    if _TEMPO in changes:
+        assert parsed.tempo_events[-1] == (96, 1_000_000)
+    if _METER in changes:
+        assert parsed.time_signature_events[-1] == (96, 3, 2)
+    midi = convert_eseq_bytes_to_midi_bytes(output, midi_metadata_policy="archival")
+    events, end = _parse_track_events(midi[22:])
+    assert [raw for tick, _, raw in events if tick == 96] == boundary
+    assert end == 576
+    restored = parse_eseq_bytes(convert_midi_bytes_to_eseq_bytes(midi, container_variant=container))
+    assert restored.events == parsed.events
+    assert restored.tempo_events == parsed.tempo_events
+    assert restored.time_signature_events == parsed.time_signature_events
+
+
+@pytest.mark.parametrize("policy", ["clean", "archival"])
+def test_external_eseq_closing_packet_precedes_following_clock_changes(policy):
+    source = _external_eseq_sysex(b"\x43\xf3\x60\x01\xf7\xfb\x74\x03\xf9\x03\x02\xf0\x43\x11")
+    midi = convert_eseq_bytes_to_midi_bytes(source, midi_metadata_policy=policy)
+    events, _ = _parse_track_events(midi[22:])
+    assert [raw for tick, _, raw in events if tick == 96][:4] == [
+        _sysex(0xF7, b"\x01\xf7"), _TEMPO, _METER, _sysex(0xF0, b"\x43\x11\xf7"),
+    ]
+    restored = parse_eseq_bytes(convert_midi_bytes_to_eseq_bytes(midi))
+    assert restored.events == parse_eseq_bytes(source).events
+    assert restored.tempo_events[-1] == (96, 1_000_000)
+
+
+@pytest.mark.parametrize("event", [_TEMPO, _METER])
+def test_timing_before_closing_packet_at_same_tick_still_interrupts_sysex(event):
+    source = _midi([(0, _sysex(0xF0, b"\x43\x01")),
+                    (96, event), (96, _sysex(0xF7, b"\x02\xf7"))])
+    with pytest.raises(EseqConversionError, match="intervening MIDI events"):
         convert_midi_bytes_to_eseq_bytes(source, timing_policy="preserve")
 
 

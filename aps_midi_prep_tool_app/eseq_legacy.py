@@ -69,7 +69,7 @@ def is_legacy_eseq_bytes(data):
 
 
 def build_legacy_eseq_bytes(
-    merged_events, division, *, title, filename_hint="", channel_message_transform=None,
+    merged_events, division, *, title, filename_hint="", channel_message_transform=None, sysex_observer=None,
 ):
     """Build an unpadded normal E-SEQ file from validated, merged MIDI events.
 
@@ -81,7 +81,9 @@ def build_legacy_eseq_bytes(
     An optional channel-message transform runs after scheduling each source
     event. Its zero or more returned messages share that event's output tick;
     added pedal companions never consume another scheduler step, and omitted
-    duplicate positions never move subsequent source events.
+    duplicate positions never move subsequent source events. The optional
+    SysEx observer receives original SMF packets so a receiver reset can clear
+    controller history without modifying or rescheduling the transmitted data.
 
     Legacy timing intentionally trims time before the first output message,
     applies its minimum first-onset delay and crowded-message scheduler, and
@@ -145,6 +147,8 @@ def build_legacy_eseq_bytes(
             raw = b"\xFF" + payload
         elif raw[0] in (0xF0, 0xF7):
             packet = _decode_midi_sysex_event(raw)
+            if sysex_observer is not None:
+                sysex_observer(raw)
             # An SMF F7 continuation marker is not a transmitted wire byte.
             raw = packet[1:] if packet[0] == 0xF7 else packet
         elif 0x80 <= raw[0] < 0xF0:

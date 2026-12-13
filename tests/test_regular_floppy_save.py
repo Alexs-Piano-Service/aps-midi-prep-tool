@@ -11,6 +11,14 @@ from test_eseq_output_filtering import window
 from test_save_as_overwrite import _song, _title
 
 
+@pytest.fixture(autouse=True)
+def simulated_guard(monkeypatch):
+    monkeypatch.setattr(floppy_image, "_windows_volume_identity", lambda _: {"serial": 1})
+    monkeypatch.setattr(floppy_image, "_windows_media_change_guard", lambda _: SimpleNamespace(
+        check=lambda: None, close=lambda: None,
+    ))
+
+
 @pytest.mark.parametrize("accept", [False, True])
 def test_regular_save_includes_edits_and_renames_without_an_image(window, tmp_path, monkeypatch, accept):
     source = tmp_path / "original.mid"

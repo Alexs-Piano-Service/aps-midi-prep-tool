@@ -86,3 +86,18 @@ def test_unrelated_messages_do_not_reset_pedal_state(raw):
 
     assert changed
     assert cleaned == [events[0], events[1], events[3]]
+
+
+@pytest.mark.parametrize("prefix", [
+    b"\xF0\x02\x7E\x7F", b"\xF0\x01\x7E", b"\xF0\x02\x43\x12",
+    b"\xF0\x10" + bytes(16),
+])
+def test_only_recognized_completed_multipart_resets_clear_pedal_cache(prefix):
+    press = b"\xB2\x40\x7F"
+    events = [(0, 0, press), (30, 1, prefix), (60, 2, b"\xF7\x03\x09\x01\xF7"),
+              (90, 3, press), (120, 4, b"\xB2\x40\x00")]
+    cleaned, changed = apply_pedal_controller_options_to_midi_events(events, pedal_cleanup=True)
+    if prefix == b"\xF0\x02\x7E\x7F":
+        assert not changed and cleaned == events
+    else:
+        assert changed and cleaned == events[:3] + events[4:]

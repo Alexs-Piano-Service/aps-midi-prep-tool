@@ -128,7 +128,7 @@ def _load_manifest(folder: Path) -> dict:
     """Read a snapshot and replay durable updates from an interrupted backup."""
     with _contained(folder, MANIFEST).open(encoding='utf-8') as stream:
         manifest = json.load(stream)
-    if manifest.get('schema_version') != 1 or not isinstance(manifest.get('files'), list):
+    if not isinstance(manifest, dict) or manifest.get('schema_version') != 1 or not isinstance(manifest.get('files'), list):
         raise ValueError('Unrecognized backup manifest')
     if not isinstance(manifest.get('derivatives', []), list):
         raise ValueError('Unrecognized backup derivative records')
@@ -212,7 +212,7 @@ def _conversion_headroom(plan: BackupPlan) -> int:
 def _audio_candidates(plan):
     return [item for item in plan.files
             if Path(item.source).suffix.lower() in {'.wav', '.mp3'}
-            and item.kind not in {'Metadata', 'PianoSoft package'}
+            and item.kind not in {'Metadata', 'PianoSoft package', 'MIDI', 'E-SEQ'}
             and Path(item.original_source or item.source).parts[:2] != ('songs', 'pspg')]
 
 
@@ -351,6 +351,8 @@ def _playback_only_plan(plan, cancel=None):
     omitted_errors = {message for message, source in plan.scan_error_sources.items() if diagnostic(source)}
     return replace(plan, files=files, albums=albums, total_bytes=sum(item.size for item in files),
                    sync_links=links,
+                   unavailable_sources=[item for item in plan.unavailable_sources
+                                        if not diagnostic(item.original_source)],
                    scan_errors=[message for message in plan.scan_errors if message not in omitted_errors],
                    warnings=[message for message in plan.warnings if message not in omitted_errors],
                    scan_error_sources={message: source for message, source in plan.scan_error_sources.items()
@@ -625,9 +627,10 @@ def _cataloged_source_folders(folder, records, cancel=None, *, source_paths=None
 def _write_yamaha_catalogs(plan, folder, records, manifest, journal, cancel=None, *,
                            cataloged_sources=None, original_root=None, source_paths=None,
                            merge_albums=False):
-    """Catalog only verified playback MIDI files; archive catalogs stay intact."""
+    """Catalog verified MIDI from completed performances, keeping archive catalogs intact."""
     from collections import defaultdict
 
+    from .readme import playback_groups
     from .tags import read_music_title
     from ..smart_pianosoft import (
         build_smart_pianosoft_song_catalog, build_smart_pianosoft_song_record,
@@ -646,12 +649,15 @@ def _write_yamaha_catalogs(plan, folder, records, manifest, journal, cancel=None
             original = Path(record.get('original_source') or record['source'])
             catalogs_by_original[original.parent.as_posix()][original.name.casefold()] = record
     groups = defaultdict(list)
-    for record in manifest['derivatives']:
-        if record['status'] == 'verified' and record['kind'] == 'MIDI':
-            if (not merge_albums and cataloged_sources is not None
-                    and Path(record['source']).parent.as_posix() not in cataloged_sources):
-                continue
-            groups[Path(record['destination']).parent].append(record)
+    for source, outputs, complete in playback_groups(manifest):
+        if not complete:
+            continue
+        if (not merge_albums and cataloged_sources is not None
+                and Path(source).parent.as_posix() not in cataloged_sources):
+            continue
+        for record in outputs:
+            if record['kind'] == 'MIDI':
+                groups[Path(record['destination']).parent].append(record)
 
     failed = False
     for parent, songs in groups.items():
@@ -854,6 +860,7 @@ def run_backup(plan: BackupPlan, target: Path, progress=None, cancel=None, *,
                 'source': str(plan.source), 'status': 'in_progress', 'total_bytes': plan.total_bytes,
                 'albums': album_records, 'warnings': list(plan.warnings),
                 'files': records, 'errors': list(plan.scan_errors),
+                'scan_errors': list(plan.scan_errors), 'scan_error_sources': dict(plan.scan_error_sources),
                 'options': {'convert_eseq': bool(convert_eseq), 'keep_originals': keep_originals,
                             'split_audio': bool(split_audio),
                             'generate_yamaha_catalogs': bool(generate_yamaha_catalogs),
@@ -863,6 +870,8 @@ def run_backup(plan: BackupPlan, target: Path, progress=None, cancel=None, *,
         manifest['options']['audio_output'] = audio_output
     if plan.source_backup:
         manifest['options']['source_backup'] = True
+        if plan.source_archive_incomplete:
+            manifest['source_archive_incomplete'] = True
     if not archival_mode:
         manifest['options']['archival_mode'] = False
     errors = manifest['errors']
@@ -1213,12 +1222,17 @@ def run_backup(plan: BackupPlan, target: Path, progress=None, cancel=None, *,
 def verify_backup(folder: Path, progress=None, cancel=None) -> list[str]:
     """Check original and derivative checksums, reporting every failure."""
     folder = Path(folder).expanduser().resolve(strict=True)
+    from .manifest import validate_manifest
+
     manifest = _load_manifest(folder)
     errors = []
     if manifest.get('status') != 'complete' or (folder / '.incomplete').exists():
         errors.append(f'Backup is not complete (status: {manifest.get("status", "unknown")})')
+    try:
+        validate_manifest(manifest, cancel)
+    except ValueError as exc:
+        return [*errors, str(exc)]
     derivatives = manifest.get('derivatives', [])
-    replacements = {record.get('destination'): record for record in derivatives}
     records = manifest['files'] + derivatives
     for index, record in enumerate(records):
         check_cancel(cancel)
@@ -1227,22 +1241,11 @@ def verify_backup(folder: Path, progress=None, cancel=None) -> list[str]:
             path = _contained(folder, rel)
             replacement_status = record.get('status') in {'replaced', 'replacement_pending'}
             if index < len(manifest['files']) and record.get('status') == 'referenced':
-                if ((manifest.get('options', {}).get('source_backup') is not True
-                     and manifest.get('options', {}).get('archival_mode') is not False)
-                        or not re.fullmatch(r'[0-9a-fA-F]{64}', str(record.get('sha256', '')))):
+                if not re.fullmatch(r'[0-9a-fA-F]{64}', str(record.get('sha256', ''))):
                     raise ValueError('Invalid original archive reference')
                 # Portable playback exports record original provenance. Verify
                 # their local derivatives below without requiring the archive.
             elif index < len(manifest['files']) and replacement_status:
-                replacement = replacements.get(record.get('replacement'), {})
-                options = manifest.get('options', {})
-                if (options.get('convert_eseq') is not True
-                        or options.get('keep_originals') is not False
-                        or not record.get('sha256')
-                        or replacement.get('original') != rel
-                        or replacement.get('source') != record.get('source')
-                        or replacement.get('status') != 'verified'):
-                    raise ValueError('Original has no verified MIDI replacement')
                 # The corresponding derivative is checked below, including
                 # missing files, size, checksum, and unsafe destination paths.
                 # A crash may land on either side of the original's unlink.
@@ -1258,7 +1261,7 @@ def verify_backup(folder: Path, progress=None, cancel=None) -> list[str]:
                     raise ValueError('Size does not match')
                 if _hash(path, cancel) != record['sha256']:
                     raise ValueError('SHA-256 checksum does not match')
-        except (OSError, ValueError) as exc:
+        except (KeyError, OSError, ValueError) as exc:
             errors.append(f'{rel}: {exc}')
         if progress:
             progress({'event': 'verify', 'message': rel, 'completed': index + 1,

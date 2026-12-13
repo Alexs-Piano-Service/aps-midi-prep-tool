@@ -169,8 +169,9 @@ def test_image_staging_omits_deleted_songs_and_keeps_pending_title_and_replaceme
     assert not window.delivery_errors
 
 
-def test_prepared_eseq_set_splits_with_a_matching_catalog_on_every_disk(window, monkeypatch, tmp_path):
-    sources = [tmp_path / name for name in ("Z.FIL", "A.FIL", "M.FIL")]
+@pytest.mark.parametrize("last_filename", ["M.FIL", "M.ESQ"])
+def test_prepared_eseq_set_splits_with_a_matching_catalog_on_every_disk(window, monkeypatch, tmp_path, last_filename):
+    sources = [tmp_path / name for name in ("Z.FIL", "A.FIL", last_filename)]
     for index, path in enumerate(sources):
         path.write_bytes(convert_midi_bytes_to_eseq_bytes(_song(f"Song {index}")))
     original = {path: path.read_bytes() for path in sources}
@@ -195,6 +196,7 @@ def test_prepared_eseq_set_splits_with_a_matching_catalog_on_every_disk(window, 
     assert not window.delivery_errors
     result, = results
     assert result.contents_verified
+    assert result.song_files_found == result.files_prepared == len(sources)
     assert result.converted_files == 0
     assert [Path(path).name for path in result.output_paths] == ["DSKA0000.img", "DSKA0001.img"]
     delivered = []
@@ -217,6 +219,42 @@ def test_prepared_eseq_set_splits_with_a_matching_catalog_on_every_disk(window, 
     assert delivered == expected
     assert {path: path.read_bytes() for path in sources} == original
     assert not Path(staging_paths[0]).exists()
+
+
+@pytest.mark.parametrize("missing_at", ["discovery", "packing"])
+def test_prepared_delivery_rejects_omitted_song_before_preview_and_publication(
+    window, monkeypatch, tmp_path, missing_at,
+):
+    sources = [tmp_path / name for name in ("SONG.FIL", "SONG2.ESQ")]
+    for source in sources:
+        source.write_bytes(convert_midi_bytes_to_eseq_bytes(_song(source.stem)))
+    window._load_regular_files([str(path) for path in sources], "", prepare_destination=False)
+    _apply(window, "mark_ii")
+    assert len(list(window._preparation_song_rows())) == 2
+    if missing_at == "discovery":
+        discover = emulator_image_builder.discover_song_files
+        monkeypatch.setattr(emulator_image_builder, "discover_song_files",
+                            lambda *args, **options: discover(*args, **options)[:1])
+    else:
+        pack = emulator_image_builder._pack_raw_images
+        monkeypatch.setattr(emulator_image_builder, "_pack_raw_images",
+                            lambda songs, *args, **options: pack(songs[:1], *args, **options))
+
+    def run_synchronously(worker):
+        worker.run()
+        worker.finished.emit()
+
+    previews = []
+    def review(preview):
+        previews.append(preview)
+        window.emulatorImageWorker.resolve_preview_request({"action": "build"})
+
+    monkeypatch.setattr(EmulatorImageBuildWorker, "start", run_synchronously)
+    monkeypatch.setattr(window, "_on_emulator_preview_requested", review)
+    prepared_delivery.create_prepared_disk_images(window)
+    assert not previews
+    assert "2 songs" in str(window.delivery_errors)
+    assert not list((tmp_path / "output").glob("*"))
 
 
 @pytest.mark.parametrize("outcome", ["no_worker", "startup_failure", "already_finished"])

@@ -263,6 +263,59 @@ def test_catalog_free_export_rejects_stale_destination_catalogs_before_writing(w
     assert [path for path in output.rglob('*') if path.is_file()] == [stale]
 
 
+@pytest.mark.parametrize('profile', ['enspire', 'e3_850'])
+@pytest.mark.parametrize('stale', [None, 'before_save', 'during_confirmation'])
+def test_modern_folder_save_as_excludes_loaded_catalogs_and_checks_actual_album(
+        window, tmp_path, monkeypatch, profile, stale):
+    source = tmp_path / 'source'
+    source.mkdir()
+    (source / 'SONG.MID').write_bytes(_song('Embedded title'))
+    (source / 'PSONG.MNG').write_bytes(_psong_bytes([('SONG.MID', 'Catalog title')]))
+    (source / 'PDISK.MNG').write_bytes(_pdisk_bytes('Album'))
+    originals = {path: path.read_bytes() for path in source.iterdir()}
+    window._load_regular_files([str(path) for path in originals], '')
+    _apply(window, profile, 'usb')
+    window.settings.setValue('generate_yamaha_catalogs', True)
+    window.album_subfolder_checkbox.setChecked(True)
+    window.imagePianodirTitleEdit.setText('Album')
+    output = tmp_path / 'export'
+    album = Path(window._destination_with_album_subfolder(str(output)))
+    assert album.parent == output
+    album.mkdir(parents=True)
+    catalog = album / 'pSong.MnG'
+    destination = album / 'SONG.MID'
+    if stale == 'before_save':
+        catalog.write_bytes(b'older catalog')
+    elif stale == 'during_confirmation':
+        destination.write_bytes(b'previous performance')
+
+    def answer(*args):
+        assert stale == 'during_confirmation'
+        catalog.write_bytes(b'older catalog')
+        return main_window.QMessageBox.Yes
+
+    errors = []
+    monkeypatch.setattr(window, '_show_error_list', lambda *a, **kw: errors.append(a))
+    monkeypatch.setattr(main_window.QFileDialog, 'getExistingDirectory', lambda *_: str(output))
+    monkeypatch.setattr(main_window.QMessageBox, 'question', answer)
+
+    window.save_as_changes()
+
+    assert {path: path.read_bytes() for path in originals} == originals
+    if stale:
+        assert 'destination already contains a Yamaha catalog' in str(errors)
+        assert catalog.read_bytes() == b'older catalog'
+        if stale == 'during_confirmation':
+            assert destination.read_bytes() == b'previous performance'
+        else:
+            assert not destination.exists()
+        assert str(source / 'SONG.MID') in window.listedFileInfo
+    else:
+        assert not errors
+        assert list(album.iterdir()) == [destination]
+        assert main_window.extract_first_title_from_midi(destination) == 'Catalog title'
+
+
 @pytest.mark.parametrize('profile', ['custom', 'midi_export'])
 def test_long_names_omit_incompatible_source_catalogs_without_catalog_management(window, tmp_path, profile):
     image, original = _load_nested_catalog_image(window, tmp_path)

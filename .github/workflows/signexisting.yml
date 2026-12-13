@@ -29,7 +29,10 @@ jobs:
           New-Item -ItemType Directory -Path release-assets -Force | Out-Null
           New-Item -ItemType Directory -Path unsigned -Force | Out-Null
 
-          gh release download "$env:RELEASE_TAG" --repo "$env:REPOSITORY" --dir release-assets
+          # Only standalone EXEs and ZIP archives can supply files for this job.
+          gh release download "$env:RELEASE_TAG" --repo "$env:REPOSITORY" --dir release-assets `
+            --pattern '*.[eE][xX][eE]' --pattern '*.[zZ][iI][pP]'
+          if ($LASTEXITCODE -ne 0) { throw 'Could not download the draft EXE and ZIP assets.' }
 
           $allAssets = Get-ChildItem -Path release-assets -File
           if ($allAssets.Count -eq 0) { throw "No assets found in release tag $env:RELEASE_TAG" }

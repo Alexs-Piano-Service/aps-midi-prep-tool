@@ -56,6 +56,13 @@ the matching catalog, while leaving the original image unchanged.
 
 ### Existing files and backups
 
+Before saving files in place, APS checks that songs, generated Yamaha catalogs,
+tag files and the metadata summary have separate destinations. For example,
+`Song.mid` and `Song.midi` in the same folder would both create `Song.tags.txt`.
+Rename one song or turn off tag creation before retrying. The same tag name
+can be used in different folders. With backups enabled, APS also backs up
+existing tags and `metadata_summary.txt` before replacing them.
+
 Folder Save As asks once before replacing existing files, including files in
 the current source list. The prompt includes existing catalogs, sidecars and
 metadata summaries that will be replaced. All output is prepared before the
@@ -100,11 +107,13 @@ Before replacing any files, APS keeps a persistent recovery package containing
 prepared replacements, their checksums, and the prepared image on the computer.
 When floppy backups are enabled, the package also contains the original files.
 
-If copying fails or you cancel with backups enabled, APS attempts to restore the
-original file contents. Restoration stops if the disk identity or file contents no longer
-match known data, or if the drive cannot complete the writes. The error reports
-the retained recovery folder; keep it and check the disk before using it.
-This protects file contents, but is not a sector-exact disk rollback.
+If copying fails or you cancel with backups enabled, APS attempts to restore
+the original file contents, DOS attributes and modification times. It verifies
+all three before reporting a complete restoration. Restoration stops if the
+disk identity or file contents no longer match known data, or if the drive
+cannot complete the writes. Keep the recovery folder shown in the error
+and check the disk before using it. Restoration can change the physical
+location of a file on disk.
 With backups disabled, original files cannot be restored automatically; the
 prepared replacement files remain available locally.
 

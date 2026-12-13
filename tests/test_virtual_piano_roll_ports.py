@@ -136,6 +136,43 @@ def test_reset_matches_source_controller_channel_when_marker_is_rerouted():
     ]
 
 
+@pytest.mark.parametrize("unmatched", [b"\xB1\x40\x00", b"\xB1\x79\x00"])
+def test_unmatched_release_cannot_end_another_channels_marker(unmatched):
+    source = _midi([
+        (0, b"\x90\x3C\x50"), (60, b"\xB0\x40\x7F"),
+        (120, unmatched), (480, b"\xB0\x40\x00"), (960, b"\x80\x3C\x00"),
+    ], format_type=0)
+    assert _markers(_convert(source)) == [(60, 0, 0, True), (480, 0, 0, False)]
+
+
+@pytest.mark.parametrize("release", [0x40, 0x79], ids=["pedal-off", "controller-reset"])
+@pytest.mark.parametrize("first", [0, 1])
+def test_marker_remains_active_until_both_sources_clear(first, release):
+    # Both channels address the only piano channel on this port. A second
+    # nonzero sample on one channel does not need an extra pedal-up.
+    tracks = []
+    for channel in (0, 1):
+        status = 0xB0 | channel
+        tracks.append([
+            (0, _port(7)), (60 + channel * 60, bytes([status, 64, 127])),
+            (180, bytes([status, 64, 90])),
+            (240 if channel == first else 480, bytes([status, release, 0])),
+        ])
+    source = _midi([(0, _port(7)), (0, b"\x90\x3C\x50"), (960, b"\x80\x3C\x00")], *tracks)
+    assert _markers(_convert(source)) == [(60, 7, 0, True), (480, 7, 0, False)]
+
+
+def test_shared_marker_is_closed_once_on_reset_or_end_of_track():
+    source = _midi([
+        (0, b"\x90\x3C\x50"), (60, b"\xB0\x40\x7F"), (90, b"\xB1\x40\x7F"),
+        (120, b"\xF0\x05\x7E\x7F\x09\x01\xF7"), (240, b"\xB0\x40\x7F"),
+        (300, b"\xB1\x40\x7F"), (480, b"\xB0\x40\x00"), (600, _port(5)),
+    ], end_tick=960)
+    assert _markers(_convert(source)) == [
+        (60, 0, 0, True), (120, 0, 0, False), (240, 0, 0, True), (960, 0, 0, False),
+    ]
+
+
 @pytest.mark.parametrize("tuple_size", [3, 4])
 @pytest.mark.parametrize("reset", [b"\xB0\x79\x00", b"\xF0\x05\x7E\x7F\x09\x01\xF7"])
 def test_reset_and_same_tick_repress_keep_order_and_no_duplicate_final_release(tuple_size, reset):

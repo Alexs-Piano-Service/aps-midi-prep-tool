@@ -10,6 +10,7 @@ from aps_midi_prep_tool_app.floppy_image import (
     DISK_FORMAT_BY_KEY, FloppyImageSession, create_floppy_images_from_files,
 )
 from aps_midi_prep_tool_app.helpers import file_batch
+from aps_midi_prep_tool_app.helpers.file_backup import BACKUP_DIRECTORY_MARKER
 from test_file_batch import recovery_locations
 from test_save_as_overwrite import _choose_destination, _song, _title, _tree, window
 
@@ -85,7 +86,7 @@ def test_image_folder_approved_replacement_honors_backup_preference(window, tmp_
     assert image.read_bytes() == source_before
     assert not window.is_image_mode()
     if backups:
-        assert _tree(destination / "backup") == before
+        assert _tree(destination / "backup") == {**before, BACKUP_DIRECTORY_MARKER: b""}
     else:
         assert not (destination / "backup").exists()
 
@@ -165,7 +166,7 @@ def test_image_folder_catalogs_and_summary_join_confirmation_and_backups(
     assert len(questions) == 1 and not window._test_errors
     assert all(name in questions[0][0][2] for name in before)
     if approved:
-        assert _tree(destination / "backup") == before
+        assert _tree(destination / "backup") == {**before, BACKUP_DIRECTORY_MARKER: b""}
         assert parse_smart_pianosoft_disk_title((destination / "pdisk.mng").read_bytes()) == "Exported album"
         summary = (destination / "metadata_summary.txt").read_text()
         assert "Files: 2" in summary and "Path: A.MID" in summary and "Path: B.MID" in summary

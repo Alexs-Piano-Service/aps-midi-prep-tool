@@ -116,14 +116,22 @@ def serialized_extraction(function):
     return run
 
 
-def file_digest(path, check_cancelled=None):
+def _digest_and_midi_header(path, check_cancelled=None):
+    """Classify the same bytes we hash, using the catalog writer's MThd test."""
     digest = hashlib.sha256()
+    is_midi = False
     with open(path, "rb") as handle:
-        for chunk in iter(lambda: handle.read(1024 * 1024), b""):
+        for index, chunk in enumerate(iter(lambda: handle.read(1024 * 1024), b"")):
             if check_cancelled is not None:
                 check_cancelled()
+            if index == 0:
+                is_midi = chunk.startswith(b"MThd")
             digest.update(chunk)
-    return digest.hexdigest()
+    return digest.hexdigest(), is_midi
+
+
+def file_digest(path, check_cancelled=None):
+    return _digest_and_midi_header(path, check_cancelled)[0]
 
 
 def read_extraction_job(path):
@@ -191,7 +199,9 @@ def read_extraction_job(path):
             if entry["state"] == "skipped" and (outputs or not _valid_skipped_entry(job, entry_name, entry, image)):
                 raise ValueError(f"The extraction job has an invalid skipped entry: {entry_name}")
             for output in outputs:
-                if not isinstance(output, dict) or not _safe_relative_path(output.get("path")) or not _valid_digest(output.get("sha256")) or type(output.get("converted")) is not bool:
+                if (not isinstance(output, dict) or not _safe_relative_path(output.get("path"))
+                        or not _valid_digest(output.get("sha256")) or type(output.get("converted")) is not bool
+                        or type(output.get("is_midi", False)) is not bool):
                     raise ValueError(f"The extraction job has a malformed output record for {entry_name}")
                 output_key = output["path"].replace("\\", "/").casefold()
                 if not directory_key or not output_key.startswith(directory_key + "/"):
@@ -260,7 +270,9 @@ def _expected_catalog_paths(image, options):
                          if options["generate_yamaha_catalogs"] or "PIANODIR.FIL" in source_names
                          else source_names)
         for output in entry["outputs"]:
-            if output["path"].lower().endswith((".mid", ".midi")):
+            # Earlier jobs recorded whether the source took the MIDI naming
+            # path or was converted. An extension alone proves neither.
+            if output.get("is_midi", output["converted"] or entry.get("renamed_midi", False)):
                 directory = output["path"].replace("\\", "/").rsplit("/", 1)[0]
                 expected.update(f"{directory}/{catalog}".casefold() for catalog in catalog_names)
     return expected
@@ -367,8 +379,19 @@ class ExtractionJob:
     def image(self, name):
         return self.data["images"][name]
 
-    def verify_image_unchanged(self, path):
-        if file_digest(path, self.check_cancelled) != self.image(os.path.basename(path))["sha256"]:
+    def verify_image_unchanged(self, path, *, session=None):
+        image = self.image(os.path.basename(path))
+        # A replacement can be restored at the original path while the open
+        # session still holds a copy of the wrong disk.
+        fingerprint = getattr(session, "_source_fingerprint", None)
+        digest = fingerprint.hex() if fingerprint is not None else file_digest(path, self.check_cancelled)
+        if digest != image["sha256"]:
+            if image["state"] == "running" and session is None:
+                # The final check failed. Leave any files on disk untouched,
+                # but never reuse them or mix them into the next attempt.
+                expected = image["sha256"]
+                image.clear()
+                image.update(sha256=expected, state="failed", entries={})
             raise ValueError(f"Source image changed while extracting: {os.path.basename(path)}")
 
     def entry_complete(self, image_name, entry_name):
@@ -382,8 +405,10 @@ class ExtractionJob:
         for output in entry.get("outputs", []):
             try:
                 path = self.safe_output_path(os.path.join(self.root, output["path"]))
-                if file_digest(path, self.check_cancelled) != output["sha256"]:
+                digest, is_midi = _digest_and_midi_header(path, self.check_cancelled)
+                if digest != output["sha256"] or is_midi != output.get("is_midi", is_midi):
                     return False
+                output["is_midi"] = is_midi
                 if output.get("converted"):
                     with open(path, "rb") as handle:
                         inspect_music_bytes(handle.read())
@@ -409,20 +434,24 @@ class ExtractionJob:
                 return False
         return True
 
-    def catalog_matches(self, image_name, path, payload):
+    def verified_catalog_digest(self, image_name, path):
+        """Return the last checkpoint digest only while we still own this catalog."""
         path = self.safe_output_path(path)
-        expected = hashlib.sha256(payload).hexdigest()
         for output in self.image(image_name).get("catalogs", []):
             if os.path.join(self.root, output["path"]) != path:
                 continue
             try:
-                return output["sha256"] == expected == file_digest(path, self.check_cancelled)
-            except OSError:
-                return False
-        return False
+                if output["sha256"] == file_digest(path, self.check_cancelled):
+                    return output["sha256"]
+            except FileNotFoundError:
+                return None
+            raise FileExistsError(f"A different catalog already exists: {path}")
+        return None
 
-    def checkpoint_catalog(self, image_name, path):
+    def checkpoint_catalog(self, image_name, path, expected_digest):
         output = self._output_record(path, False)
+        if output["sha256"] != expected_digest:
+            raise FileExistsError(f"A different catalog already exists: {path}")
         image = self.image(image_name)
         image["catalogs"] = [previous for previous in image.get("catalogs", [])
                              if previous["path"] != output["path"]] + [output]
@@ -458,9 +487,10 @@ class ExtractionJob:
         if converted:
             with open(path, "rb") as handle:
                 inspect_music_bytes(handle.read())
+        digest, is_midi = _digest_and_midi_header(path, check_cancelled)
         return {
-            "path": os.path.relpath(path, self.root), "sha256": file_digest(path, check_cancelled),
-            "converted": converted,
+            "path": os.path.relpath(path, self.root), "sha256": digest,
+            "converted": converted, "is_midi": is_midi,
         }
 
     def checkpoint_output(self, image_name, entry_name, path, *, converted=False):

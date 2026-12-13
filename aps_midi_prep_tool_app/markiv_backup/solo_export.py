@@ -34,7 +34,9 @@ def _contains_performance(payload, cancel):
             if raw[0] == 0xFF:
                 # Retain metadata checks (such as key signatures) without
                 # asking Mido to reinterpret F0/F7 packet payloads as SysEx.
-                MetaMessage.from_bytes(raw)
+                # Mido's length decoder mutates its input for multibyte VLQs.
+                # Give it a mutable copy, keeping the exported snapshot intact.
+                MetaMessage.from_bytes(list(raw))
             elif raw[0] & 0xF0 == 0x90 and raw[2] > 0:
                 has_notes = True
     return has_notes
@@ -68,8 +70,7 @@ def prepare_solo_midi_copies(plan, folder, original_root, records, manifest, jou
     candidates = [
         (index, item, record)
         for index, (item, record) in enumerate(zip(plan.files, records))
-        if item.source not in excluded_sources and item.kind not in {'Metadata', 'PianoSoft package'}
-        and (item.kind == 'MIDI' or Path(item.source).suffix.lower() in {'.mid', '.midi'})
+        if item.source not in excluded_sources and item.kind == 'MIDI' and not item.convertible_eseq
         and PurePosixPath(item.original_source or item.source).parts[:2] != ('songs', 'pspg')
         and item.source not in paired
         and (item.original_source or item.source) not in unresolved

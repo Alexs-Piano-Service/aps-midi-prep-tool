@@ -26,9 +26,86 @@ with release sections grouped by version and date.
   blue PDISK.MNG and PSONG.MNG, and yellow MUSIC.DIR backgrounds. Show
   automatic directory generation and update status directly in the row,
   without opening a dialog when it is clicked.
+- Speed up automatic Windows signing by reusing the full CI regression result
+  when the commit and build environment match. Keep native tool tests and
+  checks of the signed EXE and installer on every build.
+- Speed up Mark IV scans of albums with many identical song titles by
+  remembering the next available filename suffix for each group of companions.
 
 ### Fixed
 
+- Check generated catalogs, summaries and tag filenames before saving
+  songs in place. Back up existing tags and summaries when backups are
+  enabled, and report duplicate tag destinations before writing files.
+- Keep Windows floppy overwrite approval tied to the disk that was listed.
+  Check each original through an exclusive handle before deleting it and
+  reject duplicate DOS paths during file-level saves.
+- Include songs in ordinary SYSTEM~1 folders in disk listings. Compare all
+  FAT12 files during IMG and HFE verification, including hidden files.
+  Restore and verify DOS flags and modification times on Linux rollback.
+- Preserve overlapping PianoDisc notes on the same or different channels.
+  Report damaged SysEx per song and check each converted MIDI file.
+- Refresh the FIL note-channel mask after changing channel routing in
+  archival MIDI. Keep interpolated sustain events out of split SysEx and
+  recognize multipart resets during pedal cleanup.
+- Release sustain, sostenuto and soft pedals on USB MIDI Stop and Mute.
+  Restore controller resets, pitch bend and parameter changes on unmute.
+- Keep note 114 in Yamaha V50 imports. Limit Akai MPC imports to the chosen
+  sequence and preserve consecutive controller changes at the same tick.
+- Recover short and long Clavinova MDA songs without appending adjacent disk
+  contents. Look for allocated songs behind damaged directory entries even
+  when other songs are readable.
+- Keep pending image edits attached to their original songs. Save chained
+  renames and swaps, and protect files created by another program during
+  DOS renames and rollback.
+- Include ESQ songs in prepared disks and verify the selected song count.
+  Honor PIANODIR order before splitting disks, resolve catalog titles by
+  path and filename, and skip marked APS backup folders unless requested.
+- Check paired MIDI for played notes and unreleased notes before replacing
+  embedded piano audio. Detect short MP3 decodes when stream metadata is
+  available and recheck Smart PianoSoft playback files before publishing.
+  Preserve unexpected files when cancelling preparation.
+- Reconcile Mark IV archive inventories and playback pairs during verification
+  and reopening. Carry missing album warnings into USB preparation. Accept
+  MIDI with extra chunks while preserving the original archive bytes.
+- Treat square brackets in VFAT filenames and folders literally when editing
+  IMG and HFE images. Check the complete file list and file contents before
+  saving. Allow long song names during extraction and title edits.
+- Rebuild E-SEQ catalogs separately in each affected folder. Keep other
+  folders' songs, labels and catalogs intact when saving changes.
+- Check the opened disk against the bulk extraction job before extracting
+  songs. Discard progress for a changed disk so a retry cannot reuse its music.
+- Use PIANODIR titles and track numbers for E-SEQ conversion even when the
+  destination profile omits Yamaha catalogs. Report unreadable catalogs and
+  continue extracting readable songs.
+- Record MIDI headers in extraction checkpoints so damaged files with a MIDI
+  extension cannot block resume. Refresh a job's unchanged catalogs after a
+  song is edited while protecting independently edited catalogs.
+- Keep incomplete Mark IV pairs out of playback catalogs and prevent a
+  missing archive member from triggering a substitute performance.
+- Keep Virtual Piano Roll sustain notes active until all contributing channels
+  release them. Avoid artificial pedal reversals at tick zero and on immediate
+  repedaling.
+- Preserve the order of SysEx endings and tempo or meter changes that share
+  a tick during E-SEQ and MDA round trips.
+- Protect the original image when Greaseweazle reports unreadable sectors.
+  Always show the warning and require Save As Image to a separate file.
+  Continue to allow the expected Yamaha copy-protection sector.
+- Follow the FAT12 allocation chain for fragmented songs even when a damaged
+  filename needs a replacement.
+- If an image reaches disk but the working copy cannot be refreshed, report
+  that the save succeeded and require reopening the image before more edits.
+- Check ZIP and folder exports for duplicate song, sidecar, catalog and
+  summary filenames before writing. Keep stale Yamaha catalogs out of
+  ENSPIRE and E3/DKC-850 folder exports.
+- Restore the displayed and exported filename when undoing a rename, including
+  the correct extension for a pending conversion.
+- Identify Mark IV MIDI and E-SEQ songs by their contents on live volumes
+  and in existing backups so mislabeled performances are prepared once.
+- Preserve repeated pedal presses after receiver and controller resets.
+  Use the final tempo when multiple changes land on one E-SEQ tick.
+- Keep Clavinova MDA event data out of Disklavier FIL titles and channel
+  masks when converting through MIDI with archival metadata.
 - Disambiguate Mark IV backup files and folders together after sanitizing
   names, including MIDI title, case, Unicode, and truncation collisions. Keep
   nested source folders distinct and reject conflicting plans before copying.

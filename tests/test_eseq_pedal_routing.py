@@ -4,6 +4,7 @@ import struct
 
 import pytest
 
+from aps_midi_prep_tool_app.conversion_review import compare_music_bytes
 from aps_midi_prep_tool_app.eseq_converter import (
     EseqConversionError,
     convert_eseq_bytes_to_midi_bytes,
@@ -58,6 +59,55 @@ def test_continuous_lane_adds_binary_edges_and_detail_without_tick_changes(contr
     output = convert_midi_bytes_to_eseq_bytes(_midi(source), timing_policy="preserve", pedal_policy=policy)
 
     assert _events(output) == _prepared_lane(controller)
+
+
+@pytest.mark.parametrize("timing", ("auto", "preserve"))
+@pytest.mark.parametrize("controller", (64, 67))
+@pytest.mark.parametrize("reset", (
+    (b"\xb0\x79\x00",),
+    (b"\xf0\x08\x43\x10\x4c\x00\x00\x7e\x00\xf7",),
+    (b"\xf0\x05\x7e\x7f\x09\x01\xf7",),
+    (b"\xf0\x05\x7e\x10\x09\x03\xf7",),
+    (b"\xf0\x0a\x41\x10\x42\x12\x40\x00\x7f\x00\x41\xf7",),
+    (b"\xf0\x03\x43\x10\x4c", b"\xf7\x05\x00\x00\x7e\x00\xf7"),
+), ids=("CC121", "XG", "GM", "GM2", "GS", "split-XG"))
+def test_pedal_press_after_reset_restores_both_layers_at_the_scheduled_tick(timing, controller, reset):
+    press = bytes((0xB0, controller, 100))
+    source = _midi([
+        (0, press), *((100 + i * 50, packet) for i, packet in enumerate(reset)),
+        (200, press), (300, press),
+    ])
+    original = _events(convert_midi_bytes_to_eseq_bytes(source, timing_policy=timing, pedal_policy="preserve"))
+    result = convert_midi_bytes_to_eseq_bytes(source, timing_policy=timing)
+    expected = []
+    for tick, raw in original[:-1]:
+        if raw == press:
+            expected.extend([(tick, bytes((0xB0, controller, 127))), (tick, bytes((0xB2, controller, 100)))])
+        else:
+            expected.append((tick, raw))
+    assert _events(result) == expected
+    assert result[0x51] == 1
+    report = compare_music_bytes(source, result)
+    assert report.expected_channel_events_changed is False
+    assert report.pedal_binary_events_added == 2
+    assert report.pedal_duplicate_events_removed == 1
+
+
+@pytest.mark.parametrize("timing", ("auto", "preserve"))
+@pytest.mark.parametrize("event", (
+    b"\xb1\x79\x00", b"\xb0\x7b\x00", b"\xf0\x07\x7f\x7f\x04\x01\x00\x40\xf7",
+    b"\xb2\x79\x00",
+))
+def test_pedal_history_changes_only_for_the_affected_lane(timing, event):
+    press = b"\xb0\x40\x64"
+    source = _midi([(0, press), (100, event), (200, press)])
+    result = convert_midi_bytes_to_eseq_bytes(source, timing_policy=timing)
+    pedals = [raw for _, raw in _events(result) if raw[:2] in (b"\xb0\x40", b"\xb2\x40")]
+    expected = [b"\xb0\x40\x7f", b"\xb2\x40\x64"]
+    if event == b"\xb2\x79\x00":  # Only the generated detail channel was reset.
+        expected.append(b"\xb2\x40\x64")
+    assert pedals == expected
+    assert compare_music_bytes(source, result).expected_channel_events_changed is False
 
 
 @pytest.mark.parametrize("value", (1, 126))

@@ -678,3 +678,52 @@ def test_backup_still_restores_originals_with_checks_and_verification_disabled(f
         )
     assert {entry.path: read_file(target, entry.path) for entry in image.read_image_listing(target).entries} == original
     assert session.last_floppy_save_diagnostics["restoration"]["status"] == "complete"
+
+
+@pytest.mark.parametrize("attributes", [0x00, 0x01, 0x02, 0x04, 0x20, 0x27])
+@pytest.mark.parametrize("fault", [None, "timestamp", "attributes"])
+def test_cancel_after_delete_checks_restored_dos_metadata(floppy_save, monkeypatch, attributes, fault):
+    session, source, target, read_file = floppy_save
+    directory, slots = image._fat12_directory_slots(target, "")
+    name = "CHANGE.MID"
+    entry = image._find_fat12_entry(directory, name, original_path=name)
+    offset = slots[entry["offset"] // 32]
+    with open(target, "r+b") as handle:
+        handle.seek(offset + 11)
+        handle.write(bytes([attributes]))
+        handle.seek(offset + 22)
+        handle.write(((13 << 11) | (41 << 5) | 12).to_bytes(2, "little"))
+        handle.write((((1999 - 1980) << 9) | (6 << 5) | 17).to_bytes(2, "little"))
+
+    def current():
+        return next(item for item in image.read_image_listing(target).entries if item.path == name)
+
+    original = current()
+    stopped = threading.Event()
+    run = session._run_mtools
+
+    def cancel_after_deletion(args, message, cancel_callback=None):
+        operation = os.path.basename(args[0])
+        if operation == "mattrib" and fault == "attributes":
+            return  # Simulate false success writing DOS flags.
+        if operation == "mcopy" and fault == "timestamp" and "-m" in args:
+            args = [arg for arg in args if arg != "-m"]
+        result = run(args, message, cancel_callback=cancel_callback)
+        if operation == "mdel":
+            stopped.set()
+        return result
+
+    monkeypatch.setattr(session, "_run_mtools", cancel_after_deletion)
+    with pytest.raises(image.FloppyOperationCancelled):
+        session._sync_modified_image_files_to_floppy_drive(source, target, cancel_callback=stopped.is_set)
+    assert stopped.is_set()
+    assert read_file(target, name) == b"old recording"
+    restoration = session.last_floppy_save_diagnostics["restoration"]
+    restored = current()
+    if fault == "timestamp" or (fault == "attributes" and attributes != 0x20):
+        assert restoration["status"] == "incomplete"
+        assert "metadata differs" in str(restoration["error"])
+    else:
+        assert restoration["status"] == "complete"
+        assert restored.attributes == original.attributes
+        assert restored.modified_time == original.modified_time

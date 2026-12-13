@@ -11,6 +11,7 @@ from aps_midi_prep_tool_app.eseq_converter import convert_midi_bytes_to_eseq_byt
 from aps_midi_prep_tool_app.markiv_backup import backup
 from aps_midi_prep_tool_app.markiv_backup.library import scan_library
 from aps_midi_prep_tool_app.markiv_backup.solo_export import _contains_performance
+from aps_midi_prep_tool_app.midi_type0_converter import _encode_vlq
 from test_markiv_usb_export import _audio, _midi, _write, _input
 from test_pedal_playback_timeline import _midi as _raw_midi
 
@@ -200,3 +201,48 @@ def test_standalone_metadata_validation_continues_after_played_notes(other_track
     tracks = [notes, [(120, invalid)]] if other_track else [[notes[0], (120, invalid), notes[1]]]
     with pytest.raises(exception):
         _contains_performance(_raw_midi(*tracks), None)
+
+
+@pytest.mark.parametrize("meta_type", [0x01, 0x03, 0x7F])
+@pytest.mark.parametrize("length", [127, 128, 129, 191, 255, 16384])
+def test_standalone_metadata_accepts_multibyte_lengths(meta_type, length):
+    data = b"\x80" + b"A" * (length - 2) + b"\xff"
+    metadata = b"\xff" + bytes([meta_type]) + _encode_vlq(length) + data
+    original = _raw_midi([
+        (0, metadata), (240, b"\x90\x3c\x50"), (480, b"\x80\x3c\x00"),
+    ])
+
+    assert _contains_performance(original, None)
+
+
+@pytest.mark.parametrize("archive", [False, True])
+@pytest.mark.parametrize("archival_output", [False, True])
+def test_standalone_export_preserves_long_metadata_byte_exactly(tmp_path, archive, archival_output):
+    source = tmp_path / "source"
+    # The affected Yamaha songs have 191-byte track names (VLQ 81 3F).
+    metadata = b"\xff\x03\x81\x3f" + b"A" * 191
+    original = _raw_midi([
+        (0, metadata), (240, b"\x90\x3c\x50"), (480, b"\x80\x3c\x00"),
+    ])
+    source_path = _write(source, "songs/user/1/Song.mid", original)
+    selected = _input(source, tmp_path, archive)
+
+    result = backup.run_backup(scan_library(selected), tmp_path / "output",
+                               archival_mode=archival_output, audio_output=MIDI_MP3)
+
+    assert (result.status, result.decoded, result.audio_skipped) == ("complete", 1, 0), result.errors
+    manifest = json.loads((result.folder / backup.MANIFEST).read_text())
+    derivative, = manifest["derivatives"]
+    assert derivative["status"] == "verified"
+    assert (result.folder / derivative["destination"]).read_bytes() == original
+    assert source_path.read_bytes() == original
+    assert backup.verify_backup(result.folder) == []
+
+
+def test_long_metadata_does_not_mask_later_invalid_key_signature():
+    original = _raw_midi([
+        (0, b"\xff\x03\x81\x3f" + b"A" * 191),
+        (0, b"\x90\x3c\x50"), (120, b"\xff\x59\x02\xfe\xff"),
+    ])
+    with pytest.raises(mido.KeySignatureError):
+        _contains_performance(original, None)

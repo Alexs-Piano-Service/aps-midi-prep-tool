@@ -17,8 +17,7 @@ jobs:
   tests:
     name: Tests (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
-    # Temporary headroom while timing artifacts establish the cost after
-    # removing per-test GC overhead. Keep all regression and native checks.
+    # Allow a full serial Qt run followed by the native Windows tests.
     timeout-minutes: 120
     strategy:
       fail-fast: false
@@ -26,62 +25,47 @@ jobs:
         os: [ubuntu-latest, windows-latest]
     env:
       QT_QPA_PLATFORM: offscreen
+      REGRESSION_ARGS: >-
+        tests -x -vv --capture=tee-sys --ignore=tests/windows --durations=20
+        --full-trace -o faulthandler_timeout=120 --junitxml=test-results/regression.xml
+        --timing-report=test-results/regression-timings.json
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
           python-version: '3.11'
           cache: pip
-          cache-dependency-path: requirements-test.txt
+          cache-dependency-path: |
+            requirements-test.txt
+            ${{ runner.os == 'Windows' && 'requirements-build.txt' || '' }}
+      - name: Check Python syntax
+        run: python -m compileall -q aps_midi_prep_tool.py aps_midi_prep_tool_app scripts
+      - name: Check AppImage build script
+        if: runner.os == 'Linux'
+        run: bash -n scripts/build_appimage.sh
+      - name: Set up Windows tests and packaging
+        if: runner.os == 'Windows'
+        uses: ./.github/actions/setup-windows
       - name: Install Linux image, audio, and Qt dependencies
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends mtools lame libegl1 libopengl0 libpulse0 fluidsynth timgm6mb-soundfont
-      - name: Install Windows image tools and MP3 encoder
-        if: runner.os == 'Windows'
-        id: msys2
-        uses: msys2/setup-msys2@v2
-        with:
-          msystem: UCRT64
-          install: >-
-            mingw-w64-ucrt-x86_64-mtools
-            mingw-w64-ucrt-x86_64-lame
-      - name: Expose Windows image tools to Python
-        if: runner.os == 'Windows'
-        shell: pwsh
-        env:
-          MSYS2_LOCATION: ${{ steps.msys2.outputs.msys2-location }}
-        run: |
-          $toolDirectory = Join-Path $env:MSYS2_LOCATION 'ucrt64\bin'
-          foreach ($tool in 'mformat', 'mcopy', 'mdir', 'mdel', 'mren') {
-            $toolPath = Join-Path $toolDirectory "$tool.exe"
-            if (!(Test-Path -LiteralPath $toolPath)) { throw "Missing Windows image tool: $toolPath" }
-            Write-Host "$tool -> $toolPath"
-          }
-          Add-Content -Path $env:GITHUB_PATH -Value $toolDirectory -Encoding utf8
-      - name: Stage Windows MP3 encoder
-        if: runner.os == 'Windows'
-        shell: pwsh
-        env:
-          MSYS2_LOCATION: ${{ steps.msys2.outputs.msys2-location }}
-        run: ./scripts/stage_windows_lame.ps1 -SourceDirectory (Join-Path $env:MSYS2_LOCATION 'ucrt64/bin') -Destination "$env:RUNNER_TEMP/aps-lame"
-      - name: Install test dependencies
-        run: python -m pip install -r requirements-test.txt
-      - name: Install Linux HFE test dependency
+      - name: Install Linux test dependencies and verify image tools
         if: runner.os == 'Linux'
         # Greaseweazle v1.23, pinned to its upstream source commit.
-        run: python -m pip install git+https://github.com/keirf/greaseweazle@a0ae343d7e2603b9f3fdc0149ef8e89de5399f58
-      - name: Install Windows HFE test dependency
-        if: runner.os == 'Windows'
-        shell: pwsh
-        run: ./scripts/stage_windows_hfe_tool.ps1 -Destination "$env:RUNNER_TEMP/aps-hfe"
-      - name: Verify image tools are available
-        run: python scripts/check_mtools.py
-      - name: Verify HFE helper is available
-        run: gw convert --help
-      - name: Check Python syntax
-        run: python -m compileall -q aps_midi_prep_tool.py aps_midi_prep_tool_app scripts
+        run: |
+          python -m pip install -r requirements-test.txt git+https://github.com/keirf/greaseweazle@a0ae343d7e2603b9f3fdc0149ef8e89de5399f58
+          python scripts/check_mtools.py
+          gw convert --help
+      - name: Record Windows environment for automatic signing
+        id: environment
+        # Optional evidence only. Its absence forces a full rerun in signing.
+        continue-on-error: true
+        if: >-
+          runner.os == 'Windows' && github.event_name == 'push' &&
+          github.ref == 'refs/heads/main' && github.repository == 'Alexs-Piano-Service/aps-midi-prep-tool'
+        run: python -m scripts.windows_ci --record
       - name: Run automated tests on Linux
         if: runner.os == 'Linux'
         shell: bash
@@ -92,7 +76,7 @@ jobs:
           set -o pipefail
           mkdir -p test-results
           python -m pip freeze > test-results/dependencies.txt
-          python -u -m pytest tests -x -vv --capture=tee-sys --ignore=tests/windows --durations=20 --full-trace -o faulthandler_timeout=120 --junitxml=test-results/regression.xml --timing-report=test-results/regression-timings.json 2>&1 | tee test-results/regression.log
+          python -u -m pytest ${{ env.REGRESSION_ARGS }} 2>&1 | tee test-results/regression.log
       - name: Run automated tests on Windows
         if: runner.os == 'Windows'
         # Git Bash enables backup/restore privileges, bypassing Windows ACL checks.
@@ -101,16 +85,12 @@ jobs:
         env:
           APS_REQUIRE_AUDIO_TESTS: '0'
         run: |
-          New-Item -ItemType Directory -Force -Path test-results | Out-Null
-          python -m pip freeze | Set-Content -Encoding utf8 -Path test-results/dependencies.txt
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          python -u -m pytest tests -x -vv --capture=tee-sys --ignore=tests/windows --durations=20 --full-trace -o faulthandler_timeout=120 --junitxml=test-results/regression.xml --timing-report=test-results/regression-timings.json 2>&1 | Tee-Object -FilePath test-results/regression.log
+          python -u -m pytest ${{ env.REGRESSION_ARGS }} 2>&1 | Tee-Object -FilePath test-results/regression.log
           exit $LASTEXITCODE
       - name: Run native Windows image, audio, and process tests
         if: runner.os == 'Windows'
         shell: pwsh
         run: |
-          New-Item -ItemType Directory -Force -Path test-results | Out-Null
           python -u -m pytest -q tests/windows --windows-require-tools -o faulthandler_timeout=120 --junitxml=test-results/windows.xml --timing-report=test-results/windows-timings.json 2>&1 | Tee-Object -FilePath test-results/windows.log
           exit $LASTEXITCODE
       - name: Build portable Windows manual test kit
@@ -133,6 +113,12 @@ jobs:
           if-no-files-found: warn
       - name: Check whitespace
         run: git diff --check
-      - name: Check AppImage build script
-        if: runner.os == 'Linux'
-        run: bash -n scripts/build_appimage.sh
+      - name: Publish the tested Windows environment
+        if: steps.environment.outcome == 'success'
+        continue-on-error: true
+        uses: actions/upload-artifact@v7
+        with:
+          # The artifact digest must cover the file itself, without ZIP metadata.
+          archive: false
+          path: ${{ runner.temp }}/windows-environment.json
+          if-no-files-found: error
