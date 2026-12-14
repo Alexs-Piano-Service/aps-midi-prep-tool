@@ -34,6 +34,10 @@ with release sections grouped by version and date.
 
 ### Fixed
 
+- Share unchanged staged files across Undo and automatic preparation. Keep
+  earlier edits available if temporary space runs out.
+- Record batch save progress in a persistent journal. On startup, offer to
+  restore the originals after an interruption and preserve conflicting files.
 - Fix Windows disk-image extraction when the fallback reader mistakes a
   temporary folder's drive letter for a floppy drive.
 - Keep the album title, playback order and unlisted songs when saving a

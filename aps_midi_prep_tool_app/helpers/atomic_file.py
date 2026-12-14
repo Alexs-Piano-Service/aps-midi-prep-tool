@@ -83,7 +83,7 @@ class PublishedFile:
         _check_parent(self.destination, self.parent_identity)
         return True
 
-    def quarantine_if_unchanged(self, destination=None, *, missing_ok=False):
+    def quarantine_if_unchanged(self, destination=None, *, missing_ok=False, before_move=None):
         """Detach the current entry without ever discarding its inode.
 
         The first check avoids disturbing known conflicts. Only the check of
@@ -108,6 +108,8 @@ class PublishedFile:
                 handle.write("\n")
                 handle.flush()
                 os.fsync(handle.fileno())
+            if before_move is not None:
+                before_move(captured)
             _check_parent(self.destination, self.parent_identity)
             # The fresh private directory has no existing captured entry.
             # Rename is atomic and stays on the destination's filesystem.
@@ -125,9 +127,9 @@ class PublishedFile:
             raise FileRollbackError(exc, retained, directory) from exc
         return (captured,)
 
-    def remove_if_unchanged(self):
+    def remove_if_unchanged(self, *, before_move=None):
         """Remove the public name and return preserved quarantine paths."""
-        paths = self.quarantine_if_unchanged(missing_ok=True)
+        paths = self.quarantine_if_unchanged(missing_ok=True, before_move=before_move)
         if paths and os.path.lexists(self.destination):
             raise FileRollbackError(
                 OSError("Another output appeared during rollback; it was kept."),
@@ -423,7 +425,8 @@ def publish_new_file(staged_path, destination, *, check_cancel=None, published_c
 
 
 def atomic_write_bytes(dest_path, payload, *, validate=None, replace_existing=True,
-                       published_callback=None, before_replace=None, allow_copy=True, mode=None):
+                       published_callback=None, before_replace=None, allow_copy=True, mode=None,
+                       publishing_callback=None):
     """Replace a destination only after its temporary output passes readback checks.
 
     Existing destination permissions and symlinks are preserved, and read-only
@@ -433,14 +436,18 @@ def atomic_write_bytes(dest_path, payload, *, validate=None, replace_existing=Tr
     destination symlink. Filesystems without hard links use exclusive creation
     and cleanup for new files. Backups remain the caller's responsibility.
     ``published_callback`` receives a ``PublishedFile`` receipt as soon as the
-    output is published, even if later cleanup fails. ``before_replace``
+    output is published, even if later cleanup fails. ``publishing_callback``
+    receives the staged inode's receipt before a replace, rename or link.
+    A streaming fallback creates a different inode, so only its completed
+    receipt can authorize rollback. ``before_replace``
     receives the resolved destination after staging and before publication. It
     is not an atomic ownership guard. Rollback must detach the existing entry
     there and publish exclusively with ``allow_copy=False``. ``mode`` applies
     permissions to the private staged file, before it becomes visible.
     """
     dest_path = (os.path.realpath if replace_existing else os.path.abspath)(os.fsdecode(dest_path))
-    parent_identity = _parent_identity(dest_path) if published_callback is not None else None
+    parent_identity = (_parent_identity(dest_path)
+                       if published_callback is not None or publishing_callback is not None else None)
     descriptor, temp_path = tempfile.mkstemp(
         prefix=".aps_write_", suffix=".tmp", dir=os.path.dirname(dest_path),
     )
@@ -475,7 +482,7 @@ def atomic_write_bytes(dest_path, payload, *, validate=None, replace_existing=Tr
             os.chmod(temp_path, mode)
 
         receipt = None
-        if published_callback is not None and (replace_existing or os.name == "nt"):
+        if publishing_callback is not None or (published_callback is not None and (replace_existing or os.name == "nt")):
             # The staged file becomes the destination inode. Capture it before
             # publication; inspecting the destination afterwards could adopt a
             # different process's replacement as our output. Rename can change
@@ -484,6 +491,8 @@ def atomic_write_bytes(dest_path, payload, *, validate=None, replace_existing=Tr
                 dest_path, _file_identity(os.stat(temp_path)),
                 hashlib.sha256(written).digest(), parent_identity,
             )
+            if publishing_callback is not None:
+                publishing_callback(receipt)
             _check_parent(dest_path, parent_identity)
         if before_replace is not None:
             before_replace(dest_path)

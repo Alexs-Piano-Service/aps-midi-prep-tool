@@ -29,6 +29,7 @@ notes or choose **Help → Check for Updates...**.
 | Preset the app for a USB drive or another user | [Startup configuration](startup-configuration.md) |
 | A Windows disk operation fails or stalls | [Windows disk troubleshooting](windows-disk-troubleshooting.md) |
 | A filename rename was interrupted | [Rename recovery](rename-recovery.md) |
+| APS closed during a batch save | [Recover an interrupted batch save](preparation-reliability.md#recover-an-interrupted-batch-save) |
 | A floppy read or bulk extraction stopped partway through | [Preserve recovery and extraction work](preparation-reliability.md#preserve-recovery-and-extraction-work) |
 
 Still stuck? Choose **Help → Report a Bug...**. Include what you tried, the exact

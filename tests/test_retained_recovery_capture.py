@@ -9,6 +9,7 @@ from aps_midi_prep_tool_app.helpers import file_batch
 
 
 def _capture_directory_in(tmp_path, monkeypatch):
+    monkeypatch.setenv("APS_MIDI_BATCH_RECOVERY_DIR", str(tmp_path))
     real_mkdtemp = floppy_image.tempfile.mkdtemp
 
     def make_directory(*args, **kwargs):

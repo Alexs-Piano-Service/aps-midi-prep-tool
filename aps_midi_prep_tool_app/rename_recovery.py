@@ -9,6 +9,7 @@ import shutil
 import sys
 import tempfile
 import time
+import uuid
 
 # Kept separate from the MIDI move primitive, so a failed move cannot also corrupt
 # the journal describing it. Tests fault these operations independently.
@@ -23,17 +24,21 @@ _MANIFEST_REPLACE_RETRY_DELAY = 0.05
 _MANIFEST_REPLACE_RETRY_ERRORS = {5, 32, 33}
 
 
-def recovery_root():
-    override = os.environ.get("APS_MIDI_RENAME_RECOVERY_DIR")
-    if override:
-        return Path(override).expanduser().absolute()
+def application_state_root():
     if sys.platform == "win32":
         base = Path(os.environ.get("LOCALAPPDATA") or Path.home() / "AppData" / "Local")
     elif sys.platform == "darwin":
         base = Path.home() / "Library" / "Application Support"
     else:
         base = Path(os.environ.get("XDG_STATE_HOME") or Path.home() / ".local" / "state")
-    return base / "APS MIDI Prep Tool" / "rename-recovery"
+    return base / "APS MIDI Prep Tool"
+
+
+def recovery_root():
+    override = os.environ.get("APS_MIDI_RENAME_RECOVERY_DIR")
+    if override:
+        return Path(override).expanduser().absolute()
+    return application_state_root() / "rename-recovery"
 
 
 def sync_directory(path):
@@ -59,7 +64,7 @@ def sync_file(path):
         os.fsync(handle.fileno())
 
 
-def write_manifest(directory, manifest, *, check_cancel=None):
+def write_manifest(directory, manifest, *, check_cancel=None, exclusive_stage=False):
     """Flush and atomically publish a journal; a failed checkpoint stays fatal.
 
     ``check_cancel`` may raise the caller's cancellation exception while waiting
@@ -67,8 +72,10 @@ def write_manifest(directory, manifest, *, check_cancel=None):
     remain available when publication fails or the wait is cancelled.
     """
     directory = Path(directory)
-    staged = directory / "manifest.json.new"
-    with open(staged, "w", encoding="utf-8") as handle:
+    # After reconnecting removable storage, a previously used staging name
+    # could refer to another file. Never truncate it to mirror a checkpoint.
+    staged = directory / (f"manifest.{uuid.uuid4().hex}.new" if exclusive_stage else "manifest.json.new")
+    with open(staged, "x" if exclusive_stage else "w", encoding="utf-8") as handle:
         json.dump(manifest, handle, indent=2, ensure_ascii=False)
         handle.write("\n")
         handle.flush()
@@ -89,8 +96,7 @@ def write_manifest(directory, manifest, *, check_cancel=None):
     sync_directory(directory)
 
 
-@contextlib.contextmanager
-def recovery_lock(root):
+def ensure_recovery_root(root):
     root = Path(root)
     missing = []
     parent = root
@@ -100,6 +106,12 @@ def recovery_lock(root):
     root.mkdir(parents=True, exist_ok=True)
     for created in reversed(missing):
         sync_directory(created.parent)
+
+
+@contextlib.contextmanager
+def recovery_lock(root, *, busy_message="Another APS rename or recovery is running. Try again when it finishes."):
+    root = Path(root)
+    ensure_recovery_root(root)
     with open(root / ".lock", "a+b") as handle:
         handle.seek(0, os.SEEK_END)
         if handle.tell() == 0:
@@ -114,7 +126,7 @@ def recovery_lock(root):
                 import fcntl
                 fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except OSError as exc:
-            raise RuntimeError("Another APS rename or recovery is running. Try again when it finishes.") from exc
+            raise RuntimeError(busy_message) from exc
         try:
             yield
         finally:

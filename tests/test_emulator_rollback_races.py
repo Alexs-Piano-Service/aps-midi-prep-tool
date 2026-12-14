@@ -33,12 +33,7 @@ def test_emulator_rollback_preserves_replacement_arriving_at_mutation(
 
     recovery_root = tmp_path / "recovery"
     recovery_root.mkdir()
-    real_mkdtemp = file_batch.tempfile.mkdtemp
-
-    def make_recovery_directory(suffix=None, prefix=None, dir=None):
-        return real_mkdtemp(suffix=suffix, prefix=prefix, dir=dir or recovery_root)
-
-    monkeypatch.setattr(file_batch.tempfile, "mkdtemp", make_recovery_directory)
+    monkeypatch.setenv("APS_MIDI_BATCH_RECOVERY_DIR", str(recovery_root))
     replacement = tmp_path / "competing-image"
     competing_contents = b"another application's newer image"
     replacement.write_bytes(competing_contents)
@@ -134,7 +129,7 @@ def test_cancelled_emulator_export_reports_retained_files_after_successful_rollb
         destination.write_bytes(original)
     recovery_root = tmp_path / "recovery"
     recovery_root.mkdir()
-    monkeypatch.setattr(file_batch.tempfile, "tempdir", str(recovery_root))
+    monkeypatch.setenv("APS_MIDI_BATCH_RECOVERY_DIR", str(recovery_root))
     real_verify = builder.verify_image_payloads
     published = []
 

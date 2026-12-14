@@ -78,7 +78,7 @@ def test_retirement_failure_restores_images_song_list_and_manifest(collection, m
     before = _contents(output)
     recovery_root = source.parent / "recovery"
     recovery_root.mkdir()
-    monkeypatch.setattr(file_batch.tempfile, "tempdir", str(recovery_root))
+    monkeypatch.setenv("APS_MIDI_BATCH_RECOVERY_DIR", str(recovery_root))
     real_unlink = file_batch.os.unlink
     deleted = []
 
@@ -131,7 +131,7 @@ def test_rebuild_preserves_replacement_arriving_at_retirement(collection, monkey
     external.write_bytes(b"another application's image")
     recovery_root = source.parent / "recovery"
     recovery_root.mkdir()
-    monkeypatch.setattr(file_batch.tempfile, "tempdir", str(recovery_root))
+    monkeypatch.setenv("APS_MIDI_BATCH_RECOVERY_DIR", str(recovery_root))
     captured_paths = []
 
     def replace_before_capture(path, destination, *args, **kwargs):

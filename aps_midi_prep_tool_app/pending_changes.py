@@ -1,10 +1,9 @@
 """Review and undo history for staged edits; never writes source songs."""
 
 import copy
+import errno
 import json
 import os
-import shutil
-import tempfile
 import uuid
 from functools import wraps
 
@@ -22,6 +21,7 @@ from .drop_table_widget import zip_import_operation
 from .eseq_pianodir import PianodirMetadata
 from .preparation_layer import PREPARATION_ID_ROLE, PreparationLayer
 from .smart_pianosoft import smart_pianosoft_catalog_from_session
+from .staged_assets import SnapshotAssets, StagedFileStore, StagingStorageError
 
 
 _STATE_FIELDS = (
@@ -47,14 +47,34 @@ def staged_batch(method):
         if not getattr(self, "_pending_review_initialized", False) or getattr(self, "_staging_depth", 0):
             return method(self, *args, **kwargs)
         self._commit_staged_metadata_edit()
-        snapshot = self._capture_staged_state()
+        try:
+            snapshot = self._capture_staged_state()
+        except OSError as exc:
+            self._report_staging_error(exc)
+            return
         self._staging_depth = 1
         self._refresh_pending_changes_ui()
         try:
             return method(self, *args, **kwargs)
+        except OSError as exc:
+            if (not isinstance(exc, StagingStorageError)
+                    and exc.errno not in (errno.ENOSPC, getattr(errno, "EDQUOT", -1))
+                    and getattr(exc, "winerror", None) not in (39, 112)):
+                raise
+            # A nested preparation snapshot can fail after conversion has
+            # started. Roll back the whole action, retaining Undo if even a
+            # working copy cannot be allocated until space is freed.
+            if snapshot["session"] == id(self.image_session) and snapshot["epoch"] == self._staging_epoch:
+                try:
+                    self._restore_staged_snapshot(snapshot, reuse_originals=True)
+                    snapshot = None
+                except StagingStorageError:
+                    pass
+            self._report_staging_error(exc)
         finally:
             self._staging_depth = 0
-            self._record_staged_snapshot(snapshot)
+            if snapshot is not None:
+                self._record_staged_snapshot(snapshot)
             self._refresh_pending_changes_ui()
             collect = getattr(getattr(self, "table", None), "collect_unused_zip_imports", None)
             if callable(collect):
@@ -113,7 +133,8 @@ class _MetadataUndoFilter(QObject):
 
     def eventFilter(self, editor, event):
         if event.type() in (QEvent.FocusIn, QEvent.KeyPress, QEvent.InputMethod, QEvent.MouseButtonPress):
-            self.window._begin_staged_metadata_edit(editor)
+            if self.window._begin_staged_metadata_edit(editor) is False:
+                return event.type() != QEvent.FocusIn
         return False
 
 
@@ -144,6 +165,7 @@ class PendingChangesMixin:
 
     def _init_pending_changes_ui(self, layout):
         self._staged_undo_stack = []
+        self._staged_files = StagedFileStore()
         self._staging_epoch = 0
         self._undo_all_requires_source_reset = False
         self._staged_metadata_edit = None
@@ -178,7 +200,18 @@ class PendingChangesMixin:
         if pending and pending[0] is not editor:
             self._commit_staged_metadata_edit()
         if self._staged_metadata_edit is None:
-            self._staged_metadata_edit = (editor, self._capture_staged_state())
+            try:
+                self._staged_metadata_edit = (editor, self._capture_staged_state())
+            except OSError as exc:
+                # A modal warning here would cause another focus-in event.
+                self._report_staging_error(exc, modal=False)
+                return False
+
+    def _report_staging_error(self, error, *, modal=True):
+        message = self._pending_text("storage_error", error=str(error))
+        self.status_label.setText(message)
+        if modal:
+            QMessageBox.warning(self, self._pending_text("undo"), message)
 
     def _commit_staged_metadata_edit(self):
         pending = getattr(self, "_staged_metadata_edit", None)
@@ -191,7 +224,7 @@ class PendingChangesMixin:
     def _record_staged_snapshot(self, snapshot):
         if (snapshot["session"] == id(self.image_session)
                 and snapshot["epoch"] == self._staging_epoch
-                and snapshot["signature"] != self._staged_signature()):
+                and (snapshot["signature"] != self._staged_signature() or snapshot["assets"].changed())):
             self._staged_undo_stack.append(snapshot)
         else:
             snapshot["assets"].cleanup()
@@ -251,28 +284,21 @@ class PendingChangesMixin:
             if item is not None and not item.data(PREPARATION_ID_ROLE):
                 item.setData(PREPARATION_ID_ROLE, uuid.uuid4().hex)
         signature = self._staged_signature()
-        assets = tempfile.TemporaryDirectory(prefix="aps_undo_")
-        copies = {}
         material_paths = list(getattr(self, "pendingImageAdditions", {}).values())
         material_paths += list(getattr(self, "pendingImageReplacements", {}).values())
         material_paths += list(getattr(self, "pendingImageCatalogRemovals", {}).values())
         material_paths += [item.get("temp_path") for item in getattr(self, "pendingRegularConversions", {}).values()]
         material_paths.append(getattr(self, "pendingSmartPianoSoftCatalogReplacement", ""))
         try:
-            for source in dict.fromkeys(material_paths):
-                if source and os.path.isfile(source):
-                    target = os.path.join(assets.name, str(len(copies)) + "_" + os.path.basename(source))
-                    shutil.copy2(source, target)
-                    copies[source] = target
-        except Exception:
-            assets.cleanup()
-            raise
+            assets = SnapshotAssets(self._staged_files, material_paths)
+        except OSError as exc:
+            raise StagingStorageError(str(exc)) from exc
         row_identities = {
             row: self.table.item(row, 1).data(PREPARATION_ID_ROLE)
             for row in range(self.table.rowCount()) if self.table.item(row, 1) is not None
         }
         return {
-            "signature": signature, "state": signature[0], "assets": assets, "copies": copies,
+            "signature": signature, "state": signature[0], "assets": assets, "copies": assets.copies,
             "settings": signature[4],
             "session": id(self.image_session),
             "epoch": self._staging_epoch,
@@ -431,8 +457,13 @@ class PendingChangesMixin:
         snapshot = self._staged_undo
         if not snapshot or snapshot["session"] != id(self.image_session):
             return
+        try:
+            self._restore_staged_snapshot(snapshot)
+        except StagingStorageError as exc:
+            self._report_staging_error(exc)
+            return
         self._staged_undo_stack.pop()
-        self._restore_staged_snapshot(snapshot)
+        self._refresh_pending_changes_ui()
         self.status_label.setText(self._pending_text("undone"))
 
     @zip_import_operation
@@ -447,17 +478,25 @@ class PendingChangesMixin:
             return
         restore_sources = (snapshots[0].get("restore_sources_after_undo_all", False) if snapshots
                            else self._undo_all_requires_source_reset)
-        rollback = self._capture_staged_state() if restore_sources else None
-        self._staged_undo_stack = []
+        rollback = None
         try:
+            if restore_sources:
+                rollback = self._capture_staged_state()
+            self._staged_undo_stack = []
             if snapshots:
                 self._restore_staged_snapshot(snapshots[0])
             if restore_sources:
                 self._discard_remaining_changes_after_save()
         except Exception as exc:
-            if rollback is not None:
-                self._restore_staged_snapshot(rollback)
             self._staged_undo_stack = snapshots
+            if rollback is not None:
+                try:
+                    self._restore_staged_snapshot(rollback, reuse_originals=True)
+                except StagingStorageError as storage_error:
+                    self._staged_undo_stack.append(rollback)
+                    self._refresh_pending_changes_ui()
+                    self._report_staging_error(storage_error)
+                    return
             self._refresh_pending_changes_ui()
             message = self._pending_text("undo_all_failed", error=str(exc))
             self.status_label.setText(message)
@@ -510,17 +549,23 @@ class PendingChangesMixin:
             elif self._find_regular_row_for_path(path) < 0:
                 self.add_table_row(path, os.path.basename(path), "", "MNG", title_mode="catalog")
 
-    def _restore_staged_snapshot(self, snapshot):
+    def _restore_staged_snapshot(self, snapshot, *, reuse_originals=False):
         previous_depth = getattr(self, "_staging_depth", 0)
         state = copy.deepcopy(snapshot["state"])
         copies = snapshot["copies"]
+
+        def material(path):
+            # A rebased preparation layer already contains frozen paths.
+            return self._staged_files.working_path(copies.get(path, path),
+                                                   original=path if reuse_originals else None)
+
         for field in ("pendingImageAdditions", "pendingImageReplacements", "pendingImageCatalogRemovals"):
             if field in state:
-                state[field] = {key: copies.get(path, path) for key, path in state[field].items()}
+                state[field] = {key: material(path) for key, path in state[field].items()}
         for item in state.get("pendingRegularConversions", {}).values():
-            item["temp_path"] = copies.get(item.get("temp_path"), item.get("temp_path"))
+            item["temp_path"] = material(item.get("temp_path"))
         catalog_path = state.get("pendingSmartPianoSoftCatalogReplacement", "")
-        state["pendingSmartPianoSoftCatalogReplacement"] = copies.get(catalog_path, catalog_path)
+        state["pendingSmartPianoSoftCatalogReplacement"] = material(catalog_path)
         for key, value in state.items():
             setattr(self, key, value)
         self._preparation_layer = snapshot.get("preparation_layer")

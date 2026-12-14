@@ -16,7 +16,7 @@ from PySide6.QtWidgets import QMessageBox
 from aps_midi_prep_tool_app import emulator_image_builder as builder, main_window
 from aps_midi_prep_tool_app.disk_session_worker import EmulatorImageBuildWorker
 from aps_midi_prep_tool_app.floppy_image import DISK_FORMAT_BY_KEY
-from aps_midi_prep_tool_app.helpers import atomic_file, file_batch
+from aps_midi_prep_tool_app.helpers import atomic_file
 from test_emulator_image_builder import _midi_bytes
 
 
@@ -102,7 +102,7 @@ def test_cancel_after_first_publication_visibly_reports_recovery(
 
     recovery_root = tmp_path / "recovery"
     recovery_root.mkdir()
-    monkeypatch.setattr(file_batch.tempfile, "tempdir", str(recovery_root))
+    monkeypatch.setenv("APS_MIDI_BATCH_RECOVERY_DIR", str(recovery_root))
     if restore_fails:
         def no_hardlinks(*_args, **_kwargs):
             raise OSError(errno.EOPNOTSUPP, "Hard links are unavailable")

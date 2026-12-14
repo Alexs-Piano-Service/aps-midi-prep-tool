@@ -646,3 +646,138 @@ def test_discard_deleted_image_song_restores_original_slot_and_catalog_title(win
     assert w._image_title_is_smart_pianosoft_catalog_backed(names[0])
     w.undo_last_staged_batch()
     assert names[0] in w.pendingImageDeletes
+
+
+def test_fifty_small_edits_share_conversion_and_preparation_files(window, tmp_path, monkeypatch):
+    from aps_midi_prep_tool_app import staged_assets
+
+    w, paths = window
+    storage = tmp_path / "undo"
+    storage.mkdir()
+    monkeypatch.setattr(staged_assets.tempfile, "tempdir", str(storage))
+    batch = []
+    for index in range(10):
+        staged = tmp_path / f"converted-{index}.mid"
+        staged.write_bytes(bytes([index]) * (10 * 1024 * 1024))
+        w.pendingRegularConversions[f"source-{index}.mid"] = {"temp_path": str(staged)}
+        batch.append(staged)
+    before = w._begin_preparation_layer()
+    w._finish_preparation_layer(before)
+
+    @staged_batch
+    def small_edit(window, number):
+        window.pendingEdits[str(paths[0])] = f"Title {number}"
+
+    for index in range(50):
+        small_edit(w, index)
+
+    def used():
+        return sum(path.stat().st_size for path in storage.rglob("*") if path.is_file())
+
+    assert len(w._staged_undo_stack) == 50
+    assert used() == 100 * 1024 * 1024
+    assert len(list(storage.iterdir())) == 1
+    stamp = batch[0].stat()
+    batch[0].write_bytes(b"X" * stamp.st_size)
+    os.utime(batch[0], ns=(stamp.st_atime_ns, stamp.st_mtime_ns))
+    small_edit(w, 50)
+    assert used() == 110 * 1024 * 1024
+    w._clear_staging_history()
+    assert not list(storage.iterdir())
+
+
+def test_undo_files_survive_a_later_edit_of_restored_material(window, tmp_path):
+    w, paths = window
+    staged = tmp_path / "addition.mid"
+    staged.write_bytes(b"original")
+    w.pendingImageAdditions["added.mid"] = str(staged)
+    w.pendingImageReplacements["catalog"] = str(staged)
+    w.pendingSmartPianoSoftCatalogReplacement = str(staged)
+
+    @staged_batch
+    def edit(window, value):
+        window.pendingEdits[str(paths[0])] = value
+
+    edit(w, "one")
+    edit(w, "two")
+    staged.unlink()
+    w.undo_last_staged_batch()
+    restored = Path(w.pendingImageAdditions["added.mid"])
+    assert str(restored) == w.pendingSmartPianoSoftCatalogReplacement == w.pendingImageReplacements["catalog"]
+    restored.write_bytes(b"new data")
+    w.undo_last_staged_batch()
+    assert Path(w.pendingImageAdditions["added.mid"]).read_bytes() == b"original"
+
+
+def test_full_undo_storage_leaves_edits_and_history_available_for_retry(window, tmp_path, monkeypatch):
+    import errno
+    from aps_midi_prep_tool_app import staged_assets
+
+    w, paths = window
+    warnings = []
+    monkeypatch.setattr(main_window.QMessageBox, "warning", lambda *args: warnings.append(args[2]))
+    first = tmp_path / "staged.mid"
+    first.write_bytes(b"original")
+    w.pendingRegularConversions[str(paths[0])] = {"temp_path": str(first)}
+
+    @staged_batch
+    def change(window):
+        window.pendingEdits[str(paths[0])] = "changed"
+        first.write_bytes(b"modified")
+
+    change(w)
+    history = list(w._staged_undo_stack)
+
+    def no_space(source, destination):
+        Path(destination).write_bytes(b"partial")
+        raise OSError(errno.ENOSPC, "No space left")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(staged_assets.shutil, "copy2", no_space)
+        w.discard_staged_song_changes([str(paths[0])])
+        assert w._begin_staged_metadata_edit(w.imagePianodirTitleEdit) is False
+        w.undo_last_staged_batch()
+        assert len(warnings) == 2 and all("No space" in message for message in warnings)
+        assert w.pendingEdits[str(paths[0])] == "changed"
+        assert first.read_bytes() == b"modified"
+        assert w._staged_undo_stack == history
+        assert w.editUndoAction.isEnabled()
+    w.undo_last_staged_batch()
+    assert not w.pendingEdits
+    assert Path(w.pendingRegularConversions[str(paths[0])]["temp_path"]).read_bytes() == b"original"
+
+
+def test_full_storage_during_preparation_recovers_previous_edit_without_copying(window, tmp_path, monkeypatch):
+    import errno
+    from aps_midi_prep_tool_app import staged_assets
+
+    w, paths = window
+    w.trim_title_spaces_for_all(show_summary=False)
+    previous = dict(w.pendingEdits)
+    history = list(w._staged_undo_stack)
+    old, new = tmp_path / "manual.mid", tmp_path / "automatic.mid"
+    old.write_bytes(midi_bytes("Manual"))
+    new.write_bytes(midi_bytes("Automatic"))
+    source = str(paths[0])
+    w.pendingRegularConversions[source] = {"temp_path": str(old)}
+    warnings = []
+    monkeypatch.setattr(main_window.QMessageBox, "warning", lambda *args: warnings.append(args[2]))
+
+    @staged_batch
+    def prepare(window):
+        before = window._begin_preparation_layer()
+        window.pendingEdits[source] = "Automatic"
+        window.pendingRegularConversions[source]["temp_path"] = str(new)
+        def no_space(*args):
+            raise OSError(errno.ENOSPC, "No space left")
+        monkeypatch.setattr(staged_assets.shutil, "copy2", no_space)
+        window._finish_preparation_layer(before)
+
+    prepare(w)
+    assert warnings and "No space" in warnings[0]
+    assert w._staged_undo_stack == history
+    assert w.pendingEdits == previous
+    assert w.pendingRegularConversions[source]["temp_path"] == str(old)
+    assert old.read_bytes() == midi_bytes("Manual")
+    assert not w._staging_depth
+    assert w._preparation_layer is None

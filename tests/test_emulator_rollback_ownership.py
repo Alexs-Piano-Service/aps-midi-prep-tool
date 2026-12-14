@@ -34,12 +34,7 @@ def test_failed_export_preserves_external_changes_and_recovery(
     first, second = destinations
     recovery_root = tmp_path / "recovery"
     recovery_root.mkdir()
-    real_mkdtemp = file_batch.tempfile.mkdtemp
-
-    def make_recovery_directory(suffix=None, prefix=None, dir=None):
-        return real_mkdtemp(suffix=suffix, prefix=prefix, dir=dir or recovery_root)
-
-    monkeypatch.setattr(file_batch.tempfile, "mkdtemp", make_recovery_directory)
+    monkeypatch.setenv("APS_MIDI_BATCH_RECOVERY_DIR", str(recovery_root))
     real_write = file_batch.atomic_write_bytes
     real_verify = builder.verify_image_payloads
     published = {}

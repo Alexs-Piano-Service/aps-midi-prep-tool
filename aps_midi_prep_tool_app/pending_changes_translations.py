@@ -268,3 +268,17 @@ PENDING_CHANGE_MESSAGES["save_as.overwrite.restore_failed"] = {
     "ko": "일부 대상 파일을 복원할 수 없습니다. 복구용 사본은 {folder}에 있습니다.",
     "zh-Hans": "无法恢复部分目标文件。恢复副本位于 {folder}。",
 }
+PENDING_CHANGE_MESSAGES["pending.storage_error"] = {
+    "en": "Undo needs temporary storage. Check the available space and try again.\n\n{error}",
+    "es": "Deshacer necesita almacenamiento temporal. Compruebe el espacio disponible e inténtelo de nuevo.\n\n{error}",
+    "fr": "L’annulation nécessite un espace de stockage temporaire. Vérifiez l’espace disponible et réessayez.\n\n{error}",
+    "de": "Zum Rückgängigmachen wird temporärer Speicher benötigt. Prüfen Sie den freien Speicherplatz und versuchen Sie es erneut.\n\n{error}",
+    "it": "Per annullare serve spazio temporaneo. Controlla lo spazio disponibile e riprova.\n\n{error}",
+    "pt-BR": "Desfazer requer armazenamento temporário. Verifique o espaço disponível e tente novamente.\n\n{error}",
+    "bg": "За отмяната е необходимо временно място. Проверете свободното място и опитайте отново.\n\n{error}",
+    "nl": "Ongedaan maken vereist tijdelijke opslag. Controleer de beschikbare ruimte en probeer het opnieuw.\n\n{error}",
+    "pl": "Cofanie wymaga miejsca na pliki tymczasowe. Sprawdź dostępne miejsce i spróbuj ponownie.\n\n{error}",
+    "ja": "元に戻すには一時保存領域が必要です。空き容量を確認して、もう一度お試しください。\n\n{error}",
+    "ko": "실행 취소에는 임시 저장 공간이 필요합니다. 여유 공간을 확인하고 다시 시도하세요.\n\n{error}",
+    "zh-Hans": "撤销操作需要临时存储空间。请检查可用空间并重试。\n\n{error}",
+}

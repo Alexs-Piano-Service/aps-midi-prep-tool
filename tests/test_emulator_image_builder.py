@@ -772,7 +772,7 @@ def test_replacement_commit_failure_restores_every_existing_image(
     output.mkdir()
     recovery_root = tmp_path / "recovery"
     recovery_root.mkdir()
-    monkeypatch.setattr(file_batch.tempfile, "tempdir", str(recovery_root))
+    monkeypatch.setenv("APS_MIDI_BATCH_RECOVERY_DIR", str(recovery_root))
     for index in range(1, 3):
         (source / f"Song {index}.mid").write_bytes(
             _midi_bytes(f"Song {index}")
@@ -842,15 +842,7 @@ def test_incomplete_emulator_rollback_retains_originals_and_manifest(
     first, second = originals
     recovery_root = tmp_path / "recovery"
     recovery_root.mkdir()
-    real_mkdtemp = file_batch.tempfile.mkdtemp
-
-    def make_recovery_directory(suffix=None, prefix=None, dir=None):
-        return real_mkdtemp(suffix=suffix, prefix=prefix, dir=dir or recovery_root)
-
-    monkeypatch.setattr(
-        file_batch.tempfile, "mkdtemp",
-        make_recovery_directory,
-    )
+    monkeypatch.setenv("APS_MIDI_BATCH_RECOVERY_DIR", str(recovery_root))
     real_write = file_batch.atomic_write_bytes
     real_verify = emulator_image_builder.verify_image_payloads
 

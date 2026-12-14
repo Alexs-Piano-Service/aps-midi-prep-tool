@@ -14,14 +14,7 @@ from aps_midi_prep_tool_app.helpers import atomic_file, file_batch
 def recovery_root(tmp_path, monkeypatch):
     directory = tmp_path / "recovery"
     directory.mkdir()
-    real_mkdtemp = file_batch.tempfile.mkdtemp
-
-    def make_recovery(*args, **kwargs):
-        if kwargs.get("prefix") == "aps_file_batch_" and not kwargs.get("dir"):
-            kwargs["dir"] = directory
-        return real_mkdtemp(*args, **kwargs)
-
-    monkeypatch.setattr(file_batch.tempfile, "mkdtemp", make_recovery)
+    monkeypatch.setenv("APS_MIDI_BATCH_RECOVERY_DIR", str(directory))
     return directory
 
 

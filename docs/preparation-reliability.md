@@ -25,6 +25,11 @@ Staged changes are pending edits in the app. Reviewing, undoing, and discarding
 them leave saved source files intact. Applying a preparation profile also stages
 its changes; undoing that action restores the previous profile and staged state.
 
+Undo and automatic preparation share a temporary copy of each staged file
+version. Editing a title or filename reuses the existing copy. If APS reports
+that Undo needs temporary storage, keep the session open, free space on the
+computer and retry the action. Undo history lasts only for the current session.
+
 Enable **View → Show Save Destination** to display the save location above the
 song list. This line is hidden by default; the app remembers your choice.
 
@@ -108,6 +113,31 @@ rename/catalog/metadata steps. The result reports saved and remaining file
 counts. Keep the session open and use **Save** again to retry remaining changes.
 Successful conversions already point to their saved outputs, so retry does not
 collide with those outputs or repeat their writes.
+
+### Recover an interrupted batch save
+
+If APS closes unexpectedly during a batch such as a folder **Save As**, reconnect
+the destination drive and reopen APS. In **Recover interrupted save**, open
+**Show Details** to check the recovery folder and affected filenames.
+
+- **Restore originals** checks the files, restores replaced or retired originals,
+  and moves newly published outputs aside. APS keeps the recovery copies and
+  lists their locations in the completion dialog.
+- **Later** leaves the collection and recovery copies in place. Reopen APS to
+  return to the prompt.
+
+If APS cannot verify a file or its destination folder, leave the recovery
+copies in place. Check the drive and the error details before retrying. APS
+preserves conflicting files. After recovery, check the restored songs and
+keep any changes you need from the retained copies before removing them.
+
+The journal and, by default, the recovery copies are in the **batch-recovery**
+folder under **APS MIDI Prep Tool** in `%LOCALAPPDATA%` on Windows,
+`~/Library/Application Support` on macOS, or `$XDG_STATE_HOME` (usually
+`~/.local/state`) on Linux. Some exports keep the file copies on the
+destination drive. Set `APS_MIDI_BATCH_RECOVERY_DIR` before launching APS to
+choose another persistent journal location. Keep that setting until recovery
+finishes.
 
 ### Floppy backups and save checks
 

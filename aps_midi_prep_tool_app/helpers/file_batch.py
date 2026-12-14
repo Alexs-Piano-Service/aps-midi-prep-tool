@@ -1,13 +1,17 @@
 """Publish prepared files together, restoring earlier writes after a failure."""
 
-import json
+from contextlib import ExitStack
 import hashlib
+import json
 import os
+from pathlib import Path
 import shutil
 import stat
 import tempfile
 
-from .atomic_file import FilePublicationCleanupError, atomic_write_bytes
+from ..rename_recovery import ensure_recovery_root, sync_directory, sync_file
+from .atomic_file import FilePublicationCleanupError, _parent_identity, atomic_write_bytes
+from .batch_recovery import BatchJournal, batch_lock, recovery_root, restore_record
 
 
 class FileBatchWriteError(OSError):
@@ -24,49 +28,10 @@ class FileBatchWriteError(OSError):
         self.retained_paths = tuple(retained_paths)
 
 
-def _write_recovery_manifest(directory, records, rollback_errors=()):
-    def publication_details(record):
-        receipt = record.get("publication")
-        if receipt is None:
-            return None
-        return {
-            "destination": receipt.destination,
-            "identity": receipt.identity,
-            "sha256": receipt.sha256.hex(),
-            "parent_identity": receipt.parent_identity,
-            "ctime_ns": receipt.ctime_ns,
-        }
-
-    manifest = {
-        "version": 1,
-        "files": [
-            {
-                "destination": record["destination"],
-                "resolved_destination": record["resolved_destination"],
-                "existed": record["existed"],
-                "original_file": record.get("original_file"),
-                "prepared_file": record.get("prepared_file"),
-                "original_mode": record.get("original_mode"),
-                "published": record.get("published", False),
-                "publication": publication_details(record),
-                "restored": record.get("restored", False),
-                "retained_paths": record.get("retained_paths", []),
-                "quarantine_directory": record.get("quarantine_directory"),
-                "operation": record.get("operation", "write"),
-            }
-            for record in records
-        ],
-        "rollback_errors": list(rollback_errors),
-    }
-    # The initial manifest is complete before publishing any output. Replace
-    # it only after writing the updated recovery state successfully.
-    temporary = os.path.join(directory, "manifest.tmp")
-    with open(temporary, "w", encoding="utf-8") as handle:
-        json.dump(manifest, handle, indent=2, ensure_ascii=False)
-        handle.write("\n")
-        handle.flush()
-        os.fsync(handle.fileno())
-    os.replace(temporary, os.path.join(directory, "manifest.json"))
+def _freeze(source, destination):
+    shutil.copyfile(source, destination)
+    sync_file(destination)
+    return _checked_file_hash(destination)[0]
 
 
 def _checked_file_hash(path):
@@ -107,9 +72,9 @@ def publish_file_batch(prepared_files, *, backup_callback=None, progress_callbac
     a one-based completed count, total, and the caller's destination.
 
     ``recovery_parent`` selects an existing parent directory for private
-    recovery storage; None uses the system temporary directory. Use a durable
-    destination directory when recovery must share its available space and
-    survive cleanup of the caller's staging directory.
+    recovery storage. By default both files and the journal live in persistent
+    application state. Destination-local packages still have a private
+    journal on the computer so they can be discovered at startup.
 
     Destination symlinks keep their existing meaning. New targets are created
     exclusively so that a file appearing during publication is never replaced.
@@ -129,7 +94,10 @@ def publish_file_batch(prepared_files, *, backup_callback=None, progress_callbac
     records = []
     published = []
     recovery_directory = ""
+    journal = None
+    locks = ExitStack()
     retain_recovery = False
+    retain_journal = False
     try:
         if expected_hashes is not None:
             expected_hashes = {os.fsdecode(path): digest for path, digest in expected_hashes.items()}
@@ -214,23 +182,44 @@ def publish_file_batch(prepared_files, *, backup_callback=None, progress_callbac
             # be ambiguous on removable or network storage. Never clean up a
             # possibly captured entry based only on the syscall's outcome.
             record["retained_paths"] = [captured, destination]
+            sync_directory(directory)
+            sync_directory(os.path.dirname(destination))
+            journal.save("publishing")
             os.rename(destination, captured)
             record["retained_paths"] = [captured]
             record["published"] = True
             published.append(record)
             check_captured_retirement(record)
+            sync_directory(directory)
+            sync_directory(os.path.dirname(destination))
+            journal.save("publishing")
 
+        root = recovery_root()
+        ensure_recovery_root(root)
         recovery_directory = tempfile.mkdtemp(
             prefix="aps_file_batch_",
-            dir=os.path.abspath(os.fsdecode(recovery_parent)) if recovery_parent is not None else None,
+            dir=os.path.abspath(os.fsdecode(recovery_parent)) if recovery_parent is not None else root,
         )
+        storage = Path(recovery_directory)
+        directory = root / storage.name
+        if directory != storage:
+            directory.mkdir(mode=0o700)
+        journal = BatchJournal(directory, storage, records)
+        locks.enter_context(batch_lock(directory))
+        sync_directory(root)
+        if storage.parent != root:
+            sync_directory(storage.parent)
         for index, record in enumerate(records):
+            record.update(original_file=None, prepared_file=None, original_mode=None,
+                          published=False, restored=False, publication=None,
+                          retained_paths=[], quarantine_directory=None,
+                          parent_identity=_parent_identity(record["resolved_destination"]))
             check_expected(record)
             # Freeze prepared input too: callers may prepare a rename swap
             # directly from files that are also destinations in this batch.
             if record["operation"] == "write":
                 record["prepared_file"] = f"prepared-{index:04d}.bin"
-                shutil.copyfile(
+                record["prepared_sha256"] = _freeze(
                     record["staged_path"],
                     os.path.join(recovery_directory, record["prepared_file"]),
                 )
@@ -246,9 +235,9 @@ def publish_file_batch(prepared_files, *, backup_callback=None, progress_callbac
             record["original_file"] = f"original-{index:04d}.bin"
             # Keep the snapshot writable for cleanup on Windows even when
             # the destination itself has the read-only flag.
-            shutil.copyfile(destination, os.path.join(recovery_directory, record["original_file"]))
+            record["original_sha256"] = _freeze(destination, storage / record["original_file"])
             check_expected(record)
-        _write_recovery_manifest(recovery_directory, records)
+        journal.save("publishing")
 
         if backup_callback is not None:
             for record in records:
@@ -265,14 +254,23 @@ def publish_file_batch(prepared_files, *, backup_callback=None, progress_callbac
                 with open(os.path.join(recovery_directory, record["prepared_file"]), "rb") as handle:
                     payload = handle.read()
 
+                def plan_publication(receipt):
+                    if receipt.sha256.hex() != record["prepared_sha256"]:
+                        raise OSError("The prepared file changed before publication.")
+                    record["publication"] = receipt
+                    journal.save("publishing")
+
                 def remember_publication(receipt):
                     record["publication"] = receipt
                     record["published"] = True
                     published.append(record)
+                    sync_directory(os.path.dirname(receipt.destination))
+                    journal.save("publishing")
 
                 atomic_write_bytes(
                     record["resolved_destination"], payload,
                     replace_existing=record["existed"],
+                    publishing_callback=plan_publication,
                     published_callback=remember_publication,
                 )
             if progress_callback is not None:
@@ -290,51 +288,31 @@ def publish_file_batch(prepared_files, *, backup_callback=None, progress_callbac
                 os.rmdir(record["quarantine_directory"])
                 record["retained_paths"] = []
                 record.pop("quarantine_directory", None)
+                sync_directory(os.path.dirname(record["resolved_destination"]))
+        journal.save("committed")
     except BaseException as exc:
         # An exclusive copy may fail before it yields a publication receipt.
         # If its own cleanup cannot be verified, keep the recovery package too.
         rollback_errors = [str(exc)] if isinstance(exc, FilePublicationCleanupError) else []
         retained_paths = list(getattr(exc, "retained_paths", ()))
         retained_paths.extend(path for record in records for path in record.get("retained_paths", ()))
+
+        def checkpoint():
+            try:
+                journal.save("restoring")
+            except OSError as checkpoint_error:
+                # A full journal volume must not prevent in-process rollback.
+                issue = f"Could not checkpoint rollback: {checkpoint_error}"
+                if issue not in rollback_errors:
+                    rollback_errors.append(issue)
+
         for record in reversed(published):
             destination = record["resolved_destination"]
             try:
-                receipt = record.get("publication")
-                if receipt is not None and record["existed"]:
-                    # Do not check a publication at one resolved path while
-                    # restoring a snapshot captured from another path.
-                    receipt.check_unchanged(destination)
-                    destination = receipt.destination
-                if record["existed"]:
-                    snapshot = os.path.join(recovery_directory, record["original_file"])
-
-                    def quarantine_publication(actual_destination):
-                        try:
-                            paths = receipt.quarantine_if_unchanged(actual_destination)
-                        except BaseException as quarantine_error:
-                            # Record capture locations before atomic staging
-                            # cleanup runs; its own error must not hide them.
-                            paths = getattr(quarantine_error, "retained_paths", ())
-                            record["retained_paths"] = list(paths)
-                            record["quarantine_directory"] = getattr(quarantine_error, "recovery_directory", None)
-                            retained_paths.extend(paths)
-                            raise
-                        record["retained_paths"] = list(paths)
-                        record["quarantine_directory"] = os.path.dirname(paths[0]) if paths else None
-                        retained_paths.extend(paths)
-
-                    with open(snapshot, "rb") as handle:
-                        atomic_write_bytes(destination, handle.read(),
-                                           replace_existing=False, allow_copy=False,
-                                           mode=record["original_mode"],
-                                           before_replace=(quarantine_publication
-                                                           if receipt is not None else None))
-                else:
-                    paths = receipt.remove_if_unchanged()
-                    record["retained_paths"] = list(paths)
-                    record["quarantine_directory"] = os.path.dirname(paths[0]) if paths else None
-                    retained_paths.extend(paths)
-                record["restored"] = True
+                record["restoring"] = True
+                checkpoint()
+                restore_record(recovery_directory, record, checkpoint=checkpoint, write=atomic_write_bytes)
+                checkpoint()
             except BaseException as rollback_error:
                 paths = list(getattr(rollback_error, "retained_paths", ()))
                 if getattr(rollback_error, "recovery_directory", None):
@@ -342,13 +320,15 @@ def publish_file_batch(prepared_files, *, backup_callback=None, progress_callbac
                 if os.path.lexists(destination):
                     paths.append(destination)
                 record["retained_paths"] = list(dict.fromkeys(record.get("retained_paths", []) + paths))
-                retained_paths.extend(paths)
                 rollback_errors.append(f"{record['destination']}: {rollback_error}")
+            finally:
+                retained_paths.extend(record.get("retained_paths", ()))
         if rollback_errors or retained_paths:
             retain_recovery = True
             try:
-                _write_recovery_manifest(recovery_directory, records, rollback_errors)
+                journal.save("failed" if rollback_errors else "restored", rollback_errors)
             except BaseException as manifest_error:
+                retain_journal = True
                 rollback_errors.append(f"Could not update recovery manifest: {manifest_error}")
         raise FileBatchWriteError(
             str(exc), rollback_errors=rollback_errors,
@@ -356,5 +336,8 @@ def publish_file_batch(prepared_files, *, backup_callback=None, progress_callbac
             original_exception=exc, retained_paths=dict.fromkeys(retained_paths),
         ) from exc
     finally:
+        locks.close()
+        if journal is not None and journal.directory != journal.storage and not retain_journal:
+            shutil.rmtree(journal.directory, ignore_errors=True)
         if recovery_directory and not retain_recovery:
             shutil.rmtree(recovery_directory, ignore_errors=True)

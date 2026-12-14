@@ -85,6 +85,15 @@ class _WidgetActivity(QObject):
         return False
 
 
+@pytest.fixture(scope="session", autouse=True)
+def _isolate_batch_recovery(tmp_path_factory):
+    # Failure tests intentionally retain packages. Never mix these with a
+    # developer's pending saves, including in child processes.
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setenv("APS_MIDI_BATCH_RECOVERY_DIR", str(tmp_path_factory.mktemp("batch-recovery")))
+        yield
+
+
 @pytest.fixture(scope="session")
 def qt_application():
     # Retain one application throughout the run. Do not explicitly destroy it:
