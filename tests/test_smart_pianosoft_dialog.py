@@ -38,7 +38,8 @@ def _wait(condition, *, timeout=5):
     deadline = time.monotonic() + timeout
     while not condition() and time.monotonic() < deadline:
         application.processEvents()
-        QTest.qWait(10)
+        # QTest.qWait can hold the GIL while the Python worker needs it after each I/O.
+        time.sleep(0.01)
     application.processEvents()
     assert condition(), "The Smart PianoSoft worker did not finish in time"
 

@@ -34,6 +34,8 @@ with release sections grouped by version and date.
 
 ### Fixed
 
+- Prevent false Windows timeouts in Smart PianoSoft dialog tests by letting
+  the worker run between Qt event checks.
 - Share unchanged staged files across Undo and automatic preparation. Keep
   earlier edits available if temporary space runs out.
 - Record batch save progress in a persistent journal. On startup, offer to
